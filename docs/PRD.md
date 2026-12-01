@@ -10,6 +10,16 @@ BiteLane connects campus customers with campus restaurants through a single web 
 
 The product is a marketplace: customers place food orders with participating restaurants, restaurants fulfill those orders, and the platform operates payments, operations, and administration.
 
+## Marketplace rules
+
+- Customers may browse participating restaurants without a campus-email restriction.
+- Customers must have an account before they can place an order.
+- Orders use online payment only.
+- Customers pick up orders directly from the restaurant; BiteLane does not offer a delivery service.
+- Each checkout contains items from one restaurant only.
+- BiteLane earns platform revenue through a commission-based model.
+- FastAPI is the business-logic authority for privileged marketplace operations.
+
 ## Roles
 
 One frontend serves three role-based interfaces:
@@ -23,7 +33,7 @@ Privileged business operations for every role run through the FastAPI backend. T
 ## Authentication
 
 - Supabase Auth manages identity.
-- FastAPI is the business-logic authority.
+- FastAPI is the business-logic authority for account-gated and other privileged business operations.
 - PostgreSQL is the source of truth for business data.
 
 Authentication, session-gated dashboards, and role enforcement are out of scope for Phase 1.
