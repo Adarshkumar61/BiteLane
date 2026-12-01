@@ -1,0 +1,76 @@
+# BiteLane Product Requirements
+
+This document preserves the approved BiteLane business and product rules for implementation. It does not add unapproved commercial terms, order-state machines, commission rates, or campus-specific policies.
+
+BiteLane is a real campus food marketplace, not a demo.
+
+## Product
+
+BiteLane connects campus customers with campus restaurants through a single web application.
+
+The product is a marketplace: customers place food orders with participating restaurants, restaurants fulfill those orders, and the platform operates payments, operations, and administration.
+
+## Roles
+
+One frontend serves three role-based interfaces:
+
+1. **Customer** — browse participating restaurants and place orders.
+2. **Restaurant** — manage restaurant operations on the platform.
+3. **Admin** — operate and supervise the marketplace.
+
+Privileged business operations for every role run through the FastAPI backend. The frontend is not the authority for payments, orders, commissions, or settlements.
+
+## Authentication
+
+- Supabase Auth manages identity.
+- FastAPI is the business-logic authority.
+- PostgreSQL is the source of truth for business data.
+
+Authentication, session-gated dashboards, and role enforcement are out of scope for Phase 1.
+
+## Payments and settlements
+
+- Payment provider: **Razorpay**.
+- Marketplace settlement model: **Razorpay Route**, subject to provider eligibility and approval.
+- There is no fake payment processing and no mock production payment flow.
+
+Payment capture, refunds, commission processing, and restaurant settlements are out of scope for Phase 1.
+
+## Order workflow
+
+An order workflow exists as a later-phase product surface (cart, checkout, order processing, refunds). Phase 1 does not implement those flows and does not invent unapproved status names, SLA rules, or fulfillment modes.
+
+## Architecture constraints (product-facing)
+
+- One frontend, three role-based interfaces.
+- No microservices.
+- No secrets in frontend code.
+- No mock production functionality presented as live.
+- FastAPI owns privileged business operations.
+
+## Phase 1 in-scope
+
+- Repository foundation.
+- Frontend application shell, design system, and public landing page.
+- Backend application shell, configuration, database wiring, Alembic, logging, CORS, and health check.
+- Documentation of the approved product and architecture.
+
+## Explicitly out of scope until a later approved phase
+
+- Authentication.
+- Customer dashboard.
+- Restaurant dashboard.
+- Admin dashboard.
+- Database business tables.
+- Order processing.
+- Cart and checkout.
+- Payment processing.
+- Commission processing.
+- Restaurant settlements.
+- Refund processing.
+
+## Deployment targets
+
+- Frontend: Vercel.
+- Backend: managed Python hosting.
+- Data and identity: Supabase Auth, Supabase PostgreSQL, Supabase Storage, Supabase Realtime.
