@@ -5752,6 +5752,187 @@ def test_restaurant_members_can_accept_and_start_preparation(
     }
 
 
+@pytest.mark.parametrize(
+    ("current_status", "expected_previous_status"),
+    [
+        (OrderStatus.ACCEPTED.value, OrderStatus.ACCEPTED.value),
+        (OrderStatus.PREPARING.value, OrderStatus.PREPARING.value),
+    ],
+)
+@pytest.mark.parametrize(
+    "role",
+    [
+        RestaurantMemberRole.OWNER.value,
+        RestaurantMemberRole.MANAGER.value,
+        RestaurantMemberRole.STAFF.value,
+    ],
+)
+def test_restaurant_members_can_mark_eligible_orders_ready(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    current_status: str,
+    expected_previous_status: str,
+    role: str,
+) -> None:
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    member_id = add_member_to_order(db_session, order, role=role)
+    order.order_status = current_status
+    db_session.commit()
+
+    response = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/ready",
+        headers=bearer(token_factory(member_id)),
+    )
+
+    db_session.refresh(order)
+    history = db_session.scalars(
+        select(OrderStatusHistory).where(OrderStatusHistory.order_id == order.id)
+    ).all()
+    assert response.status_code == 200
+    assert response.json()["order_status"] == OrderStatus.READY_FOR_PICKUP.value
+    assert response.json()["payment_status"] == PaymentStatus.SUCCESS.value
+    assert set(response.json()) == {
+        "id",
+        "order_number",
+        "restaurant_id",
+        "total_amount",
+        "order_status",
+        "payment_status",
+        "special_instructions",
+        "created_at",
+        "updated_at",
+        "items",
+    }
+    assert order.order_status == OrderStatus.READY_FOR_PICKUP.value
+    assert len(history) == 1
+    assert history[0].old_status == expected_previous_status
+    assert history[0].new_status == OrderStatus.READY_FOR_PICKUP.value
+    assert history[0].changed_by == member_id
+
+
+@pytest.mark.parametrize(
+    ("attempt_status", "order_payment_status", "provider_amount"),
+    [
+        (
+            PaymentStatus.PENDING.value,
+            PaymentStatus.PENDING.value,
+            Decimal("10.00"),
+        ),
+        (
+            PaymentStatus.FAILED.value,
+            PaymentStatus.FAILED.value,
+            Decimal("10.00"),
+        ),
+        (
+            PaymentStatus.EXPIRED.value,
+            PaymentStatus.FAILED.value,
+            Decimal("10.00"),
+        ),
+        (
+            PaymentStatus.LATE_CAPTURED.value,
+            PaymentStatus.RECONCILIATION_REQUIRED.value,
+            Decimal("10.00"),
+        ),
+        (
+            PaymentStatus.SUCCESS.value,
+            PaymentStatus.RECONCILIATION_REQUIRED.value,
+            Decimal("10.00"),
+        ),
+        (
+            PaymentStatus.REFUNDED.value,
+            PaymentStatus.REFUNDED.value,
+            Decimal("10.00"),
+        ),
+        (
+            PaymentStatus.SUCCESS.value,
+            PaymentStatus.SUCCESS.value,
+            Decimal("9.99"),
+        ),
+    ],
+)
+def test_ready_transition_rejects_ineligible_payment_states(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    attempt_status: str,
+    order_payment_status: str,
+    provider_amount: Decimal,
+) -> None:
+    order, payment, _admin_id = create_refund_eligible_order(db_session)
+    member_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+    order.order_status = OrderStatus.ACCEPTED.value
+    order.payment_status = order_payment_status
+    payment.status = attempt_status
+    payment.provider_amount = provider_amount
+    db_session.commit()
+
+    response = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/ready",
+        headers=bearer(token_factory(member_id)),
+    )
+
+    db_session.refresh(order)
+    assert response.status_code == 409
+    assert order.order_status == OrderStatus.ACCEPTED.value
+    assert db_session.scalars(
+        select(OrderStatusHistory).where(OrderStatusHistory.order_id == order.id)
+    ).all() == []
+
+
+def test_ready_transition_rejects_cross_restaurant_and_repeated_actions(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    other_order, _other_payment, _other_admin = create_refund_eligible_order(
+        db_session
+    )
+    member_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.MANAGER.value,
+    )
+    headers = bearer(token_factory(member_id))
+
+    invalid_ready = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/ready",
+        headers=headers,
+    )
+    assert invalid_ready.status_code == 409
+    order.order_status = OrderStatus.ACCEPTED.value
+    db_session.commit()
+
+    cross_restaurant = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{other_order.id}/ready",
+        headers=headers,
+    )
+    first_ready = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/ready",
+        headers=headers,
+    )
+    repeated_ready = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/ready",
+        headers=headers,
+    )
+
+    assert cross_restaurant.status_code == 404
+    assert first_ready.status_code == 200
+    assert repeated_ready.status_code == 409
+    history = db_session.scalars(
+        select(OrderStatusHistory).where(OrderStatusHistory.order_id == order.id)
+    ).all()
+    assert len(history) == 1
+    assert history[0].old_status == OrderStatus.ACCEPTED.value
+    assert history[0].new_status == OrderStatus.READY_FOR_PICKUP.value
+    assert history[0].changed_by == member_id
+
+
 def test_invalid_order_transitions_are_rejected(
     client: TestClient,
     db_session: Session,

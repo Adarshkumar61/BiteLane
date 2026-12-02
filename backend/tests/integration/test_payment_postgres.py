@@ -864,6 +864,51 @@ def test_concurrent_restaurant_accepts_record_one_transition(
         assert history[0].changed_by == seeded.member_id
 
 
+@pytest.mark.parametrize(
+    "initial_status",
+    [OrderStatus.ACCEPTED.value, OrderStatus.PREPARING.value],
+)
+def test_concurrent_ready_actions_record_one_transition(
+    postgres_database: PostgreSQLDatabase,
+    initial_status: str,
+) -> None:
+    seeded = _seed_refund_order(postgres_database)
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        assert order is not None
+        order.order_status = initial_status
+        session.commit()
+
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        lambda _request: httpx.Response(502),
+    )
+
+    def mark_ready(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/ready"
+        )
+
+    responses = _run_concurrently(app, [mark_ready, mark_ready])
+
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        history = session.scalars(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == seeded.order_id
+            )
+        ).all()
+        assert order is not None
+        assert order.order_status == OrderStatus.READY_FOR_PICKUP.value
+        assert len(history) == 1
+        assert history[0].old_status == initial_status
+        assert history[0].new_status == OrderStatus.READY_FOR_PICKUP.value
+        assert history[0].changed_by == seeded.member_id
+
+
 def test_processed_refund_webhook_races_provider_response_without_regression(
     postgres_database: PostgreSQLDatabase,
 ) -> None:

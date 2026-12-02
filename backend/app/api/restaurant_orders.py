@@ -180,11 +180,14 @@ def _transition_order(
     restaurant_id: UUID,
     order_id: UUID,
     membership: RestaurantMember,
-    old_status: OrderStatus,
+    old_status: OrderStatus | tuple[OrderStatus, ...],
     new_status: OrderStatus,
 ) -> RestaurantOrderResponse:
     order = _locked_order_for_restaurant(db, restaurant_id, order_id)
-    if order.order_status != old_status.value:
+    allowed_old_statuses = (
+        (old_status,) if isinstance(old_status, OrderStatus) else old_status
+    )
+    if order.order_status not in {state.value for state in allowed_old_statuses}:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This order cannot be changed from its current state.",
@@ -198,11 +201,12 @@ def _transition_order(
             detail="This order is not eligible for restaurant operations.",
         )
 
+    previous_status = order.order_status
     order.order_status = new_status.value
     db.add(
         OrderStatusHistory(
             order_id=order.id,
-            old_status=old_status.value,
+            old_status=previous_status,
             new_status=new_status.value,
             changed_by=membership.user_id,
         )
@@ -289,6 +293,26 @@ def start_restaurant_order_preparation(
         membership=membership,
         old_status=OrderStatus.ACCEPTED,
         new_status=OrderStatus.PREPARING,
+    )
+
+
+@router.post("/{order_id}/ready", response_model=RestaurantOrderResponse)
+def mark_restaurant_order_ready(
+    restaurant_id: UUID,
+    order_id: UUID,
+    membership: RestaurantMember = Depends(get_approved_restaurant_member),
+    db: Session = Depends(get_db),
+) -> RestaurantOrderResponse:
+    return _transition_order(
+        db,
+        restaurant_id=restaurant_id,
+        order_id=order_id,
+        membership=membership,
+        old_status=(
+            OrderStatus.ACCEPTED,
+            OrderStatus.PREPARING,
+        ),
+        new_status=OrderStatus.READY_FOR_PICKUP,
     )
 
 

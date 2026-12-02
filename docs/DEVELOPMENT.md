@@ -69,7 +69,7 @@ pytest
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The development Supabase database was confirmed at `0004_payment_attempt_safety` before Phase 3D-2C. Migration `0005_razorpay_webhook_events` adds durable webhook-event deduplication and has not been applied. Review it and confirm the target revision with `alembic current` before any separately approved migration.
+Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The current schema baseline is `0006_refund_lifecycle`; Phase 3D-3A adds no migration. Do not apply migrations as part of this phase.
 
 ## Restaurant applications
 
@@ -100,6 +100,21 @@ Set `VITE_API_BASE_URL` to the local FastAPI origin when running the frontend. T
 Every operational request validates the authenticated profile's membership for the requested restaurant and requires approved status. Owner permissions include all allowed profile fields and full category/item management. Managers may edit description, address, and phone and fully manage categories/items, but may not change restaurant name or slug. Staff may view the profile and management menu and change item availability only. Customers and admins have no implicit access without explicit membership. Phase 3A application status remains accessible for owners of pending, rejected, or suspended restaurants.
 
 Category and item operations are scoped by restaurant ID and resource ID. Category IDs must belong to that restaurant. Deleting a category with menu items returns HTTP 409; use category deactivation or first reassign/uncategorize its items. Menu-item deletion preserves historical order snapshots. The existing schema supports these features, so Phase 3B creates no migration.
+
+### Restaurant order operations (Phase 3D-3A)
+
+Approved restaurant members (owner, manager, and staff) use these authenticated FastAPI endpoints:
+
+- `GET /restaurants/{restaurant_id}/orders` — list only orders whose order payment status is `success` and which have a matching successful captured Razorpay payment attempt.
+- `GET /restaurants/{restaurant_id}/orders/{order_id}` — retrieve one eligible order belonging to that restaurant.
+- `POST /restaurants/{restaurant_id}/orders/{order_id}/accept` — `pending_acceptance` → `accepted`.
+- `POST /restaurants/{restaurant_id}/orders/{order_id}/preparing` — `accepted` → `preparing`.
+- `POST /restaurants/{restaurant_id}/orders/{order_id}/ready` — `accepted` or `preparing` → `ready_for_pickup`.
+- `POST /restaurants/{restaurant_id}/orders/{order_id}/reject` — reject a `pending_acceptance` order using the existing full-refund lifecycle; the request accepts a customer-visible `reason` of 1–500 characters.
+
+Each operation checks approved restaurant membership and scopes the order by both restaurant and order ID. State changes lock the order and write the previous/new status and acting member to `order_status_history` in the same transaction. Repeating an action or using an invalid transition returns HTTP 409. Payment eligibility is verified server-side; restaurant operations do not change payment or commission-ledger state directly.
+
+The ready action changes only the order state. Pickup-code issuance, retrieval, verification, collection, and related frontend work are separate follow-on work and are not implemented by Phase 3D-3A. No migration is required for these transitions.
 
 ## Public restaurant discovery and menus
 
@@ -301,4 +316,4 @@ cd backend
 
 No migration was executed and no Supabase or Razorpay connection was made during Phase 3D-2C. Validate webhook delivery over HTTPS and configure the provider endpoint only after the migration has been reviewed and applied.
 
-Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, anonymous approved-restaurant browsing, customer cart/order APIs, Test Mode payment verification, and signed Razorpay webhook processing are implemented. Restaurant order acceptance/preparation, refunds, pickup verification, commission settlement, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.
+Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, anonymous approved-restaurant browsing, customer cart/order APIs, Test Mode payment verification, signed Razorpay webhook processing, and Phase 3D-3A paid restaurant-order operations are implemented. Restaurant members can accept, prepare, reject pending-acceptance orders through the refund lifecycle, and mark accepted or preparing orders ready for pickup. Pickup-code verification, collection, commission settlement, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.
