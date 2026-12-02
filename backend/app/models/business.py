@@ -7,6 +7,7 @@ from typing import Optional
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Column,
@@ -79,6 +80,12 @@ class PaymentStatus(str, Enum):
 
 class PaymentProvider(str, Enum):
     RAZORPAY = "razorpay"
+
+
+class RazorpayWebhookOutcome(str, Enum):
+    PROCESSED = "processed"
+    IGNORED = "ignored"
+    RECONCILIATION_REQUIRED = "reconciliation_required"
 
 
 class Profile(TimestampMixin, Base):
@@ -473,6 +480,63 @@ class Payment(TimestampMixin, Base):
         back_populates="payment",
         uselist=False,
     )
+
+
+class RazorpayWebhookEvent(Base):
+    __tablename__ = "razorpay_webhook_events"
+    __table_args__ = (
+        UniqueConstraint("event_id", name="uq_razorpay_webhook_events_event_id"),
+        CheckConstraint(
+            "length(event_id) > 0 AND length(event_id) <= 128",
+            name="ck_razorpay_webhook_events_event_id_length",
+        ),
+        CheckConstraint(
+            "length(event_type) > 0 AND length(event_type) <= 100",
+            name="ck_razorpay_webhook_events_event_type_length",
+        ),
+        CheckConstraint(
+            "length(payload_sha256) = 64",
+            name="ck_razorpay_webhook_events_payload_sha256_length",
+        ),
+        CheckConstraint(
+            "provider_amount_paise IS NULL OR provider_amount_paise >= 0",
+            name="ck_razorpay_webhook_events_amount_nonnegative",
+        ),
+        CheckConstraint(
+            "provider_currency IS NULL OR length(provider_currency) = 3",
+            name="ck_razorpay_webhook_events_currency_length",
+        ),
+        CheckConstraint(
+            "outcome IN ('processed', 'ignored', 'reconciliation_required')",
+            name="ck_razorpay_webhook_events_outcome",
+        ),
+        Index(
+            "ix_razorpay_webhook_events_provider_payment_id",
+            "provider_payment_id",
+        ),
+        Index(
+            "ix_razorpay_webhook_events_provider_order_id",
+            "provider_order_id",
+        ),
+        Index("ix_razorpay_webhook_events_received_at", "received_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    event_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider_payment_id: Mapped[Optional[str]] = mapped_column(String(128))
+    provider_order_id: Mapped[Optional[str]] = mapped_column(String(128))
+    provider_amount_paise: Mapped[Optional[int]] = mapped_column(BigInteger)
+    provider_currency: Mapped[Optional[str]] = mapped_column(String(3))
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    processed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    error_reason: Mapped[Optional[str]] = mapped_column(String(128))
 
 
 class CommissionLedger(Base):

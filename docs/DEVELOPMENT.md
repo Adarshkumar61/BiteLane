@@ -69,7 +69,7 @@ pytest
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Set `DATABASE_URL` for profile-backed auth, restaurant, and order endpoints. The API can still start and serve `/health` without it. `0001_phase_2a_database_schema` and `0002_auth_profile` define the existing schema; the project reports these migrations applied to the development Supabase database. Phase 3D-1 added `0003_order_idempotency` for the customer-scoped order idempotency key and payload hash; the project reports it applied to development Supabase, but that state was not independently verified. Phase 3D-2B adds `0004_payment_attempt_safety`, which has not been applied. No live database connection or migration was performed for Phase 3D-2B. Before applying migrations, review them and confirm the target revision with `alembic current`.
+Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The development Supabase database was confirmed at `0004_payment_attempt_safety` before Phase 3D-2C. Migration `0005_razorpay_webhook_events` adds durable webhook-event deduplication and has not been applied. Review it and confirm the target revision with `alembic current` before any separately approved migration.
 
 ## Restaurant applications
 
@@ -231,11 +231,11 @@ http://localhost:5173,http://127.0.0.1:5173
 
 Do not put `SUPABASE_SERVICE_ROLE_KEY`, `RAZORPAY_KEY_SECRET`, or `RAZORPAY_WEBHOOK_SECRET` in any `VITE_` variable or frontend source file.
 
-## Phase 3D-2B Razorpay Test Mode checkout
+## Phase 3D-2B/2C Razorpay Test Mode payments and webhooks
 
 The cart checkout creates an unpaid customer order, then asks FastAPI to create a Razorpay payment attempt. The browser loads Razorpay's hosted Checkout script and receives only the public key ID, provider order ID, amount in paise, and currency. `RAZORPAY_KEY_SECRET` stays in the backend environment and is never sent to or stored by the frontend. Never place Razorpay secret or webhook values in a `VITE_` variable.
 
-Set `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` in the local `backend/.env` using Razorpay **Test Mode** credentials. Automatic capture must be enabled in the Razorpay account dashboard; a merely authorized payment will not be treated as paid. Do not copy real credentials into source code, examples, documentation, logs, or issue reports. No payment is started by the backend tests: the provider client is exercised through HTTPX `MockTransport`.
+Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` in the local `backend/.env` using Razorpay **Test Mode** credentials and the webhook secret configured with Razorpay. Automatic capture must be enabled in the Razorpay account dashboard; a merely authorized payment will not be treated as paid. Do not copy real credentials into source code, examples, documentation, logs, or issue reports. No payment is started by the backend tests: the provider client is exercised through HTTPX `MockTransport`.
 
 The relevant endpoints are:
 
@@ -278,15 +278,15 @@ After Checkout, send `razorpay_order_id`, `razorpay_payment_id`, and `razorpay_s
 
 An order expires ten minutes after its original creation time; retries do not reset this window. A definitive failed payment can be retried with a new payment-attempt key. Reusing the key for the same order returns its existing attempt; using it for another order conflicts. The database permits only one pending or successful attempt per order. Ambiguous provider timeouts are retained as pending and require reconciliation rather than an automatic duplicate call. A capture after expiry, with mismatched amount/currency/order, or without a valid signature is recorded for reconciliation and never triggers fulfilment or commission.
 
-Webhooks and refunds are not implemented. If Checkout succeeds but the customer closes the page before server verification, the current phase has no webhook to recover the result automatically; use provider records and the stored receipt for manual reconciliation. Do not treat the browser's persisted order/payment identifiers as payment confirmation.
+`POST /webhooks/razorpay` accepts Razorpay's signed raw-body webhook with `X-Razorpay-Signature` and `x-razorpay-event-id` headers. The backend verifies HMAC using `RAZORPAY_WEBHOOK_SECRET`; event IDs and SHA-256 payload hashes provide durable replay handling. Supported payment events are `payment.authorized`, `payment.failed`, and `payment.captured`. Authorization never marks an order paid. Captures are checked against the stored payment attempt and order; expired, competing, or mismatched captures are retained for reconciliation without fulfilment or commission. Identical event replays are acknowledged without reprocessing; conflicting bodies for a previously seen event ID are flagged for reconciliation. The endpoint does not store raw payloads or log provider response bodies.
 
-Phase 3D-2B adds the reversible Alembic migration `0004_payment_attempt_safety`, based on `0003_order_idempotency`. It expands order/payment/history status checks, adds payment-attempt idempotency hash, provider receipt and observed amount/currency fields, enforces one pending-or-success attempt per order, and links commission postings uniquely to a payment. Do not run this migration against Supabase until it has been reviewed and the current database revision has been independently confirmed. The command for a separately approved deployment is:
+Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, which is the confirmed development database revision. Phase 3D-2C adds `0005_razorpay_webhook_events`, based on 0004, to store deduplication hashes, validated provider metadata, and processing outcomes. The new migration has not been executed. Review it and confirm the target revision before any separately approved deployment. The command for a separately approved deployment is:
 
 ```powershell
 cd backend
 .\.venv\Scripts\python.exe -m alembic upgrade head
 ```
 
-This migration was not executed and no Supabase or Razorpay connection was made during Phase 3D-2B.
+No migration was executed and no Supabase or Razorpay connection was made during Phase 3D-2C. Validate webhook delivery over HTTPS and configure the provider endpoint only after the migration has been reviewed and applied.
 
-Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, anonymous approved-restaurant browsing, customer cart/order APIs, and Test Mode payment verification are implemented. Restaurant order acceptance/preparation, webhooks, refunds, pickup verification, commission settlement, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.
+Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, anonymous approved-restaurant browsing, customer cart/order APIs, Test Mode payment verification, and signed Razorpay webhook processing are implemented. Restaurant order acceptance/preparation, refunds, pickup verification, commission settlement, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.

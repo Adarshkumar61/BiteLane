@@ -40,6 +40,7 @@ EXPECTED_TABLES = {
     "commission_ledger",
     "pickup_verifications",
     "order_status_history",
+    "razorpay_webhook_events",
 }
 
 
@@ -64,7 +65,7 @@ def db_session() -> Iterator[Session]:
         engine.dispose()
 
 
-def test_all_phase_2a_tables_are_registered() -> None:
+def test_all_application_tables_are_registered() -> None:
     application_tables = {
         table.name for table in Base.metadata.tables.values() if table.schema is None
     }

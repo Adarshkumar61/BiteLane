@@ -2,7 +2,7 @@
 
 Approved technical architecture for implementation. Do not silently change the stack, database, authentication, payments, order workflow, roles, or business model.
 
-The current implementation phase is Phase 3D-2B: Razorpay Test Mode checkout and server-side payment verification. The existing Phase 2A and 2B migrations define the base schema; the project reports them applied to the development Supabase database. Phase 3D-1 added `0003_order_idempotency`, which is reported as applied to development Supabase but was not independently verified. Phase 3D-2B adds `0004_payment_attempt_safety`, which has not been applied. No live database connection was made during this phase.
+The current implementation phase is Phase 3D-2C: durable Razorpay webhook processing. The existing Phase 2A, 2B, 3D-1 and 3D-2B migrations define the base schema through `0004_payment_attempt_safety`; the development Supabase database was confirmed at that revision before this phase. Phase 3D-2C adds `0005_razorpay_webhook_events`, which has not been applied. No live database connection was made during this phase.
 
 ## System shape
 
@@ -141,11 +141,11 @@ Razorpay is the payment provider. Razorpay Route is the approved marketplace set
 
 Phase 3D-1 creates orders with `payment_status=pending` and `order_status=pending_acceptance`; neither means payment succeeded or a restaurant accepted the order. Phase 3D-2B creates Razorpay orders from FastAPI and opens Razorpay Checkout in the browser using only the public key ID. The backend secret is never returned to the frontend. The backend verifies the Checkout signature and independently fetches the payment from Razorpay before updating payment state.
 
-Only a provider-confirmed `captured` payment with a valid Checkout signature, matching Razorpay order ID, amount, and INR currency can mark an order payment successful. Payment, order payment status, and a 5% commission-ledger entry are committed atomically. A unique ledger reference to the payment prevents duplicate commission posting. Fulfilment status remains separate: the order remains `pending_acceptance` after payment and must not be presented as accepted.
+Only a provider-confirmed `captured` payment with a valid Checkout signature, matching Razorpay order ID, amount, and INR currency can mark an order payment successful. A validly signed webhook `payment.captured` event can also confirm payment after validating its provider identifiers, amount, currency, order eligibility, and attempt state. Payment, order payment status, and a fixed 5% commission-ledger entry are committed atomically. A unique ledger reference to the payment prevents duplicate commission posting. Fulfilment status remains separate: the order remains `pending_acceptance` after payment and must not be presented as accepted.
 
-An order is eligible for checkout for ten minutes from its original creation time. Failed attempts can be retried with a new payment-attempt idempotency key before expiry. Ambiguous provider outcomes are persisted and must not trigger an automatic duplicate provider request. Captures that arrive after expiry, with mismatched details, or without a valid signature are marked for reconciliation and are not fulfilled automatically.
+An order is eligible for checkout for ten minutes from its original creation time. Failed attempts can be retried with a new payment-attempt idempotency key before expiry. Ambiguous provider outcomes are persisted and must not trigger an automatic duplicate provider request. Captures that arrive after expiry, with mismatched details, or through an ineligible/competing attempt are marked for reconciliation and are not fulfilled automatically. Razorpay webhooks use the separately configured `RAZORPAY_WEBHOOK_SECRET`, HMAC verification over the raw body, and a unique provider event ID plus payload hash for durable idempotency. Only `payment.authorized`, `payment.failed`, and `payment.captured` affect payment attempts; unsupported events are recorded as ignored. Raw webhook bodies are not persisted.
 
-The current phase does not implement webhooks, refunds, restaurant order operations, pickup verification, or settlement transfers. Without webhooks, a payment made after the customer closes Checkout before server verification may require manual reconciliation. Automatic capture must be enabled in the Razorpay account dashboard before this flow can mark payments captured. No real payment was initiated and no Supabase migration was run during implementation.
+This phase does not implement refunds, restaurant order operations, pickup verification, or settlement transfers. Automatic capture must be enabled in the Razorpay account dashboard before this flow can mark payments captured. Migration `0005_razorpay_webhook_events` must be reviewed and applied before deploying the webhook endpoint. No real payment was initiated and no migration was run during implementation.
 
 ## Observability
 
@@ -183,6 +183,6 @@ The API uses structured application logging configured at process start. `GET /h
 
 ## Phase 3A and 3B boundaries
 
-Phase 3A added restaurant application submission and status viewing, an admin approval queue, and approve/reject actions. Phase 3B adds member-scoped restaurant operations and menu management. Customer restaurant discovery, orders, cart, checkout, payment processing, settlements, refunds, and delivery remain out of scope.
+Phase 3A added restaurant application submission and status viewing, an admin approval queue, and approve/reject actions. Phase 3B adds member-scoped restaurant operations and menu management. Phase 3C adds public discovery and menu browsing; Phase 3D-1 adds customer cart and order creation; Phase 3D-2B adds Test Mode payment attempts and server verification; Phase 3D-2C adds signed webhook reconciliation. Restaurant order operations, refunds, pickup verification, settlements, and delivery remain out of scope.
 
 Phase 3C adds public restaurant discovery and menu browsing. Phase 3D-1 adds cart state and customer order creation/history. Phase 3D-2B adds Razorpay Test Mode payment attempts, server-side verification, ten-minute expiry, and once-only commission posting; webhooks, refunds, restaurant fulfilment, pickup verification, and settlement transfers remain out of scope.

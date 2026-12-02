@@ -3,30 +3,35 @@ import hashlib
 import hmac
 import json
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from threading import Barrier
 from typing import Callable
 from uuid import UUID, uuid4
 
-import jwt
 import httpx
+import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import APIRouter, Depends, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.admin_restaurant_applications import (
     router as admin_restaurant_applications_router,
 )
 from app.api import orders as orders_api
 from app.api import payments as payments_api
+from app.api import webhooks as webhooks_api
 from app.api.auth import router as auth_router
 from app.api.orders import router as orders_router
 from app.api.payments import router as payments_router
+from app.api.webhooks import router as webhooks_router
 from app.api.public_restaurants import router as public_restaurants_router
 from app.api.restaurant_applications import router as restaurant_applications_router
 from app.api.restaurant_menu import router as restaurant_menu_router
@@ -52,6 +57,8 @@ from app.models import (
     Payment,
     PaymentStatus,
     Profile,
+    RazorpayWebhookEvent,
+    RazorpayWebhookOutcome,
     Restaurant,
     RestaurantMember,
     RestaurantMemberRole,
@@ -172,6 +179,7 @@ def create_test_app() -> FastAPI:
     app.include_router(restaurant_menu_router)
     app.include_router(restaurant_applications_router)
     app.include_router(admin_restaurant_applications_router)
+    app.include_router(webhooks_router)
     app.include_router(test_router)
     return app
 
@@ -2418,6 +2426,162 @@ def checkout_signature(
     return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
 
 
+def configure_webhook_secret(
+    client: TestClient,
+    secret: str | None = "test_webhook_secret",
+) -> Settings:
+    settings = Settings(
+        _env_file=None,
+        razorpay_webhook_secret=secret,
+    )
+    client.app.dependency_overrides[webhooks_api.get_settings] = lambda: settings
+    return settings
+
+
+def create_webhook_order_and_payment(
+    db_session: Session,
+    *,
+    payment_status: str = PaymentStatus.PENDING.value,
+    provider_payment_id: str | None = None,
+) -> tuple[Order, Payment]:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, _ = add_order_restaurant_and_item(
+        db_session,
+        slug=f"webhook-cafe-{uuid4().hex}",
+    )
+    order = Order(
+        customer_id=user_id,
+        restaurant_id=restaurant.id,
+        order_number=f"BL-WEBHOOK-{uuid4().hex}",
+        subtotal=Decimal("10.00"),
+        commission_amount=Decimal("0.50"),
+        restaurant_amount=Decimal("9.50"),
+        total_amount=Decimal("10.00"),
+        order_status=OrderStatus.PENDING_ACCEPTANCE.value,
+        payment_status=PaymentStatus.PENDING.value,
+    )
+    db_session.add(order)
+    db_session.flush()
+    payment = Payment(
+        order_id=order.id,
+        provider_order_id=f"order_test_webhook_{uuid4().hex}",
+        provider_payment_id=provider_payment_id,
+        provider_receipt=f"bl-{uuid4().hex}",
+        amount=Decimal("10.00"),
+        currency="INR",
+        status=payment_status,
+        idempotency_key=f"webhook-attempt-{uuid4().hex}",
+    )
+    db_session.add(payment)
+    db_session.commit()
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    return order, payment
+
+
+def create_file_backed_webhook_app(
+    database_path: Path,
+    *,
+    fail_commit: bool = False,
+) -> tuple[FastAPI, Engine, sessionmaker[Session]]:
+    engine = create_engine(
+        f"sqlite:///{database_path}",
+        connect_args={"check_same_thread": False, "timeout": 15},
+    )
+
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, _record) -> None:
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    translated_engine = engine.execution_options(schema_translate_map={"auth": None})
+    Base.metadata.create_all(translated_engine)
+    session_factory = sessionmaker(
+        bind=translated_engine,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    app = create_test_app()
+    settings = Settings(
+        _env_file=None,
+        razorpay_webhook_secret="test_webhook_secret",
+    )
+    app.dependency_overrides[webhooks_api.get_settings] = lambda: settings
+
+    def override_get_db() -> Iterator[Session]:
+        with session_factory() as db:
+            if fail_commit:
+
+                def fail_before_commit(_session: Session) -> None:
+                    raise SQLAlchemyError("simulated database failure")
+
+                event.listen(db, "before_commit", fail_before_commit, once=True)
+            yield db
+
+    app.dependency_overrides[get_db] = override_get_db
+    return app, engine, session_factory
+
+
+def webhook_body(
+    event_type: str,
+    *,
+    payment_id: str = "pay_test_webhook",
+    order_id: str = "order_test_webhook",
+    amount: int = 1000,
+    currency: str | None = "INR",
+    payment_status: str | None = None,
+) -> bytes:
+    if payment_status is None:
+        payment_status = {
+            "payment.authorized": "authorized",
+            "payment.captured": "captured",
+            "payment.failed": "failed",
+        }.get(event_type, "unknown")
+    entity: dict[str, object] = {
+        "id": payment_id,
+        "order_id": order_id,
+        "amount": amount,
+        "status": payment_status,
+    }
+    if currency is not None:
+        entity["currency"] = currency
+    return json.dumps(
+        {
+            "entity": "event",
+            "event": event_type,
+            "contains": ["payment"],
+            "payload": {"payment": {"entity": entity}},
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def post_signed_webhook(
+    client: TestClient,
+    body: bytes,
+    *,
+    event_id: str,
+    secret: str = "test_webhook_secret",
+    signature: str | None = None,
+):
+    if signature is None:
+        signature = hmac.new(
+            secret.encode("utf-8"),
+            body,
+            hashlib.sha256,
+        ).hexdigest()
+    return client.post(
+        "/webhooks/razorpay",
+        content=body,
+        headers={
+            "X-Razorpay-Signature": signature,
+            "x-razorpay-event-id": event_id,
+        },
+    )
+
+
 def test_payment_attempt_uses_server_amount_and_replays_idempotently(
     client: TestClient,
     db_session: Session,
@@ -3580,3 +3744,824 @@ def test_captured_payment_with_mismatched_amount_or_currency_requires_reconcilia
     assert order is not None
     assert order.payment_status == PaymentStatus.RECONCILIATION_REQUIRED.value
     assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_signed_capture_webhook_marks_payment_paid_and_posts_commission(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    body = webhook_body(
+        "payment.captured",
+        payment_id="pay_test_webhook_capture",
+        order_id=payment.provider_order_id or "",
+    )
+
+    response = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    event_row = db_session.scalar(select(RazorpayWebhookEvent))
+    ledger_entries = db_session.scalars(select(CommissionLedger)).all()
+    assert response.status_code == 200
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert order.order_status == OrderStatus.PENDING_ACCEPTANCE.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert payment.provider_payment_id == "pay_test_webhook_capture"
+    assert payment.provider_amount == Decimal("10.00")
+    assert payment.provider_currency == "INR"
+    assert event_row is not None
+    assert event_row.outcome == RazorpayWebhookOutcome.PROCESSED.value
+    assert event_row.payload_sha256 == hashlib.sha256(body).hexdigest()
+    assert event_row.processed_at is not None
+    assert len(ledger_entries) == 1
+    assert ledger_entries[0].payment_id == payment.id
+    assert ledger_entries[0].amount == Decimal("0.50")
+
+
+def test_invalid_webhook_signature_has_no_database_effect(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    body = webhook_body(
+        "payment.captured",
+        order_id=payment.provider_order_id or "",
+    )
+
+    response = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+        signature="0" * 64,
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Webhook verification failed."}
+    assert payment.status == PaymentStatus.PENDING.value
+    assert order.payment_status == PaymentStatus.PENDING.value
+    assert db_session.scalars(select(RazorpayWebhookEvent)).all() == []
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_missing_webhook_secret_is_unavailable_without_side_effects(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client, None)
+    order, payment = create_webhook_order_and_payment(db_session)
+    body = webhook_body(
+        "payment.captured",
+        order_id=payment.provider_order_id or "",
+    )
+
+    response = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    assert response.status_code == 503
+    assert payment.status == PaymentStatus.PENDING.value
+    assert order.payment_status == PaymentStatus.PENDING.value
+    assert db_session.scalars(select(RazorpayWebhookEvent)).all() == []
+
+
+def test_missing_webhook_event_id_is_rejected(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, _ = create_webhook_order_and_payment(db_session)
+    body = webhook_body("payment.captured", order_id="order_test_missing_id")
+    signature = hmac.new(
+        b"test_webhook_secret",
+        body,
+        hashlib.sha256,
+    ).hexdigest()
+
+    response = client.post(
+        "/webhooks/razorpay",
+        content=body,
+        headers={"X-Razorpay-Signature": signature},
+    )
+
+    assert response.status_code == 400
+    assert db_session.scalars(select(RazorpayWebhookEvent)).all() == []
+    assert order.payment_status == PaymentStatus.PENDING.value
+
+
+def test_malformed_json_with_valid_signature_is_rejected(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    body = b'{"event":'
+
+    response = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    assert response.status_code == 400
+    assert db_session.scalars(select(RazorpayWebhookEvent)).all() == []
+
+
+def test_duplicate_webhook_event_is_acknowledged_without_reprocessing(
+    tmp_path: Path,
+) -> None:
+    app, engine, session_factory = create_file_backed_webhook_app(
+        tmp_path / "duplicate-event.sqlite",
+    )
+    try:
+        with session_factory() as setup_session:
+            order, payment = create_webhook_order_and_payment(setup_session)
+            order_id = order.id
+            payment_id = payment.id
+            provider_order_id = payment.provider_order_id or ""
+        body = webhook_body(
+            "payment.captured",
+            payment_id="pay_test_duplicate_event",
+            order_id=provider_order_id,
+        )
+        event_id = f"evt_{uuid4().hex}"
+
+        with TestClient(app) as test_client:
+            first = post_signed_webhook(test_client, body, event_id=event_id)
+            replay = post_signed_webhook(test_client, body, event_id=event_id)
+
+        with session_factory() as verify_session:
+            order = verify_session.get(Order, order_id)
+            payment = verify_session.get(Payment, payment_id)
+            assert order is not None
+            assert payment is not None
+            assert first.status_code == 200
+            assert replay.status_code == 200
+            assert len(
+                verify_session.scalars(select(RazorpayWebhookEvent)).all()
+            ) == 1
+            assert payment.status == PaymentStatus.SUCCESS.value
+            assert order.payment_status == PaymentStatus.SUCCESS.value
+            assert len(
+                verify_session.scalars(select(CommissionLedger)).all()
+            ) == 1
+    finally:
+        engine.dispose()
+
+
+def test_conflicting_payload_for_same_event_id_is_not_processed(
+    tmp_path: Path,
+) -> None:
+    app, engine, session_factory = create_file_backed_webhook_app(
+        tmp_path / "conflicting-event.sqlite",
+    )
+    try:
+        with session_factory() as setup_session:
+            order, payment = create_webhook_order_and_payment(setup_session)
+            order_id = order.id
+            payment_id = payment.id
+            provider_order_id = payment.provider_order_id or ""
+        event_id = f"evt_{uuid4().hex}"
+        original_body = webhook_body("refund.created")
+        conflicting_body = webhook_body(
+            "payment.captured",
+            payment_id="pay_test_conflicting_event",
+            order_id=provider_order_id,
+        )
+
+        with TestClient(app) as test_client:
+            first = post_signed_webhook(test_client, original_body, event_id=event_id)
+            conflict = post_signed_webhook(
+                test_client,
+                conflicting_body,
+                event_id=event_id,
+            )
+
+        with session_factory() as verify_session:
+            order = verify_session.get(Order, order_id)
+            payment = verify_session.get(Payment, payment_id)
+            event_row = verify_session.scalar(select(RazorpayWebhookEvent))
+            assert order is not None
+            assert payment is not None
+            assert first.status_code == 200
+            assert conflict.status_code == 200
+            assert event_row is not None
+            assert event_row.payload_sha256 == hashlib.sha256(original_body).hexdigest()
+            assert event_row.outcome == RazorpayWebhookOutcome.RECONCILIATION_REQUIRED.value
+            assert event_row.error_reason == "event_id_payload_conflict"
+            assert payment.status == PaymentStatus.PENDING.value
+            assert order.payment_status == PaymentStatus.PENDING.value
+            assert verify_session.scalars(select(CommissionLedger)).all() == []
+    finally:
+        engine.dispose()
+
+
+def test_concurrent_duplicate_webhooks_process_once(
+    tmp_path: Path,
+) -> None:
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'webhook-concurrency.sqlite'}",
+        connect_args={"check_same_thread": False, "timeout": 15},
+    )
+
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, _record) -> None:
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    translated_engine = engine.execution_options(schema_translate_map={"auth": None})
+    Base.metadata.create_all(translated_engine)
+    session_factory = sessionmaker(
+        bind=translated_engine,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    with session_factory() as setup_session:
+        order, payment = create_webhook_order_and_payment(setup_session)
+        order_id = order.id
+        provider_order_id = payment.provider_order_id or ""
+
+    app = create_test_app()
+    settings = Settings(
+        _env_file=None,
+        razorpay_webhook_secret="test_webhook_secret",
+    )
+    app.dependency_overrides[webhooks_api.get_settings] = lambda: settings
+
+    def override_get_db() -> Iterator[Session]:
+        with session_factory() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = override_get_db
+    body = webhook_body(
+        "payment.captured",
+        payment_id="pay_test_concurrent_event",
+        order_id=provider_order_id,
+    )
+    event_id = f"evt_{uuid4().hex}"
+    barrier = Barrier(2)
+
+    def deliver():
+        with TestClient(app) as test_client:
+            barrier.wait(timeout=10)
+            return post_signed_webhook(
+                test_client,
+                body,
+                event_id=event_id,
+            )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(executor.map(lambda _index: deliver(), range(2)))
+        assert all(response.status_code in {200, 503} for response in responses)
+        assert any(response.status_code == 200 for response in responses)
+        with session_factory() as verify_session:
+            stored_order = verify_session.get(Order, order_id)
+            assert stored_order is not None
+            assert stored_order.payment_status == PaymentStatus.SUCCESS.value
+            assert len(
+                verify_session.scalars(select(RazorpayWebhookEvent)).all()
+            ) == 1
+            assert len(
+                verify_session.scalars(select(CommissionLedger)).all()
+            ) == 1
+    finally:
+        engine.dispose()
+
+
+def test_failed_webhook_then_captured_webhook_completes_payment(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    payment_id = "pay_test_failed_then_captured"
+    failed_body = webhook_body(
+        "payment.failed",
+        payment_id=payment_id,
+        order_id=payment.provider_order_id or "",
+        currency=None,
+    )
+    captured_body = webhook_body(
+        "payment.captured",
+        payment_id=payment_id,
+        order_id=payment.provider_order_id or "",
+    )
+
+    failed = post_signed_webhook(
+        client,
+        failed_body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+    db_session.refresh(payment)
+    assert payment.status == PaymentStatus.FAILED.value
+    assert payment.provider_payment_id == payment_id
+    captured = post_signed_webhook(
+        client,
+        captured_body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    assert failed.status_code == 200
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert payment.provider_payment_id == payment_id
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert captured.status_code == 200
+    assert len(db_session.scalars(select(CommissionLedger)).all()) == 1
+
+
+def test_authorized_webhook_never_marks_order_paid(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    body = webhook_body(
+        "payment.authorized",
+        payment_id="pay_test_authorized_webhook",
+        order_id=payment.provider_order_id or "",
+    )
+
+    response = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    assert response.status_code == 200
+    assert payment.status == PaymentStatus.PENDING.value
+    assert payment.provider_payment_id == "pay_test_authorized_webhook"
+    assert order.payment_status == PaymentStatus.PENDING.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_unsupported_webhook_event_is_durably_ignored(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    body = webhook_body("refund.created")
+
+    response = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    event_row = db_session.scalar(select(RazorpayWebhookEvent))
+    assert response.status_code == 200
+    assert event_row is not None
+    assert event_row.outcome == RazorpayWebhookOutcome.IGNORED.value
+    assert event_row.processed_at is not None
+    assert payment.status == PaymentStatus.PENDING.value
+    assert order.payment_status == PaymentStatus.PENDING.value
+
+
+def test_capture_for_expired_order_requires_reconciliation(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    order.created_at = datetime.now(timezone.utc) - timedelta(minutes=11)
+    db_session.commit()
+    body = webhook_body(
+        "payment.captured",
+        payment_id="pay_test_expired_webhook",
+        order_id=payment.provider_order_id or "",
+    )
+
+    response = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    event_row = db_session.scalar(select(RazorpayWebhookEvent))
+    assert response.status_code == 200
+    assert order.order_status == OrderStatus.EXPIRED.value
+    assert order.payment_status == PaymentStatus.RECONCILIATION_REQUIRED.value
+    assert payment.status == PaymentStatus.LATE_CAPTURED.value
+    assert event_row is not None
+    assert event_row.outcome == RazorpayWebhookOutcome.RECONCILIATION_REQUIRED.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+@pytest.mark.parametrize(
+    ("amount", "currency"),
+    [(999, "INR"), (1000, "USD")],
+)
+def test_mismatched_capture_is_reconciled_without_commission(
+    client: TestClient,
+    db_session: Session,
+    amount: int,
+    currency: str,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    body = webhook_body(
+        "payment.captured",
+        payment_id="pay_test_mismatched_capture",
+        order_id=payment.provider_order_id or "",
+        amount=amount,
+        currency=currency,
+    )
+
+    response = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    event_row = db_session.scalar(select(RazorpayWebhookEvent))
+    assert response.status_code == 200
+    assert order.payment_status == PaymentStatus.RECONCILIATION_REQUIRED.value
+    assert payment.status == PaymentStatus.LATE_CAPTURED.value
+    assert payment.provider_payment_id == "pay_test_mismatched_capture"
+    assert event_row is not None
+    assert event_row.outcome == RazorpayWebhookOutcome.RECONCILIATION_REQUIRED.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_capture_with_unknown_provider_order_is_recorded_for_reconciliation(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    body = webhook_body(
+        "payment.captured",
+        payment_id="pay_test_unknown_order",
+        order_id="order_test_unknown_provider",
+    )
+
+    response = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    event_row = db_session.scalar(select(RazorpayWebhookEvent))
+    assert response.status_code == 200
+    assert order.payment_status == PaymentStatus.PENDING.value
+    assert payment.status == PaymentStatus.PENDING.value
+    assert event_row is not None
+    assert event_row.provider_order_id == "order_test_unknown_provider"
+    assert event_row.outcome == RazorpayWebhookOutcome.RECONCILIATION_REQUIRED.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_capture_with_another_pending_attempt_requires_reconciliation(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, failed_payment = create_webhook_order_and_payment(
+        db_session,
+        payment_status=PaymentStatus.FAILED.value,
+        provider_payment_id="pay_test_prior_failure",
+    )
+    pending_payment = Payment(
+        order_id=order.id,
+        provider_order_id=f"order_test_pending_{uuid4().hex}",
+        provider_receipt=f"bl-{uuid4().hex}",
+        amount=Decimal("10.00"),
+        currency="INR",
+        status=PaymentStatus.PENDING.value,
+        idempotency_key=f"webhook-pending-{uuid4().hex}",
+    )
+    db_session.add(pending_payment)
+    db_session.commit()
+    body = webhook_body(
+        "payment.captured",
+        payment_id="pay_test_prior_failure",
+        order_id=failed_payment.provider_order_id or "",
+    )
+
+    response = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(failed_payment)
+    db_session.refresh(pending_payment)
+    assert response.status_code == 200
+    assert order.payment_status == PaymentStatus.RECONCILIATION_REQUIRED.value
+    assert failed_payment.status == PaymentStatus.LATE_CAPTURED.value
+    assert pending_payment.status == PaymentStatus.PENDING.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_webhook_after_browser_success_does_not_duplicate_commission(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    provider_payment_id = "pay_test_browser_before_webhook"
+
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": provider_payment_id,
+                "order_id": "order_test_webhook_browser",
+                "amount": 1000,
+                "currency": "INR",
+                "status": "captured",
+            },
+        )
+
+    _, settings = configure_razorpay_mock(client, provider_handler)
+    settings.razorpay_webhook_secret = "test_webhook_secret"
+    client.app.dependency_overrides[webhooks_api.get_settings] = lambda: settings
+    order, payment = create_webhook_order_and_payment(db_session)
+    payment.provider_order_id = "order_test_webhook_browser"
+    db_session.commit()
+    user_id = db_session.get(Profile, order.customer_id)
+    assert user_id is not None
+    signature = checkout_signature(
+        settings.razorpay_key_secret or "",
+        "order_test_webhook_browser",
+        provider_payment_id,
+    )
+    browser_result = verify_payment(
+        client,
+        token_factory(order.customer_id),
+        str(order.id),
+        str(payment.id),
+        provider_order_id="order_test_webhook_browser",
+        provider_payment_id=provider_payment_id,
+        signature=signature,
+    )
+    body = webhook_body(
+        "payment.captured",
+        payment_id=provider_payment_id,
+        order_id="order_test_webhook_browser",
+    )
+
+    webhook_result = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    db_session.refresh(payment)
+    assert browser_result.status_code == 200
+    assert webhook_result.status_code == 200
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert len(db_session.scalars(select(CommissionLedger)).all()) == 1
+
+
+def test_browser_verification_after_webhook_success_returns_paid_state(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    provider_payment_id = "pay_test_webhook_before_browser"
+
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        pytest.fail("A webhook-confirmed browser replay must not fetch the provider.")
+
+    _, settings = configure_razorpay_mock(client, provider_handler)
+    settings.razorpay_webhook_secret = "test_webhook_secret"
+    client.app.dependency_overrides[webhooks_api.get_settings] = lambda: settings
+    order, payment = create_webhook_order_and_payment(db_session)
+    payment.provider_order_id = "order_test_webhook_before_browser"
+    db_session.commit()
+    body = webhook_body(
+        "payment.captured",
+        payment_id=provider_payment_id,
+        order_id="order_test_webhook_before_browser",
+    )
+    webhook_result = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+    signature = checkout_signature(
+        settings.razorpay_key_secret or "",
+        "order_test_webhook_before_browser",
+        provider_payment_id,
+    )
+
+    browser_result = verify_payment(
+        client,
+        token_factory(order.customer_id),
+        str(order.id),
+        str(payment.id),
+        provider_order_id="order_test_webhook_before_browser",
+        provider_payment_id=provider_payment_id,
+        signature=signature,
+    )
+
+    assert webhook_result.status_code == 200
+    assert browser_result.status_code == 200
+    assert browser_result.json()["attempt_status"] == PaymentStatus.SUCCESS.value
+    assert browser_result.json()["order_payment_status"] == PaymentStatus.SUCCESS.value
+    assert len(db_session.scalars(select(CommissionLedger)).all()) == 1
+
+
+def test_concurrent_browser_verification_and_webhook_post_commission_once(
+    tmp_path: Path,
+    token_factory: Callable[..., str],
+) -> None:
+    app, engine, session_factory = create_file_backed_webhook_app(
+        tmp_path / "browser-webhook-race.sqlite",
+    )
+    provider_payment_id = "pay_test_browser_webhook_race"
+    provider_order_id = "order_test_browser_webhook_race"
+    settings = Settings(
+        _env_file=None,
+        razorpay_key_id="rzp_test_fake_key",
+        razorpay_key_secret="fake_test_secret",
+        razorpay_webhook_secret="test_webhook_secret",
+    )
+    app.dependency_overrides[payments_api.get_settings] = lambda: settings
+
+    def provider_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": provider_payment_id,
+                "order_id": provider_order_id,
+                "amount": 1000,
+                "currency": "INR",
+                "status": "captured",
+            },
+        )
+
+    def override_razorpay_client() -> Iterator[RazorpayClient]:
+        razorpay = RazorpayClient(
+            settings.razorpay_key_id or "",
+            settings.razorpay_key_secret or "",
+            transport=httpx.MockTransport(provider_handler),
+        )
+        try:
+            yield razorpay
+        finally:
+            razorpay.close()
+
+    app.dependency_overrides[
+        payments_api.get_razorpay_client
+    ] = override_razorpay_client
+
+    try:
+        with session_factory() as setup_session:
+            order, payment = create_webhook_order_and_payment(setup_session)
+            payment.provider_order_id = provider_order_id
+            setup_session.commit()
+            order_id = order.id
+            attempt_id = payment.id
+            customer_id = order.customer_id
+
+        token = token_factory(customer_id)
+        signature = checkout_signature(
+            settings.razorpay_key_secret or "",
+            provider_order_id,
+            provider_payment_id,
+        )
+        body = webhook_body(
+            "payment.captured",
+            payment_id=provider_payment_id,
+            order_id=provider_order_id,
+        )
+        barrier = Barrier(2)
+
+        def verify_in_browser():
+            with TestClient(app) as test_client:
+                barrier.wait(timeout=10)
+                return verify_payment(
+                    test_client,
+                    token,
+                    str(order_id),
+                    str(attempt_id),
+                    provider_order_id=provider_order_id,
+                    provider_payment_id=provider_payment_id,
+                    signature=signature,
+                )
+
+        def deliver_webhook():
+            with TestClient(app) as test_client:
+                barrier.wait(timeout=10)
+                return post_signed_webhook(
+                    test_client,
+                    body,
+                    event_id=f"evt_{uuid4().hex}",
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            browser_future = executor.submit(verify_in_browser)
+            webhook_future = executor.submit(deliver_webhook)
+            browser_result = browser_future.result(timeout=30)
+            webhook_result = webhook_future.result(timeout=30)
+
+        with session_factory() as verify_session:
+            order = verify_session.get(Order, order_id)
+            payment = verify_session.get(Payment, attempt_id)
+            assert order is not None
+            assert payment is not None
+            assert browser_result.status_code == 200
+            assert webhook_result.status_code == 200
+            assert order.payment_status == PaymentStatus.SUCCESS.value
+            assert payment.status == PaymentStatus.SUCCESS.value
+            assert payment.provider_payment_id == provider_payment_id
+            assert len(verify_session.scalars(select(CommissionLedger)).all()) == 1
+            assert len(
+                verify_session.scalars(select(RazorpayWebhookEvent)).all()
+            ) == 1
+    finally:
+        engine.dispose()
+
+
+def test_distinct_capture_events_cannot_post_commission_twice(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    body = webhook_body(
+        "payment.captured",
+        payment_id="pay_test_distinct_events",
+        order_id=payment.provider_order_id or "",
+    )
+
+    first = post_signed_webhook(client, body, event_id=f"evt_{uuid4().hex}")
+    second = post_signed_webhook(client, body, event_id=f"evt_{uuid4().hex}")
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert len(db_session.scalars(select(CommissionLedger)).all()) == 1
+    assert len(db_session.scalars(select(RazorpayWebhookEvent)).all()) == 2
+
+
+def test_database_failure_does_not_acknowledge_webhook(
+    tmp_path: Path,
+) -> None:
+    app, engine, session_factory = create_file_backed_webhook_app(
+        tmp_path / "database-failure.sqlite",
+        fail_commit=True,
+    )
+    try:
+        with session_factory() as setup_session:
+            order, payment = create_webhook_order_and_payment(setup_session)
+            order_id = order.id
+            payment_id = payment.id
+            provider_order_id = payment.provider_order_id or ""
+        body = webhook_body(
+            "payment.captured",
+            payment_id="pay_test_database_failure",
+            order_id=provider_order_id,
+        )
+
+        with TestClient(app) as test_client:
+            response = post_signed_webhook(
+                test_client,
+                body,
+                event_id=f"evt_{uuid4().hex}",
+            )
+
+        with session_factory() as verify_session:
+            order = verify_session.get(Order, order_id)
+            payment = verify_session.get(Payment, payment_id)
+            assert order is not None
+            assert payment is not None
+            assert response.status_code == 503
+            assert payment.status == PaymentStatus.PENDING.value
+            assert order.payment_status == PaymentStatus.PENDING.value
+            assert verify_session.scalars(select(RazorpayWebhookEvent)).all() == []
+            assert verify_session.scalars(select(CommissionLedger)).all() == []
+    finally:
+        engine.dispose()
