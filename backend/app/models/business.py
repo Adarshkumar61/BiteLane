@@ -12,6 +12,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     Numeric,
@@ -187,6 +188,11 @@ class RestaurantMember(Base):
 class MenuCategory(TimestampMixin, Base):
     __tablename__ = "menu_categories"
     __table_args__ = (
+        UniqueConstraint(
+            "restaurant_id",
+            "id",
+            name="uq_menu_categories_restaurant_id_id",
+        ),
         CheckConstraint(
             "display_order >= 0",
             name="ck_menu_categories_display_order_nonnegative",
@@ -212,12 +218,20 @@ class MenuCategory(TimestampMixin, Base):
     )
 
     restaurant: Mapped[Restaurant] = relationship(back_populates="categories")
-    menu_items: Mapped[list[MenuItem]] = relationship(back_populates="category")
+    menu_items: Mapped[list[MenuItem]] = relationship(
+        back_populates="category",
+        foreign_keys="MenuItem.category_id",
+    )
 
 
 class MenuItem(TimestampMixin, Base):
     __tablename__ = "menu_items"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["restaurant_id", "category_id"],
+            ["menu_categories.restaurant_id", "menu_categories.id"],
+            name="fk_menu_items_category_same_restaurant",
+        ),
         CheckConstraint("price >= 0", name="ck_menu_items_price_nonnegative"),
         Index("ix_menu_items_restaurant_available", "restaurant_id", "is_available"),
         Index("ix_menu_items_category_id", "category_id"),
@@ -231,7 +245,7 @@ class MenuItem(TimestampMixin, Base):
     )
     category_id: Mapped[Optional[UUID]] = mapped_column(
         Uuid(as_uuid=True),
-        ForeignKey("menu_categories.id", ondelete="SET NULL"),
+        nullable=True,
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(String)
@@ -245,7 +259,10 @@ class MenuItem(TimestampMixin, Base):
     )
 
     restaurant: Mapped[Restaurant] = relationship(back_populates="menu_items")
-    category: Mapped[Optional[MenuCategory]] = relationship(back_populates="menu_items")
+    category: Mapped[Optional[MenuCategory]] = relationship(
+        back_populates="menu_items",
+        foreign_keys=[category_id],
+    )
     order_items: Mapped[list[OrderItem]] = relationship(back_populates="menu_item")
 
 
@@ -331,6 +348,10 @@ class OrderItem(Base):
         CheckConstraint("unit_price >= 0", name="ck_order_items_unit_price_nonnegative"),
         CheckConstraint("line_total >= 0", name="ck_order_items_line_total_nonnegative"),
         CheckConstraint("quantity > 0", name="ck_order_items_quantity_positive"),
+        CheckConstraint(
+            "line_total = unit_price * quantity",
+            name="ck_order_items_line_total_matches_quantity",
+        ),
         Index("ix_order_items_menu_item_id", "menu_item_id"),
     )
 

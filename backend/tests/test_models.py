@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session, configure_mappers
 from app.db.base import Base
 from app.models import (
     CommissionLedger,
+    MenuCategory,
     MenuItem,
     Order,
     OrderItem,
@@ -117,6 +118,10 @@ def test_schema_constraints_and_relationships_are_configured() -> None:
     }
     assert "price >= 0" in constraints["ck_menu_items_price_nonnegative"]
     assert "quantity > 0" in constraints["ck_order_items_quantity_positive"]
+    assert (
+        "line_total = unit_price * quantity"
+        in constraints["ck_order_items_line_total_matches_quantity"]
+    )
     assert "amount >= 0" in constraints["ck_payments_amount_nonnegative"]
 
     configure_mappers()
@@ -259,3 +264,92 @@ def test_deleting_menu_item_preserves_order_item_snapshot(db_session: Session) -
     assert order_item.menu_item_id is None
     assert order_item.item_name == "Original name"
     assert order_item.unit_price == Decimal("12.35")
+
+
+def test_menu_item_cannot_use_another_restaurants_category(db_session: Session) -> None:
+    first_restaurant = Restaurant(name="First restaurant", slug="first-restaurant")
+    second_restaurant = Restaurant(name="Second restaurant", slug="second-restaurant")
+    db_session.add_all([first_restaurant, second_restaurant])
+    db_session.flush()
+    category = MenuCategory(
+        restaurant_id=second_restaurant.id,
+        name="Second restaurant category",
+    )
+    db_session.add(category)
+    db_session.commit()
+    first_restaurant_id = first_restaurant.id
+
+    db_session.add(
+        MenuItem(
+            restaurant_id=first_restaurant_id,
+            category_id=category.id,
+            name="Invalid cross-restaurant item",
+            price=Decimal("10.00"),
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+
+def test_menu_item_can_have_no_category(db_session: Session) -> None:
+    restaurant = Restaurant(name="Uncategorized restaurant", slug="uncategorized-restaurant")
+    db_session.add(restaurant)
+    db_session.commit()
+    restaurant_id = restaurant.id
+    uncategorized_item = MenuItem(
+        restaurant_id=restaurant_id,
+        category_id=None,
+        name="Uncategorized item",
+        price=Decimal("10.00"),
+    )
+    db_session.add(uncategorized_item)
+    db_session.commit()
+    assert uncategorized_item.category_id is None
+
+
+def test_order_item_line_total_must_match_quantity_calculation(
+    db_session: Session,
+) -> None:
+    user_id = uuid4()
+    db_session.execute(
+        Base.metadata.tables["auth.users"].insert().values(id=user_id)
+    )
+    profile = Profile(id=user_id)
+    restaurant = Restaurant(name="Calculation restaurant", slug="calculation-restaurant")
+    db_session.add_all([profile, restaurant])
+    db_session.flush()
+    order = Order(
+        customer=profile,
+        restaurant=restaurant,
+        order_number="TEST-CALCULATION",
+        subtotal=Decimal("25.00"),
+        commission_amount=Decimal("2.50"),
+        restaurant_amount=Decimal("22.50"),
+        total_amount=Decimal("25.00"),
+    )
+    db_session.add(order)
+    db_session.commit()
+    order_id = order.id
+
+    correctly_calculated_item = OrderItem(
+        order_id=order_id,
+        item_name="Correct calculation",
+        unit_price=Decimal("12.50"),
+        quantity=2,
+        line_total=Decimal("25.00"),
+    )
+    db_session.add(correctly_calculated_item)
+    db_session.commit()
+    assert correctly_calculated_item.line_total == Decimal("25.00")
+
+    db_session.add(
+        OrderItem(
+            order_id=order_id,
+            item_name="Incorrect calculation",
+            unit_price=Decimal("12.50"),
+            quantity=2,
+            line_total=Decimal("24.99"),
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db_session.commit()

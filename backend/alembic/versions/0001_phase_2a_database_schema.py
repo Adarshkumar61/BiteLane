@@ -140,6 +140,11 @@ def upgrade() -> None:
         ),
         sa.ForeignKeyConstraint(["restaurant_id"], ["restaurants.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
+        sa.UniqueConstraint(
+            "restaurant_id",
+            "id",
+            name="uq_menu_categories_restaurant_id_id",
+        ),
     )
     op.create_index(
         "ix_menu_categories_restaurant_order",
@@ -169,7 +174,11 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.CheckConstraint("price >= 0", name="ck_menu_items_price_nonnegative"),
-        sa.ForeignKeyConstraint(["category_id"], ["menu_categories.id"], ondelete="SET NULL"),
+        sa.ForeignKeyConstraint(
+            ["restaurant_id", "category_id"],
+            ["menu_categories.restaurant_id", "menu_categories.id"],
+            name="fk_menu_items_category_same_restaurant",
+        ),
         sa.ForeignKeyConstraint(["restaurant_id"], ["restaurants.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
     )
@@ -258,6 +267,10 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "line_total >= 0",
             name="ck_order_items_line_total_nonnegative",
+        ),
+        sa.CheckConstraint(
+            "line_total = unit_price * quantity",
+            name="ck_order_items_line_total_matches_quantity",
         ),
         sa.CheckConstraint("quantity > 0", name="ck_order_items_quantity_positive"),
         sa.ForeignKeyConstraint(["menu_item_id"], ["menu_items.id"], ondelete="SET NULL"),
