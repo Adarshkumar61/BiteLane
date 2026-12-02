@@ -81,7 +81,15 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    has_events = op.get_bind().execute(
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        bind.execute(
+            sa.text(
+                "LOCK TABLE razorpay_webhook_events IN ACCESS EXCLUSIVE MODE"
+            )
+        )
+
+    has_events = bind.execute(
         sa.text("SELECT EXISTS (SELECT 1 FROM razorpay_webhook_events)")
     ).scalar()
     if has_events:
