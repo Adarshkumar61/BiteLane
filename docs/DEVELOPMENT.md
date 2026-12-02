@@ -189,6 +189,18 @@ npm run lint
 npm run build
 ```
 
+### Optional PostgreSQL payment concurrency tests
+
+The real PostgreSQL integration tests are in `tests/integration/test_payment_postgres.py`. Set `BITELANE_TEST_DATABASE_URL` to a direct loopback PostgreSQL connection for a database named exactly `bitelane_test`. The tests never read `DATABASE_URL`; if the dedicated variable is absent, they skip. URLs with non-loopback hosts, another database name, or connection-routing overrides are rejected.
+
+Each test creates one uniquely named `bl_test_<uuid>` schema inside `bitelane_test`, then creates tables from current SQLAlchemy metadata there. The external `auth.users` reference is mapped into that schema. Test records use unique identifiers. Concurrent requests each get a separate SQLAlchemy session and PostgreSQL connection. Fixture teardown drops only that generated schema with `CASCADE`; it does not create or drop the database, run Alembic, or touch other schemas. Razorpay calls use an HTTPX mock transport.
+
+Run just this optional suite from `backend` with:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\integration\test_payment_postgres.py -q
+```
+
 ### Provisioning the first admin
 
 Create and verify the intended user through Supabase Auth. An authorized database operator must independently verify that user's Auth UUID and corresponding `public.profiles` row, then perform a controlled, auditable role update in the restricted Supabase SQL Editor. For example:

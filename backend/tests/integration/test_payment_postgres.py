@@ -1,0 +1,761 @@
+"""Isolated PostgreSQL concurrency tests for payment and webhook endpoints.
+
+Set BITELANE_TEST_DATABASE_URL to a loopback PostgreSQL URL whose database is
+exactly `bitelane_test`. Each test creates one uniquely named schema, creates
+the current SQLAlchemy metadata there (mapping `auth.users` into that schema),
+and drops only that schema with CASCADE during teardown. The suite never runs
+Alembic or uses DATABASE_URL; Razorpay requests use an HTTPX mock transport.
+"""
+
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from threading import Barrier, Lock
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.engine.url import URL, make_url
+from sqlalchemy.exc import ArgumentError, SQLAlchemyError
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.api import payments as payments_api
+from app.api import webhooks as webhooks_api
+from app.auth.dependencies import get_customer_profile
+from app.core.config import Settings
+from app.db.base import Base
+from app.db.session import get_db
+from app.models import (
+    CommissionLedger,
+    Order,
+    OrderStatus,
+    Payment,
+    PaymentStatus,
+    Profile,
+    RazorpayWebhookEvent,
+    RazorpayWebhookOutcome,
+    Restaurant,
+    RestaurantStatus,
+)
+from app.services.razorpay_client import RazorpayClient
+
+_DATABASE_NAME = "bitelane_test"
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_TEST_KEY_ID = "rzp_test_postgres_integration"
+_TEST_KEY_SECRET = "integration-only-secret"
+_TEST_WEBHOOK_SECRET = "integration-only-webhook-secret"
+
+
+@dataclass(frozen=True)
+class PostgreSQLDatabase:
+    engine: Engine
+    session_factory: sessionmaker[Session]
+    schema: str
+
+
+@dataclass(frozen=True)
+class SeededOrder:
+    order_id: UUID
+    payment_id: UUID
+    customer_id: UUID
+    provider_order_id: str
+
+
+def _validated_database_url(raw_url: str) -> URL:
+    try:
+        database_url = make_url(raw_url)
+    except (ArgumentError, ValueError):
+        raise ValueError(
+            "BITELANE_TEST_DATABASE_URL must be a valid PostgreSQL URL; value redacted."
+        )
+
+    if database_url.drivername not in {"postgresql", "postgresql+psycopg"}:
+        raise ValueError(
+            "BITELANE_TEST_DATABASE_URL must use PostgreSQL with the psycopg driver.",
+        )
+    host = (database_url.host or "").lower().rstrip(".")
+    if host not in _LOOPBACK_HOSTS:
+        raise ValueError(
+            "Refusing PostgreSQL integration tests: host must be loopback."
+        )
+    if database_url.port not in {None, 5432}:
+        raise ValueError(
+            "Refusing PostgreSQL integration tests: only port 5432 is permitted."
+        )
+    if database_url.database != _DATABASE_NAME:
+        raise ValueError(
+            "Refusing PostgreSQL integration tests: database must be bitelane_test."
+        )
+    unsafe_options = {
+        "database",
+        "dbname",
+        "host",
+        "hostaddr",
+        "options",
+        "port",
+        "service",
+        "servicefile",
+    }
+    if unsafe_options.intersection(key.lower() for key in database_url.query):
+        raise ValueError(
+            "Refusing PostgreSQL integration tests: URL routing overrides are not allowed."
+        )
+
+    return database_url.set(drivername="postgresql+psycopg")
+
+
+def _validate_server_address(server_address: str | None) -> None:
+    if server_address is None:
+        raise ValueError(
+            "Refusing PostgreSQL integration tests: server address is unavailable."
+        )
+    try:
+        address = ipaddress.ip_address(str(server_address))
+    except ValueError:
+        raise ValueError(
+            "Refusing PostgreSQL integration tests: server address is invalid."
+        )
+    if not address.is_loopback:
+        raise ValueError(
+            "Refusing PostgreSQL integration tests: connected server is not loopback."
+        )
+
+
+def test_database_url_accepts_exact_loopback_test_database() -> None:
+    database_url = _validated_database_url(
+        "postgresql://localhost/bitelane_test"
+    )
+
+    assert database_url.drivername == "postgresql+psycopg"
+    assert database_url.host == "localhost"
+    assert database_url.port is None
+    assert database_url.database == _DATABASE_NAME
+
+
+@pytest.mark.parametrize(
+    "raw_url",
+    [
+        "postgresql://203.0.113.10/bitelane_test",
+        "postgresql://localhost:5433/bitelane_test",
+        "postgresql://localhost/other_database",
+        "postgresql://localhost/bitelane_test?hostaddr=203.0.113.10",
+    ],
+    ids=[
+        "non-loopback-host",
+        "non-default-port",
+        "wrong-database",
+        "host-routing-override",
+    ],
+)
+def test_database_url_rejects_unsafe_targets(raw_url: str) -> None:
+    with pytest.raises(ValueError):
+        _validated_database_url(raw_url)
+
+
+def test_database_url_accepts_default_port() -> None:
+    database_url = _validated_database_url(
+        "postgresql://localhost:5432/bitelane_test"
+    )
+
+    assert database_url.port == 5432
+
+
+@pytest.mark.parametrize(
+    "server_address",
+    ["127.0.0.1", "127.18.2.3", "::1"],
+    ids=["ipv4-loopback", "ipv4-loopback-range", "ipv6-loopback"],
+)
+def test_server_address_accepts_loopback_addresses(server_address: str) -> None:
+    _validate_server_address(server_address)
+
+
+def test_server_address_rejects_remote_address() -> None:
+    with pytest.raises(ValueError, match="connected server is not loopback"):
+        _validate_server_address("203.0.113.7")
+
+
+def test_server_address_rejects_null() -> None:
+    with pytest.raises(ValueError, match="server address is unavailable"):
+        _validate_server_address(None)
+
+
+@pytest.fixture
+def postgres_database() -> Iterator[PostgreSQLDatabase]:
+    raw_url = os.environ.get("BITELANE_TEST_DATABASE_URL")
+    if not raw_url:
+        pytest.skip(
+            "BITELANE_TEST_DATABASE_URL is unset; PostgreSQL integration tests skipped."
+        )
+    try:
+        database_url = _validated_database_url(raw_url)
+    except ValueError as error:
+        pytest.fail(str(error), pytrace=False)
+
+    schema = f"bl_test_{uuid4().hex}"
+    try:
+        engine = create_engine(
+            database_url,
+            pool_pre_ping=True,
+            pool_size=4,
+            max_overflow=4,
+        )
+    except (ArgumentError, ImportError):
+        pytest.skip(
+            "Local PostgreSQL integration environment is unavailable; details redacted."
+        )
+
+    schema_created = False
+    try:
+        try:
+            with engine.connect() as connection:
+                connected_database, server_address = connection.execute(
+                    text(
+                        "SELECT current_database(), inet_server_addr()"
+                    )
+                ).one()
+        except SQLAlchemyError:
+            pytest.skip(
+                "Could not connect to the isolated local PostgreSQL test database; "
+                "details redacted."
+            )
+        if connected_database != _DATABASE_NAME:
+            pytest.fail(
+                "Refusing PostgreSQL integration tests: connected database is not "
+                "bitelane_test.",
+                pytrace=False,
+            )
+        try:
+            _validate_server_address(server_address)
+        except ValueError as error:
+            pytest.fail(str(error), pytrace=False)
+
+        try:
+            with engine.begin() as connection:
+                connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+            schema_created = True
+        except SQLAlchemyError:
+            pytest.skip(
+                "Could not create an isolated schema in bitelane_test; details redacted."
+            )
+
+        scoped_engine = engine.execution_options(
+            schema_translate_map={None: schema, "auth": schema}
+        )
+        try:
+            Base.metadata.create_all(scoped_engine)
+        except SQLAlchemyError:
+            pytest.fail(
+                "Could not create the current BiteLane model schema in the isolated "
+                "test schema; details redacted.",
+                pytrace=False,
+            )
+
+        yield PostgreSQLDatabase(
+            engine=engine,
+            session_factory=sessionmaker(
+                bind=scoped_engine,
+                autoflush=False,
+                expire_on_commit=False,
+            ),
+            schema=schema,
+        )
+    finally:
+        if schema_created:
+            try:
+                with engine.begin() as connection:
+                    connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+            except SQLAlchemyError:
+                pytest.fail(
+                    "Could not remove the isolated PostgreSQL test schema; "
+                    "manual cleanup may be required.",
+                    pytrace=False,
+                )
+        engine.dispose()
+
+
+def _seed_order(
+    database: PostgreSQLDatabase,
+    *,
+    created_at: datetime | None = None,
+) -> SeededOrder:
+    suffix = uuid4().hex
+    customer_id = uuid4()
+    provider_order_id = f"order_{suffix}"
+    with database.session_factory() as session:
+        session.execute(
+            Base.metadata.tables["auth.users"].insert().values(id=customer_id)
+        )
+        profile = Profile(id=customer_id, role="customer")
+        restaurant = Restaurant(
+            name=f"PostgreSQL test cafe {suffix}",
+            slug=f"pg-test-{suffix}",
+            status=RestaurantStatus.APPROVED.value,
+        )
+        session.add_all([profile, restaurant])
+        session.flush()
+
+        order = Order(
+            customer_id=customer_id,
+            restaurant_id=restaurant.id,
+            order_number=f"BLPG-{suffix}",
+            subtotal=Decimal("10.00"),
+            commission_amount=Decimal("0.50"),
+            restaurant_amount=Decimal("9.50"),
+            total_amount=Decimal("10.00"),
+            order_status=OrderStatus.PENDING_ACCEPTANCE.value,
+            payment_status=PaymentStatus.PENDING.value,
+            created_at=created_at or datetime.now(timezone.utc),
+        )
+        session.add(order)
+        session.flush()
+        payment = Payment(
+            order_id=order.id,
+            provider="razorpay",
+            provider_order_id=provider_order_id,
+            provider_receipt=f"bl-{suffix}",
+            amount=Decimal("10.00"),
+            currency="INR",
+            status=PaymentStatus.PENDING.value,
+            idempotency_key=f"pg-test-{suffix}",
+        )
+        session.add(payment)
+        session.commit()
+        return SeededOrder(
+            order_id=order.id,
+            payment_id=payment.id,
+            customer_id=customer_id,
+            provider_order_id=provider_order_id,
+        )
+
+
+def _create_app(
+    database: PostgreSQLDatabase,
+    seeded: SeededOrder,
+    provider_payment_id: str,
+) -> FastAPI:
+    app = FastAPI()
+    app.include_router(payments_api.router)
+    app.include_router(webhooks_api.router)
+    app.state.connection_pids = []
+    app.state.connection_pids_lock = Lock()
+    app.state.request_barrier = None
+
+    settings = Settings(
+        _env_file=None,
+        razorpay_key_id=_TEST_KEY_ID,
+        razorpay_key_secret=_TEST_KEY_SECRET,
+        razorpay_webhook_secret=_TEST_WEBHOOK_SECRET,
+    )
+
+    def override_get_db() -> Iterator[Session]:
+        with database.session_factory() as session:
+            backend_pid = session.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar_one()
+            with app.state.connection_pids_lock:
+                app.state.connection_pids.append(backend_pid)
+            barrier = app.state.request_barrier
+            if barrier is not None:
+                barrier.wait(timeout=20)
+            yield session
+
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        expected_path = f"/v1/payments/{provider_payment_id}"
+        if request.method != "GET" or request.url.path != expected_path:
+            return httpx.Response(502, json={"error": "Unexpected mocked request"})
+        return httpx.Response(
+            200,
+            json={
+                "id": provider_payment_id,
+                "order_id": seeded.provider_order_id,
+                "amount": 1000,
+                "currency": "INR",
+                "status": "captured",
+            },
+        )
+
+    def override_razorpay_client() -> Iterator[RazorpayClient]:
+        client = RazorpayClient(
+            _TEST_KEY_ID,
+            _TEST_KEY_SECRET,
+            transport=httpx.MockTransport(provider_handler),
+        )
+        try:
+            yield client
+        finally:
+            client.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[payments_api.get_customer_profile] = lambda: Profile(
+        id=seeded.customer_id,
+        role="customer",
+    )
+    app.dependency_overrides[payments_api.get_settings] = lambda: settings
+    app.dependency_overrides[webhooks_api.get_settings] = lambda: settings
+    app.dependency_overrides[
+        payments_api.get_razorpay_client
+    ] = override_razorpay_client
+    return app
+
+
+def _webhook_body(
+    event_type: str,
+    seeded: SeededOrder,
+    payment_id: str,
+) -> bytes:
+    payment_status = {
+        "payment.authorized": "authorized",
+        "payment.captured": "captured",
+        "payment.failed": "failed",
+    }[event_type]
+    return json.dumps(
+        {
+            "entity": "event",
+            "event": event_type,
+            "contains": ["payment"],
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": payment_id,
+                        "order_id": seeded.provider_order_id,
+                        "amount": 1000,
+                        "currency": "INR",
+                        "status": payment_status,
+                    }
+                }
+            },
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _post_webhook(
+    client: TestClient,
+    body: bytes,
+    event_id: str,
+) -> httpx.Response:
+    signature = hmac.new(
+        _TEST_WEBHOOK_SECRET.encode("utf-8"),
+        body,
+        hashlib.sha256,
+    ).hexdigest()
+    return client.post(
+        "/webhooks/razorpay",
+        content=body,
+        headers={
+            "X-Razorpay-Signature": signature,
+            "x-razorpay-event-id": event_id,
+        },
+    )
+
+
+def _post_browser_verification(
+    client: TestClient,
+    seeded: SeededOrder,
+    provider_payment_id: str,
+) -> httpx.Response:
+    signature = hmac.new(
+        _TEST_KEY_SECRET.encode("utf-8"),
+        f"{seeded.provider_order_id}|{provider_payment_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return client.post(
+        f"/orders/{seeded.order_id}/payments/{seeded.payment_id}/verify",
+        json={
+            "razorpay_order_id": seeded.provider_order_id,
+            "razorpay_payment_id": provider_payment_id,
+            "razorpay_signature": signature,
+        },
+    )
+
+
+def _run_concurrently(
+    app: FastAPI,
+    requests: list[Callable[[TestClient], httpx.Response]],
+) -> list[httpx.Response]:
+    start_barrier = Barrier(len(requests))
+    app.state.request_barrier = Barrier(len(requests))
+    pid_start = len(app.state.connection_pids)
+
+    def run_request(
+        request: Callable[[TestClient], httpx.Response],
+    ) -> httpx.Response:
+        with TestClient(app) as client:
+            start_barrier.wait(timeout=20)
+            return request(client)
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(requests)) as executor:
+            futures = [executor.submit(run_request, request) for request in requests]
+            responses = [future.result(timeout=40) for future in futures]
+    finally:
+        app.state.request_barrier = None
+
+    backend_pids = app.state.connection_pids[pid_start:]
+    assert len(backend_pids) == len(requests)
+    assert len(set(backend_pids)) == len(requests)
+    return responses
+
+
+def _read_payment_state(
+    database: PostgreSQLDatabase,
+    seeded: SeededOrder,
+) -> tuple[Order, Payment, list[CommissionLedger], list[RazorpayWebhookEvent]]:
+    with database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        payment = session.get(Payment, seeded.payment_id)
+        assert order is not None
+        assert payment is not None
+        ledger_entries = session.scalars(
+            select(CommissionLedger).where(
+                CommissionLedger.order_id == seeded.order_id
+            )
+        ).all()
+        webhook_events = session.scalars(
+            select(RazorpayWebhookEvent).where(
+                RazorpayWebhookEvent.provider_order_id
+                == seeded.provider_order_id
+            )
+        ).all()
+        return order, payment, list(ledger_entries), list(webhook_events)
+
+
+def test_browser_verification_races_webhook_capture(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_order(postgres_database)
+    provider_payment_id = f"pay_{uuid4().hex}"
+    app = _create_app(postgres_database, seeded, provider_payment_id)
+    body = _webhook_body("payment.captured", seeded, provider_payment_id)
+    responses = _run_concurrently(
+        app,
+        [
+            lambda client: _post_browser_verification(
+                client,
+                seeded,
+                provider_payment_id,
+            ),
+            lambda client: _post_webhook(client, body, f"evt_{uuid4().hex}"),
+        ],
+    )
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert responses[0].json()["attempt_status"] == PaymentStatus.SUCCESS.value
+    assert responses[1].json() == {"status": "accepted"}
+    order, payment, ledger_entries, webhook_events = _read_payment_state(
+        postgres_database,
+        seeded,
+    )
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert payment.provider_payment_id == provider_payment_id
+    assert len(ledger_entries) == 1
+    assert len(webhook_events) == 1
+
+
+def test_concurrent_duplicate_webhook_delivery_is_idempotent(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_order(postgres_database)
+    provider_payment_id = f"pay_{uuid4().hex}"
+    app = _create_app(postgres_database, seeded, provider_payment_id)
+    body = _webhook_body("payment.captured", seeded, provider_payment_id)
+    event_id = f"evt_{uuid4().hex}"
+
+    responses = _run_concurrently(
+        app,
+        [
+            lambda client: _post_webhook(client, body, event_id),
+            lambda client: _post_webhook(client, body, event_id),
+        ],
+    )
+
+    assert all(
+        response.status_code == 200
+        and response.json() == {"status": "accepted"}
+        for response in responses
+    )
+    order, payment, ledger_entries, webhook_events = _read_payment_state(
+        postgres_database,
+        seeded,
+    )
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert payment.provider_payment_id == provider_payment_id
+    assert len(ledger_entries) == 1
+    assert len(webhook_events) == 1
+
+
+def test_competing_captured_payment_ids_require_reconciliation(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_order(postgres_database)
+    first_payment_id = f"pay_{uuid4().hex}"
+    second_payment_id = f"pay_{uuid4().hex}"
+    app = _create_app(postgres_database, seeded, first_payment_id)
+    first_body = _webhook_body("payment.captured", seeded, first_payment_id)
+    second_body = _webhook_body("payment.captured", seeded, second_payment_id)
+
+    responses = _run_concurrently(
+        app,
+        [
+            lambda client: _post_webhook(
+                client,
+                first_body,
+                f"evt_{uuid4().hex}",
+            ),
+            lambda client: _post_webhook(
+                client,
+                second_body,
+                f"evt_{uuid4().hex}",
+            ),
+        ],
+    )
+
+    assert all(response.status_code == 200 for response in responses)
+    order, payment, ledger_entries, webhook_events = _read_payment_state(
+        postgres_database,
+        seeded,
+    )
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert payment.provider_payment_id in {first_payment_id, second_payment_id}
+    assert len(ledger_entries) == 1
+    assert len(webhook_events) == 2
+    reconciliation_events = [
+        event
+        for event in webhook_events
+        if event.outcome == RazorpayWebhookOutcome.RECONCILIATION_REQUIRED.value
+    ]
+    processed_events = [
+        event
+        for event in webhook_events
+        if event.outcome == RazorpayWebhookOutcome.PROCESSED.value
+    ]
+    assert len(reconciliation_events) == 1
+    assert reconciliation_events[0].error_reason == "provider_payment_id_mismatch"
+    assert reconciliation_events[0].provider_payment_id != payment.provider_payment_id
+    assert len(processed_events) == 1
+    assert processed_events[0].provider_payment_id == payment.provider_payment_id
+
+
+def test_failed_payment_can_be_followed_by_capture(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_order(postgres_database)
+    provider_payment_id = f"pay_{uuid4().hex}"
+    app = _create_app(postgres_database, seeded, provider_payment_id)
+    failed_body = _webhook_body("payment.failed", seeded, provider_payment_id)
+    captured_body = _webhook_body("payment.captured", seeded, provider_payment_id)
+
+    with TestClient(app) as client:
+        failed_response = _post_webhook(
+            client,
+            failed_body,
+            f"evt_{uuid4().hex}",
+        )
+        captured_response = _post_webhook(
+            client,
+            captured_body,
+            f"evt_{uuid4().hex}",
+        )
+
+    assert failed_response.status_code == 200
+    assert captured_response.status_code == 200
+    order, payment, ledger_entries, webhook_events = _read_payment_state(
+        postgres_database,
+        seeded,
+    )
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert payment.provider_payment_id == provider_payment_id
+    assert len(ledger_entries) == 1
+    assert len(webhook_events) == 2
+    assert {
+        event.event_type: event.outcome for event in webhook_events
+    } == {
+        "payment.failed": RazorpayWebhookOutcome.PROCESSED.value,
+        "payment.captured": RazorpayWebhookOutcome.PROCESSED.value,
+    }
+
+
+def test_capture_after_order_expiry_requires_reconciliation(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_order(
+        postgres_database,
+        created_at=datetime.now(timezone.utc) - timedelta(minutes=11),
+    )
+    provider_payment_id = f"pay_{uuid4().hex}"
+    app = _create_app(postgres_database, seeded, provider_payment_id)
+    body = _webhook_body("payment.captured", seeded, provider_payment_id)
+
+    with TestClient(app) as client:
+        response = _post_webhook(client, body, f"evt_{uuid4().hex}")
+
+    assert response.status_code == 200
+    order, payment, ledger_entries, webhook_events = _read_payment_state(
+        postgres_database,
+        seeded,
+    )
+    assert order.order_status == OrderStatus.EXPIRED.value
+    assert order.payment_status == PaymentStatus.RECONCILIATION_REQUIRED.value
+    assert payment.status == PaymentStatus.LATE_CAPTURED.value
+    assert payment.provider_payment_id == provider_payment_id
+    assert ledger_entries == []
+    assert len(webhook_events) == 1
+    assert (
+        webhook_events[0].outcome
+        == RazorpayWebhookOutcome.RECONCILIATION_REQUIRED.value
+    )
+
+
+def test_distinct_concurrent_capture_events_post_commission_once(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_order(postgres_database)
+    provider_payment_id = f"pay_{uuid4().hex}"
+    app = _create_app(postgres_database, seeded, provider_payment_id)
+    body = _webhook_body("payment.captured", seeded, provider_payment_id)
+
+    responses = _run_concurrently(
+        app,
+        [
+            lambda client: _post_webhook(
+                client,
+                body,
+                f"evt_{uuid4().hex}",
+            ),
+            lambda client: _post_webhook(
+                client,
+                body,
+                f"evt_{uuid4().hex}",
+            ),
+        ],
+    )
+
+    assert all(response.status_code == 200 for response in responses)
+    order, payment, ledger_entries, webhook_events = _read_payment_state(
+        postgres_database,
+        seeded,
+    )
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert payment.provider_payment_id == provider_payment_id
+    assert len(ledger_entries) == 1
+    assert len(webhook_events) == 2
+    assert all(
+        event.outcome == RazorpayWebhookOutcome.PROCESSED.value
+        for event in webhook_events
+    )
