@@ -2,7 +2,7 @@
 
 Campus food marketplace. One web app, three roles — customer, restaurant, and admin — with FastAPI as the business-logic authority and PostgreSQL as the source of truth.
 
-Phase 1 established the engineering foundation: repository layout, frontend shell and landing page, backend shell and health check. Phase 2A adds the SQLAlchemy business schema and a review-only Alembic migration; authentication endpoints and payment processing are not implemented.
+Phase 1 established the engineering foundation. Phase 2A added the SQLAlchemy business schema. Phase 2B adds Supabase Auth integration, FastAPI JWT verification and authorization, and signup profile provisioning. Payments and marketplace operations remain out of scope.
 
 ## Quick start
 

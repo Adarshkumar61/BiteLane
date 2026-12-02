@@ -37,7 +37,7 @@ npm run dev
 - Production build: `npm run build`
 - Preview build: `npm run preview`
 
-`VITE_API_BASE_URL` defaults in `.env.example` to `http://localhost:8000`. The landing page still renders if the API is not running.
+`VITE_API_BASE_URL` defaults in `.env.example` to `http://localhost:8000`. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` (or the legacy public `VITE_SUPABASE_ANON_KEY`) for signup/login. Only a public publishable/anon key belongs in frontend variables; never use the service-role key.
 
 ## Backend
 
@@ -69,7 +69,9 @@ pytest
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Leave it empty until Supabase PostgreSQL is provisioned. Phase 2A adds `0001_phase_2a_database_schema`, but it is intentionally unapplied pending schema review and explicit approval. Do not run migrations against Supabase yet.
+Set `DATABASE_URL` for profile-backed auth and authorization endpoints. The API can still start and serve `/health` without it. Phase 2A adds `0001_phase_2a_database_schema`; Phase 2B adds `0002_auth_profile`. Both migrations are review-only and must not be run against Supabase until explicitly approved.
+
+The backend needs `SUPABASE_URL` to retrieve the project's asymmetric JWKS. Configure an ES256 or RS256 signing key in Supabase. Projects that only use legacy HS256 have no JWKS keys; this implementation rejects that configuration instead of using a shared secret or silently making an insecure fallback. Supabase's documented alternative is to verify the token through its Auth `/user` endpoint with the publishable key, but that fallback is not implemented.
 
 ```powershell
 cd backend
@@ -78,6 +80,13 @@ alembic current
 ```
 
 That command requires a real `DATABASE_URL`. Run local backend tests without production credentials using `pytest`.
+
+Run frontend checks from `frontend`:
+
+```powershell
+npm run lint
+npm run build
+```
 
 ## CORS
 
@@ -91,6 +100,6 @@ http://localhost:5173,http://127.0.0.1:5173
 
 Do not put `SUPABASE_SERVICE_ROLE_KEY`, `RAZORPAY_KEY_SECRET`, or `RAZORPAY_WEBHOOK_SECRET` in any `VITE_` variable or frontend source file.
 
-## Phase 2A limits
+## Phase 2B limits
 
-The initial business schema is implemented, but do not implement authentication endpoints, frontend features, payment processing, settlements, or refunds until the next phase is approved. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.
+Authentication and profile provisioning are implemented, but do not implement dashboards, restaurant/menu/order APIs, payment processing, settlements, or refunds until a later phase is approved. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.

@@ -2,7 +2,7 @@
 
 Approved technical architecture for implementation. Do not silently change the stack, database, authentication, payments, order workflow, roles, or business model.
 
-The current implementation phase is Phase 2A: the business schema and its initial Alembic migration are defined. The migration is not applied to Supabase until it has been reviewed and explicitly approved.
+The current implementation phase is Phase 2B: Supabase Auth integration and FastAPI authorization are implemented. The Phase 2A and 2B Alembic migrations are review-only and must not be applied to Supabase until approved.
 
 ## System shape
 
@@ -36,7 +36,7 @@ Deployed on Vercel.
 
 ### Backend
 
-Python 3.10 compatible, FastAPI, SQLAlchemy 2.x, Pydantic, Alembic, Pytest.
+Python 3.10 compatible, FastAPI, SQLAlchemy 2.x, Pydantic, Alembic, PyJWT, Pytest.
 
 Hosted on managed Python infrastructure.
 
@@ -104,6 +104,15 @@ Phase 1 starts without production credentials. The landing page and `GET /health
 
 Profiles reference Supabase Auth's `auth.users(id)`; the application does not create a second credential store. FastAPI remains responsible for authorization and business rules. The schema provides relational constraints and is compatible with later Row Level Security policies, but RLS does not replace authorization in FastAPI or make a privileged database connection safe for direct client access.
 
+## Authentication and authorization
+
+- The browser uses `@supabase/supabase-js` with only the publishable/anon key. The SDK manages the PKCE session, persistence, refresh, signup, login, and local logout. The client-side protected route is only a navigation aid; it is not an API security boundary.
+- FastAPI verifies Supabase access-token signatures using the project's asymmetric JWKS at `/auth/v1/.well-known/jwks.json`. It checks the signature, issuer, `authenticated` audience, expiry, user subject, and algorithm. The JWKS cache is limited to five minutes and PyJWT refreshes it when a token's key ID is not in the cached set.
+- The backend does not verify tokens using the service-role key or legacy JWT secret. Supabase documents that legacy HS256 projects do not publish public JWKS keys and recommends verifying those tokens with the Auth `/user` endpoint using the publishable key, or migrating to an asymmetric signing key. That network fallback is not implemented here: configure an asymmetric signing key before using the FastAPI bearer-authenticated endpoints; an empty JWKS is surfaced as a configuration error.
+- Signup provisioning runs in a `SECURITY DEFINER` trigger with an empty `search_path`, fully qualified table names, fixed `customer` role, and `ON CONFLICT DO NOTHING`. User-editable metadata is never used for authorization or role assignment. Existing profile rows are preserved during backfill.
+- Customer/admin permissions are read from `public.profiles`; restaurant permissions are queried by both authenticated user ID and requested restaurant ID. Owner/manager-only actions check the stored membership role.
+- The provisioning migration enables RLS on `public.profiles` and creates no client policies. The API's current `DATABASE_URL` connection does not automatically carry the caller's Supabase JWT or set `auth.uid()` transaction context; a privileged database role may bypass RLS. Therefore RLS is not an authorization boundary for FastAPI requests, and every API operation must enforce database-backed authorization explicitly.
+
 ## Payments
 
 Razorpay is the payment provider. Razorpay Route is the approved marketplace settlement approach, pending provider eligibility and account approval.
@@ -114,6 +123,6 @@ The Phase 2A schema includes payment records, commission ledger entries, and ord
 
 The API uses structured application logging configured at process start. `GET /health` is a liveness check and does not imply database connectivity.
 
-## Phase 2A boundaries
+## Phase 2B boundaries
 
-This phase defines database models and one migration for profiles, restaurants, memberships, menus, orders, payments, commissions, pickup verifications, and order status history. It does not implement authentication endpoints, authorization flows, frontend features, cart, checkout, payment processing, settlements, or refunds.
+This phase adds signup/login/logout, a small account page, protected-route handling, backend identity and authorization dependencies, `/auth/me`, and profile provisioning. It does not implement dashboards, restaurant/menu/order APIs, cart, checkout, payment processing, settlements, or refunds.

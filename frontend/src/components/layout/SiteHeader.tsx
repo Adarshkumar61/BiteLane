@@ -1,6 +1,8 @@
 import { Menu, UtensilsCrossed, X } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import { useAuth } from '@/auth/AuthContext'
 import { Container } from '@/components/ui/Container'
+import { buttonClassName } from '@/components/ui/Button'
 import { useUiStore } from '@/stores/ui-store'
 
 const links = [
@@ -10,6 +12,7 @@ const links = [
 ]
 
 export function SiteHeader() {
+  const { session, loading } = useAuth()
   const mobileNavOpen = useUiStore((state) => state.mobileNavOpen)
   const setMobileNavOpen = useUiStore((state) => state.setMobileNavOpen)
 
@@ -31,16 +34,34 @@ export function SiteHeader() {
           ))}
         </nav>
 
-        <button
-          type="button"
-          className="rounded-full p-2 text-ink md:hidden"
-          aria-expanded={mobileNavOpen}
-          aria-controls="mobile-nav"
-          onClick={() => setMobileNavOpen(!mobileNavOpen)}
-        >
-          {mobileNavOpen ? <X size={22} /> : <Menu size={22} />}
-          <span className="sr-only">Toggle navigation</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {!loading ? (
+            session ? (
+              <Link to="/app" className={buttonClassName('ghost', 'px-4 py-2')}>
+                Account
+              </Link>
+            ) : (
+              <>
+                <Link to="/login" className="px-3 py-2 text-sm font-semibold">
+                  Sign in
+                </Link>
+                <Link to="/signup" className={buttonClassName('primary', 'px-4 py-2')}>
+                  Sign up
+                </Link>
+              </>
+            )
+          ) : null}
+          <button
+            type="button"
+            className="rounded-full p-2 text-ink md:hidden"
+            aria-expanded={mobileNavOpen}
+            aria-controls="mobile-nav"
+            onClick={() => setMobileNavOpen(!mobileNavOpen)}
+          >
+            {mobileNavOpen ? <X size={22} /> : <Menu size={22} />}
+            <span className="sr-only">Toggle navigation</span>
+          </button>
+        </div>
       </Container>
 
       {mobileNavOpen ? (
