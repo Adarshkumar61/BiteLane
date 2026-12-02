@@ -2,6 +2,7 @@ import type { Session } from '@supabase/supabase-js'
 import {
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react'
@@ -24,6 +25,7 @@ function getConfiguredClient() {
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
+  const authStateRevision = useRef(0)
   const [state, setState] = useState<AuthState>({
     session: null,
     loading: Boolean(supabase),
@@ -36,10 +38,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     let active = true
+    const initialRevision = authStateRevision.current
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, session) => {
       if (active) {
+        authStateRevision.current += 1
         setState({ session, loading: false, initializationError: null })
       }
     })
@@ -47,7 +51,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void supabase.auth
       .getSession()
       .then(({ data, error }) => {
-        if (active) {
+        if (active && authStateRevision.current === initialRevision) {
           setState({
             session: error ? null : data.session,
             loading: false,
@@ -56,7 +60,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       })
       .catch((error: unknown) => {
-        if (active) {
+        if (active && authStateRevision.current === initialRevision) {
           setState({
             session: null,
             loading: false,
@@ -84,6 +88,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (error) {
           throw error
         }
+        authStateRevision.current += 1
         setState({
           session: data.session,
           loading: false,
@@ -96,12 +101,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           password,
           options: {
             data: { full_name: fullName },
-            emailRedirectTo: window.location.origin,
+            emailRedirectTo: `${window.location.origin}/auth/callback`,
           },
         })
         if (error) {
           throw error
         }
+        authStateRevision.current += 1
         setState({
           session: data.session,
           loading: false,
@@ -114,6 +120,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (error) {
           throw error
         }
+        authStateRevision.current += 1
+        setState({
+          session: null,
+          loading: false,
+          initializationError: null,
+        })
       },
     }),
     [state],

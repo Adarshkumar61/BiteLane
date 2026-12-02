@@ -11,21 +11,21 @@ export function SignupPage() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
-  const [message, setMessage] = useState<string | null>(null)
+  const [confirmationEmail, setConfirmationEmail] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const navigate = useNavigate()
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setError(null)
-    setMessage(null)
+    setConfirmationEmail(null)
     setSubmitting(true)
     try {
       const hasSession = await signUp(email, password, fullName)
       if (hasSession) {
         navigate('/app', { replace: true })
       } else {
-        setMessage('Check your email to confirm your account, then sign in.')
+        setConfirmationEmail(email)
       }
     } catch (caught: unknown) {
       setError(caught instanceof Error ? caught.message : 'Sign up failed.')
@@ -77,7 +77,17 @@ export function SignupPage() {
             />
           </label>
           {error ? <p className="text-sm text-red-700" role="alert">{error}</p> : null}
-          {message ? <p className="text-sm text-sage" role="status">{message}</p> : null}
+          {confirmationEmail ? (
+            <div className="space-y-3 rounded-xl bg-sage/10 p-4" role="status">
+              <p className="text-sm text-sage">
+                We sent a verification email to <strong>{confirmationEmail}</strong>. Open
+                the link in that email to verify your account.
+              </p>
+              <Link className={buttonClassName('ghost', 'px-4 py-2')} to="/login">
+                Sign in
+              </Link>
+            </div>
+          ) : null}
           {!isConfigured ? (
             <p className="text-sm text-red-700" role="alert">
               Configure the Supabase URL and publishable key to enable sign up.
