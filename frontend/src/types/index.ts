@@ -122,3 +122,50 @@ export type PublicRestaurantMenu = {
   categories: PublicMenuCategory[]
   uncategorized_items: PublicMenuItem[]
 }
+
+export type OrderStatus =
+  | 'pending_acceptance'
+  | 'accepted'
+  | 'preparing'
+  | 'ready_for_pickup'
+  | 'completed'
+  | 'rejected'
+  | 'cancelled'
+
+export type PaymentStatus = 'pending' | 'success' | 'failed' | 'refunded'
+
+export type OrderCreateRequest = {
+  restaurant_slug: string
+  items: Array<{
+    menu_item_id: string
+    quantity: number
+  }>
+  special_instructions?: string | null
+}
+
+export type OrderItemSnapshot = {
+  menu_item_id: string | null
+  item_name: string
+  unit_price: string
+  quantity: number
+  line_total: string
+}
+
+export type CustomerOrder = {
+  id: string
+  order_number: string
+  restaurant: {
+    name: string
+    slug: string
+  }
+  subtotal: string
+  commission_amount: string
+  restaurant_amount: string
+  total_amount: string
+  order_status: OrderStatus
+  payment_status: PaymentStatus
+  special_instructions: string | null
+  created_at: string
+  updated_at: string
+  items: OrderItemSnapshot[]
+}

@@ -69,7 +69,7 @@ pytest
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Set `DATABASE_URL` for profile-backed auth, restaurant application, and authorization endpoints. The API can still start and serve `/health` without it. `0001_phase_2a_database_schema` and `0002_auth_profile` define the existing schema; the project reports these migrations applied to the development Supabase database. Phase 3A required no migration. This implementation did not connect to or independently verify the live database. Check the target database revision with `alembic current` before any database operation; do not reapply migrations that are already recorded.
+Set `DATABASE_URL` for profile-backed auth, restaurant, and order endpoints. The API can still start and serve `/health` without it. `0001_phase_2a_database_schema` and `0002_auth_profile` define the existing schema; the project reports these migrations applied to the development Supabase database. Phase 3D-1 adds `0003_order_idempotency` for the customer-scoped order idempotency key and payload hash. This new migration has not been applied to Supabase. No live database connection or migration was performed for this phase. Before applying it, review the migration and confirm the target revision with `alembic current`.
 
 ## Restaurant applications
 
@@ -112,7 +112,79 @@ The API filters restaurant status in SQL. Detail responses include active catego
 
 The frontend homepage (`/`) loads the public restaurant list; `/r/{slug}` is a read-only menu page. These routes use anonymous public API functions. Protected restaurant-management endpoints continue to use the authenticated API helper and remain membership-, status-, and role-checked by FastAPI. No customer discovery or menu call is made directly to Supabase.
 
-No schema or migration change is required. The browsing phase does not include cart, orders, checkout, payment processing, or delivery.
+Public browsing itself does not change the schema. See the Phase 3D-1 section below for cart and order behavior.
+
+## Customer cart and order foundation
+
+The public menu page allows adding items to a persisted, single-restaurant cart. Cart storage contains only the restaurant slug, menu-item IDs, and quantities; displayed prices are loaded from the public menu and are not authoritative. Replacing a different restaurant's cart requires confirmation. Quantity is limited to 1–99 per item. Removed/unavailable menu items can be removed from the cart, and the cart can be cleared.
+
+`/cart` is available to guests and signed-in customers. Guests receive a sign-in action before order creation. The page clearly states that payment integration is not yet available and does not create or confirm an order. The backend order APIs are ready, but no frontend payment/checkout flow is active.
+
+Backend order endpoints:
+
+- `POST /orders` — customer-only; accepts `restaurant_slug`, unique menu-item IDs with quantities, optional `special_instructions`, and a required `Idempotency-Key` header. FastAPI derives the customer, restaurant ID, prices, totals, statuses, and order number.
+- `GET /orders/mine` — returns only the authenticated customer's orders.
+- `GET /orders/{order_id}` — returns one of the authenticated customer's orders; another customer's order is hidden as 404.
+
+Example creation request:
+
+```http
+POST /orders
+Authorization: Bearer <SUPABASE_ACCESS_TOKEN>
+Idempotency-Key: 7a10a07a-29b6-49af-977c-1d2d17e12e37
+Content-Type: application/json
+
+{
+  "restaurant_slug": "campus-cafe",
+  "items": [
+    { "menu_item_id": "00000000-0000-4000-8000-000000000001", "quantity": 2 }
+  ],
+  "special_instructions": "No onions"
+}
+```
+
+The server rejects unknown fields such as `customer_id`, `restaurant_id`, `unit_price`, `subtotal`, or status values. A successful response uses HTTP 201; a matching retry uses HTTP 200 and returns the same order ID. Example response:
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000010",
+  "order_number": "BL-0123456789ABCDEF0123456789ABCDEF",
+  "restaurant": { "name": "Campus Cafe", "slug": "campus-cafe" },
+  "subtotal": "160.00",
+  "commission_amount": "4.80",
+  "restaurant_amount": "155.20",
+  "total_amount": "160.00",
+  "order_status": "pending_acceptance",
+  "payment_status": "pending",
+  "special_instructions": "No onions",
+  "created_at": "2026-12-02T10:00:00Z",
+  "updated_at": "2026-12-02T10:00:00Z",
+  "items": [
+    {
+      "menu_item_id": "00000000-0000-4000-8000-000000000001",
+      "item_name": "Veg Bowl",
+      "unit_price": "80.00",
+      "quantity": 2,
+      "line_total": "160.00"
+    }
+  ]
+}
+```
+
+Order creation requires an approved restaurant, available items, and active categories where an item is categorized. The API locks and revalidates the restaurant and requested menu rows before it stores immutable item-name/price snapshots. It atomically writes the order, snapshots, and initial `pending_acceptance` status-history record. New orders use `payment_status=pending`; creation does not mean payment success or restaurant acceptance. The API response omits pickup verification data and idempotency internals. No unpaid-order endpoint is available to restaurant users.
+
+Configure the server-side commission fraction with `COMMISSION_RATE`; the default is `0.03` (3%). It is calculated only on the food subtotal. Amounts use Decimal and round to two places with `ROUND_HALF_UP`; restaurant share is subtotal minus commission, and customer total equals subtotal. No taxes or gateway fees are added. No commission ledger entry is created before verified payment.
+
+`Idempotency-Key` values are unique per customer at the database level. The API stores a SHA-256 hash of the canonical effective request; item order does not affect the hash, and blank special instructions normalize to null. Repeating the same key and payload returns the original order; changing the payload with a used key returns HTTP 409. The database unique constraint resolves concurrent duplicate submissions. SQLite test fixtures do not implement PostgreSQL `FOR UPDATE`, so production row-lock concurrency has not been integration-tested.
+
+The new migration is named `0003_order_idempotency`. It adds nullable key/hash columns (to preserve existing orders), requires the two fields to be paired, and uniquely constrains the customer/key pair. API-created orders always set both values. After review and approval, the command to apply the migration to the configured target is:
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m alembic upgrade head
+```
+
+Do not run it until the migration is approved and `alembic current` confirms the expected starting revision. This command was not run during Phase 3D-1.
 
 Run the backend and frontend checks locally:
 
@@ -166,6 +238,6 @@ http://localhost:5173,http://127.0.0.1:5173
 
 Do not put `SUPABASE_SERVICE_ROLE_KEY`, `RAZORPAY_KEY_SECRET`, or `RAZORPAY_WEBHOOK_SECRET` in any `VITE_` variable or frontend source file.
 
-## Phase 3C limits
+## Phase 3D-1 limits
 
-Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, and anonymous approved-restaurant browsing are implemented. Cart, orders, checkout, payments, settlements, refunds, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.
+Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, anonymous approved-restaurant browsing, customer cart, and unpaid order APIs are implemented. Razorpay, payment processing, successful payment updates, restaurant order acceptance/preparation, refunds, commission ledger posting, pickup verification, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.

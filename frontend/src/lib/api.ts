@@ -15,6 +15,8 @@ import type {
   RestaurantProfileUpdate,
   PublicRestaurant,
   PublicRestaurantMenu,
+  CustomerOrder,
+  OrderCreateRequest,
 } from '@/types'
 
 export type HealthResponse = {
@@ -114,6 +116,27 @@ export function fetchPublicRestaurants(): Promise<PublicRestaurant[]> {
 export function fetchPublicRestaurant(slug: string): Promise<PublicRestaurantMenu> {
   return publicRequest<PublicRestaurantMenu>(
     `/public/restaurants/${encodeURIComponent(slug)}`,
+  )
+}
+
+export function createOrder(
+  order: OrderCreateRequest,
+  idempotencyKey: string,
+): Promise<CustomerOrder> {
+  return authenticatedRequest<CustomerOrder>('/orders', {
+    method: 'POST',
+    headers: { 'Idempotency-Key': idempotencyKey },
+    body: JSON.stringify(order),
+  })
+}
+
+export function fetchMyOrders(): Promise<CustomerOrder[]> {
+  return authenticatedRequest<CustomerOrder[]>('/orders/mine')
+}
+
+export function fetchOrder(orderId: string): Promise<CustomerOrder> {
+  return authenticatedRequest<CustomerOrder>(
+    `/orders/${encodeURIComponent(orderId)}`,
   )
 }
 

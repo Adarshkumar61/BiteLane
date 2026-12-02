@@ -1,9 +1,10 @@
-import { Menu, UtensilsCrossed, X } from 'lucide-react'
+import { Menu, ShoppingCart, UtensilsCrossed, X } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { useAuth } from '@/auth/AuthContext'
 import { Container } from '@/components/ui/Container'
 import { buttonClassName } from '@/components/ui/Button'
 import { useUiStore } from '@/stores/ui-store'
+import { useCartStore } from '@/stores/cart-store'
 
 const links = [
   { href: '#how-it-works', label: 'How it works' },
@@ -15,6 +16,9 @@ export function SiteHeader() {
   const { session, loading } = useAuth()
   const mobileNavOpen = useUiStore((state) => state.mobileNavOpen)
   const setMobileNavOpen = useUiStore((state) => state.setMobileNavOpen)
+  const cartItemCount = useCartStore((state) =>
+    state.items.reduce((total, item) => total + item.quantity, 0),
+  )
 
   return (
     <header className="sticky top-0 z-40 border-b border-line/80 bg-paper/90 backdrop-blur">
@@ -34,7 +38,21 @@ export function SiteHeader() {
           ))}
         </nav>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1">
+          <Link
+            to="/cart"
+            className={buttonClassName(
+              'ghost',
+              'relative h-9 w-9 px-0 py-0 sm:w-auto sm:pr-4 sm:pl-3',
+            )}
+            aria-label={`Cart, ${cartItemCount} items`}
+          >
+            <ShoppingCart size={18} aria-hidden />
+            <span className="hidden sm:inline">Cart</span>
+            <span className="absolute -top-1 -right-1 min-w-4 rounded-full bg-chili px-1 text-center text-[10px] leading-4 text-white">
+              {cartItemCount}
+            </span>
+          </Link>
           {!loading ? (
             session ? (
               <Link to="/app" className={buttonClassName('ghost', 'px-4 py-2')}>

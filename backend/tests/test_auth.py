@@ -17,7 +17,9 @@ from sqlalchemy.orm import Session
 from app.api.admin_restaurant_applications import (
     router as admin_restaurant_applications_router,
 )
+from app.api import orders as orders_api
 from app.api.auth import router as auth_router
+from app.api.orders import router as orders_router
 from app.api.public_restaurants import router as public_restaurants_router
 from app.api.restaurant_applications import router as restaurant_applications_router
 from app.api.restaurant_menu import router as restaurant_menu_router
@@ -37,6 +39,9 @@ from app.models import (
     MenuItem,
     Order,
     OrderItem,
+    OrderStatus,
+    OrderStatusHistory,
+    PaymentStatus,
     Profile,
     Restaurant,
     RestaurantMember,
@@ -151,6 +156,7 @@ def create_test_app() -> FastAPI:
     app = FastAPI()
     app.include_router(auth_router)
     app.include_router(public_restaurants_router)
+    app.include_router(orders_router)
     app.include_router(restaurants_router)
     app.include_router(restaurant_menu_router)
     app.include_router(restaurant_applications_router)
@@ -1728,3 +1734,557 @@ def test_public_routes_need_no_auth_but_management_routes_remain_protected(
     assert membership_list.status_code == 401
     assert management_profile.status_code == 401
     assert management_categories.status_code == 401
+
+
+def add_order_restaurant_and_item(
+    db_session: Session,
+    *,
+    slug: str = "order-cafe",
+    restaurant_status: str = RestaurantStatus.APPROVED.value,
+    item_name: str = "Original bowl",
+    price: Decimal = Decimal("10.00"),
+    is_available: bool = True,
+    category_active: bool | None = None,
+) -> tuple[Restaurant, MenuItem]:
+    restaurant = Restaurant(
+        name="Order Cafe",
+        slug=slug,
+        status=restaurant_status,
+    )
+    db_session.add(restaurant)
+    db_session.flush()
+    category = None
+    if category_active is not None:
+        category = MenuCategory(
+            restaurant_id=restaurant.id,
+            name="Order category",
+            is_active=category_active,
+        )
+        db_session.add(category)
+        db_session.flush()
+    item = MenuItem(
+        restaurant_id=restaurant.id,
+        category_id=category.id if category is not None else None,
+        name=item_name,
+        price=price,
+        is_available=is_available,
+    )
+    db_session.add(item)
+    db_session.commit()
+    return restaurant, item
+
+
+def post_order(
+    client: TestClient,
+    token: str,
+    *,
+    idempotency_key: str,
+    restaurant_slug: str,
+    items: list[tuple[UUID, int]],
+    special_instructions: str | None = None,
+):
+    return client.post(
+        "/orders",
+        headers={
+            **bearer(token),
+            "Idempotency-Key": idempotency_key,
+        },
+        json={
+            "restaurant_slug": restaurant_slug,
+            "items": [
+                {"menu_item_id": str(menu_item_id), "quantity": quantity}
+                for menu_item_id, quantity in items
+            ],
+            "special_instructions": special_instructions,
+        },
+    )
+
+
+def test_unauthenticated_order_creation_returns_401(client: TestClient) -> None:
+    response = client.post(
+        "/orders",
+        headers={"Idempotency-Key": "guest-order"},
+        json={
+            "restaurant_slug": "order-cafe",
+            "items": [{"menu_item_id": str(uuid4()), "quantity": 1}],
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_non_customer_cannot_create_orders(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    admin_id = uuid4()
+    add_profile(db_session, admin_id, role="admin")
+
+    response = post_order(
+        client,
+        token_factory(admin_id),
+        idempotency_key="admin-order",
+        restaurant_slug="order-cafe",
+        items=[(uuid4(), 1)],
+    )
+
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "restaurant_status",
+    [
+        RestaurantStatus.PENDING.value,
+        RestaurantStatus.REJECTED.value,
+        RestaurantStatus.SUSPENDED.value,
+    ],
+)
+def test_order_creation_rejects_unapproved_restaurant(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    restaurant_status: str,
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    _, menu_item = add_order_restaurant_and_item(
+        db_session,
+        restaurant_status=restaurant_status,
+    )
+
+    response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="pending-restaurant",
+        restaurant_slug="order-cafe",
+        items=[(menu_item.id, 1)],
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("is_available", "category_active", "slug", "expected_status"),
+    [
+        (False, None, "unavailable-cafe", 409),
+        (True, False, "inactive-category-cafe", 409),
+    ],
+)
+def test_order_creation_rejects_unavailable_menu_items(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    is_available: bool,
+    category_active: bool | None,
+    slug: str,
+    expected_status: int,
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    _, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug=slug,
+        is_available=is_available,
+        category_active=category_active,
+    )
+
+    response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key=f"unavailable-{slug}",
+        restaurant_slug=slug,
+        items=[(menu_item.id, 1)],
+    )
+
+    assert response.status_code == expected_status
+
+
+def test_order_creation_rejects_item_from_another_restaurant(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    add_order_restaurant_and_item(db_session)
+    _, other_item = add_order_restaurant_and_item(
+        db_session,
+        slug="other-order-cafe",
+    )
+
+    response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="cross-restaurant-item",
+        restaurant_slug="order-cafe",
+        items=[(other_item.id, 1)],
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == (
+        "One or more items are unavailable for this restaurant. Review your cart."
+    )
+
+
+def test_order_creation_rejects_invalid_quantities_and_duplicate_items(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    _, menu_item = add_order_restaurant_and_item(db_session)
+    token = token_factory(user_id)
+
+    invalid_quantity = post_order(
+        client,
+        token,
+        idempotency_key="invalid-quantity",
+        restaurant_slug="order-cafe",
+        items=[(menu_item.id, 0)],
+    )
+    excessive_quantity = post_order(
+        client,
+        token,
+        idempotency_key="excessive-quantity",
+        restaurant_slug="order-cafe",
+        items=[(menu_item.id, 100)],
+    )
+    duplicate_item = post_order(
+        client,
+        token,
+        idempotency_key="duplicate-item",
+        restaurant_slug="order-cafe",
+        items=[(menu_item.id, 1), (menu_item.id, 2)],
+    )
+
+    assert invalid_quantity.status_code == 422
+    assert excessive_quantity.status_code == 422
+    assert duplicate_item.status_code == 422
+
+
+def test_order_recalculates_amounts_and_preserves_snapshots(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        orders_api,
+        "get_settings",
+        lambda: Settings(_env_file=None),
+    )
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        price=Decimal("0.50"),
+    )
+
+    response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="rounded-order",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+
+    assert response.status_code == 201
+    order_data = response.json()
+    assert order_data["subtotal"] == "0.50"
+    assert order_data["commission_amount"] == "0.02"
+    assert order_data["restaurant_amount"] == "0.48"
+    assert order_data["total_amount"] == "0.50"
+    assert order_data["order_status"] == OrderStatus.PENDING_ACCEPTANCE.value
+    assert order_data["payment_status"] == PaymentStatus.PENDING.value
+    assert order_data["restaurant"] == {
+        "name": "Order Cafe",
+        "slug": restaurant.slug,
+    }
+    assert order_data["items"] == [
+        {
+            "menu_item_id": str(menu_item.id),
+            "item_name": "Original bowl",
+            "unit_price": "0.50",
+            "quantity": 1,
+            "line_total": "0.50",
+        }
+    ]
+
+    order = db_session.get(Order, UUID(order_data["id"]))
+    assert order is not None
+    history = db_session.scalar(
+        select(OrderStatusHistory).where(OrderStatusHistory.order_id == order.id)
+    )
+    assert history is not None
+    assert history.old_status is None
+    assert history.new_status == OrderStatus.PENDING_ACCEPTANCE.value
+    assert history.changed_by == user_id
+
+    menu_item.name = "Changed name"
+    menu_item.price = Decimal("9.99")
+    db_session.commit()
+    db_session.delete(menu_item)
+    db_session.commit()
+
+    detail = client.get(
+        f"/orders/{order.id}",
+        headers=bearer(token_factory(user_id)),
+    )
+    assert detail.status_code == 200
+    assert detail.json()["items"][0]["menu_item_id"] is None
+    assert detail.json()["items"][0]["item_name"] == "Original bowl"
+    assert detail.json()["items"][0]["unit_price"] == "0.50"
+
+
+def test_order_write_failure_rolls_back_order_items_and_history(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(db_session)
+
+    def invalid_order_item(**values) -> OrderItem:
+        values["line_total"] += Decimal("0.01")
+        return OrderItem(**values)
+
+    monkeypatch.setattr(orders_api, "OrderItem", invalid_order_item)
+    response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="atomic-order-failure",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+
+    assert response.status_code == 409
+    assert db_session.scalars(select(Order)).all() == []
+    assert db_session.scalars(select(OrderItem)).all() == []
+    assert db_session.scalars(select(OrderStatusHistory)).all() == []
+
+
+def test_order_uses_configured_commission_rate(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        orders_api,
+        "get_settings",
+        lambda: Settings(commission_rate=Decimal("0.10"), _env_file=None),
+    )
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug="configured-commission-cafe",
+        price=Decimal("10.00"),
+    )
+
+    response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="configured-commission",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+
+    assert response.status_code == 201
+    assert response.json()["commission_amount"] == "1.00"
+    assert response.json()["restaurant_amount"] == "9.00"
+    assert response.json()["total_amount"] == "10.00"
+
+
+def test_client_cannot_supply_order_prices_or_statuses(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(db_session)
+
+    response = client.post(
+        "/orders",
+        headers={
+            **bearer(token_factory(user_id)),
+            "Idempotency-Key": "client-pricing",
+        },
+        json={
+            "restaurant_slug": restaurant.slug,
+            "items": [{"menu_item_id": str(menu_item.id), "quantity": 1}],
+            "subtotal": "0.01",
+            "commission_amount": "0.00",
+            "total_amount": "0.01",
+            "order_status": "accepted",
+            "payment_status": "success",
+            "customer_id": str(user_id),
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_order_idempotency_replays_same_effective_request(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant = Restaurant(name="Replay Cafe", slug="replay-cafe", status="approved")
+    db_session.add(restaurant)
+    db_session.flush()
+    first_item = MenuItem(
+        restaurant_id=restaurant.id,
+        name="First item",
+        price=Decimal("2.00"),
+    )
+    second_item = MenuItem(
+        restaurant_id=restaurant.id,
+        name="Second item",
+        price=Decimal("3.00"),
+    )
+    db_session.add_all([first_item, second_item])
+    db_session.commit()
+    token = token_factory(user_id)
+
+    first = post_order(
+        client,
+        token,
+        idempotency_key="same-order-request",
+        restaurant_slug=restaurant.slug,
+        items=[(first_item.id, 1), (second_item.id, 2)],
+    )
+    replay = post_order(
+        client,
+        token,
+        idempotency_key="same-order-request",
+        restaurant_slug=restaurant.slug,
+        items=[(second_item.id, 2), (first_item.id, 1)],
+        special_instructions=" ",
+    )
+
+    assert first.status_code == 201
+    assert replay.status_code == 200
+    assert replay.json()["id"] == first.json()["id"]
+    assert len(db_session.scalars(select(Order)).all()) == 1
+
+
+def test_order_idempotency_conflicts_on_different_payload(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(db_session)
+    token = token_factory(user_id)
+
+    first = post_order(
+        client,
+        token,
+        idempotency_key="reused-order-key",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    conflicting = post_order(
+        client,
+        token,
+        idempotency_key="reused-order-key",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 2)],
+    )
+
+    assert first.status_code == 201
+    assert conflicting.status_code == 409
+    assert conflicting.json()["detail"] == (
+        "Idempotency-Key was already used with a different order request."
+    )
+    assert len(db_session.scalars(select(Order)).all()) == 1
+
+
+def test_order_idempotency_is_scoped_to_customer(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    first_user_id = uuid4()
+    second_user_id = uuid4()
+    add_profile(db_session, first_user_id)
+    add_profile(db_session, second_user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(db_session)
+
+    first = post_order(
+        client,
+        token_factory(first_user_id),
+        idempotency_key="customer-scoped-key",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    second = post_order(
+        client,
+        token_factory(second_user_id),
+        idempotency_key="customer-scoped-key",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json()["id"] != second.json()["id"]
+
+
+def test_order_history_and_details_are_customer_scoped(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    first_user_id = uuid4()
+    second_user_id = uuid4()
+    add_profile(db_session, first_user_id)
+    add_profile(db_session, second_user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(db_session)
+    first_order = post_order(
+        client,
+        token_factory(first_user_id),
+        idempotency_key="history-first",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    second_order = post_order(
+        client,
+        token_factory(second_user_id),
+        idempotency_key="history-second",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+
+    own_history = client.get(
+        "/orders/mine",
+        headers=bearer(token_factory(first_user_id)),
+    )
+    anonymous_history = client.get("/orders/mine")
+    other_order = client.get(
+        f"/orders/{second_order.json()['id']}",
+        headers=bearer(token_factory(first_user_id)),
+    )
+    own_order = client.get(
+        f"/orders/{first_order.json()['id']}",
+        headers=bearer(token_factory(first_user_id)),
+    )
+
+    assert own_history.status_code == 200
+    assert anonymous_history.status_code == 401
+    assert [order["id"] for order in own_history.json()] == [
+        first_order.json()["id"]
+    ]
+    assert other_order.status_code == 404
+    assert own_order.status_code == 200
+    assert "pickup_verification" not in own_order.json()
+    assert "idempotency_payload_hash" not in own_order.json()

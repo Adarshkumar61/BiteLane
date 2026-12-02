@@ -3,6 +3,7 @@ import { ProtectedRoute } from '@/auth/ProtectedRoute'
 import { AccountPage } from '@/pages/AccountPage'
 import { AdminRestaurantApplicationsPage } from '@/pages/AdminRestaurantApplicationsPage'
 import { AuthCallbackPage } from '@/pages/AuthCallbackPage'
+import { CartPage } from '@/pages/CartPage'
 import { LandingPage } from '@/pages/LandingPage'
 import { LoginPage } from '@/pages/LoginPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
@@ -17,6 +18,7 @@ export function AppRouter() {
     <Routes>
       <Route path="/" element={<LandingPage />} />
       <Route path="/r/:slug" element={<PublicRestaurantPage />} />
+      <Route path="/cart" element={<CartPage />} />
       <Route path="/login" element={<LoginPage />} />
       <Route path="/signup" element={<SignupPage />} />
       <Route path="/auth/callback" element={<AuthCallbackPage />} />

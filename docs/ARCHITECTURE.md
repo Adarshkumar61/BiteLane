@@ -2,7 +2,7 @@
 
 Approved technical architecture for implementation. Do not silently change the stack, database, authentication, payments, order workflow, roles, or business model.
 
-The current implementation phase is Phase 3C: public restaurant discovery and menu browsing. The Phase 2A and 2B migrations define the existing schema; the project reports them applied to the development Supabase database. Phase 3C does not add or apply a migration. Live database state was not independently verified as part of this implementation.
+The current implementation phase is Phase 3D-1: customer cart and unpaid order foundation. The existing Phase 2A and 2B migrations define the base schema; the project reports them applied to the development Supabase database. Phase 3D-1 adds a new order-idempotency migration, which has not been applied to Supabase. Live database state was not independently verified as part of this implementation.
 
 ## System shape
 
@@ -57,7 +57,7 @@ backend/
   app/
     main.py              # FastAPI factory, CORS, lifespan
     core/                # Settings, logging
-    api/                 # HTTP routers (health in Phase 1)
+    api/                 # HTTP routers
     db/                  # Engine, session, declarative base
     models/              # SQLAlchemy business models
   alembic/               # Migrations
@@ -92,6 +92,7 @@ All secrets live in environment variables.
 | Database URL | never | `DATABASE_URL` |
 | Razorpay key secret | **never** | backend only |
 | CORS | n/a | `CORS_ORIGINS` |
+| Order commission | n/a | `COMMISSION_RATE` (fraction; defaults to `0.03`) |
 
 Phase 1 starts without production credentials. The landing page and `GET /health` do not require a live database.
 
@@ -139,7 +140,7 @@ Confirm exactly one row was updated. Stop and investigate if no row or more than
 
 Razorpay is the payment provider. Razorpay Route is the approved marketplace settlement approach, pending provider eligibility and account approval.
 
-The Phase 2A schema includes payment records, commission ledger entries, and order status history. Payment processing, refunds, and settlement flows are not implemented yet. The frontend will never process payments with secret keys and will never fake a successful charge.
+The existing schema includes payment records, commission ledger entries, and order status history. Phase 3D-1 creates orders with `payment_status=pending` and `order_status=pending_acceptance`; neither means payment succeeded or a restaurant accepted the order. The order-creation flow does not create Payment rows, Razorpay orders, payment links, or commission-ledger entries. Payment processing, refunds, and settlement flows are not implemented yet. The frontend will never process payments with secret keys or fake a successful charge.
 
 ## Observability
 
@@ -162,10 +163,21 @@ The API uses structured application logging configured at process start. `GET /h
 - `GET /public/restaurants/{slug}` is anonymous and returns 404 for unknown or non-approved restaurants. It returns only active categories and available menu items. Unavailable items and items assigned to inactive categories are omitted; available items with no category are listed separately.
 - Public endpoints query PostgreSQL through FastAPI and have no dependency on Supabase Auth or restaurant membership. Public response schemas are separate from management schemas, and menu prices remain Decimal values.
 - `/` provides public approved-restaurant discovery and `/r/{slug}` provides read-only public menu browsing. These routes do not expose management controls. Restaurant management remains behind the authenticated `/restaurants` routes and backend membership/status/role checks.
-- Customer discovery uses the existing schema and introduces no migration, RLS policy, search infrastructure, cart, ordering, or payment behavior.
+- Customer discovery uses the existing schema and introduces no RLS policy or search infrastructure.
+
+## Customer cart and unpaid order foundation
+
+- The frontend provides `/cart` and add-to-cart controls on public menus. Zustand persists only a restaurant slug, menu-item UUIDs, and integer quantities. It does not persist or trust prices. Cart items are limited to one restaurant; replacing a cart requires confirmation. Displayed prices come from the public menu and are estimates until server validation.
+- Guests may browse and build a cart. The cart prompts them to sign in before order creation. Checkout remains unavailable until payment integration is implemented; the current UI does not submit an order or claim confirmation.
+- `POST /orders` requires `get_customer_profile`. The request accepts only `restaurant_slug`, a non-empty list of `{menu_item_id, quantity}`, and optional `special_instructions`, plus a required `Idempotency-Key` header. Quantity is 1–99 per item, duplicate item IDs are rejected, and instructions are limited to 1,000 characters. Client-supplied identity, restaurant ID, prices, totals, status, and payment status are forbidden.
+- The API resolves only approved restaurants, locks the restaurant and requested menu rows while validating them, and checks restaurant ownership, item availability, and active category status. It recalculates item snapshots and amounts with `Decimal`, then commits the order, order items, and initial status-history record atomically. Approved status is the existing operational-state signal; there is no separate restaurant operating flag.
+- `COMMISSION_RATE` is a validated server-side Decimal fraction with default `0.03`. Commission is calculated from the food subtotal and rounded to two decimals using `ROUND_HALF_UP`. Restaurant share is subtotal minus commission; customer total remains the subtotal. No tax or gateway fee is introduced.
+- Order idempotency is scoped to the customer through a database unique constraint on `(customer_id, idempotency_key)`. The request's canonical effective payload is stored as a SHA-256 hash: item order is ignored and blank instructions normalize to null. A retry with the same key and payload returns the existing order; a different payload returns HTTP 409. A unique constraint handles concurrent duplicates; PostgreSQL row locks also serialize menu/restaurant revalidation. Existing pre-migration orders may have null idempotency fields; new API-created orders always have both fields.
+- `GET /orders/mine` and `GET /orders/{order_id}` return explicit customer-scoped responses with restaurant display details, monetary totals, statuses, and order-item snapshots. Other customers' orders return 404. Pickup hashes and internal idempotency data are never included.
+- No restaurant order-operation endpoint reads these unpaid orders. This phase does not implement payment processing, Razorpay, webhooks, refunds, pickup verification, commission ledger posting, or restaurant acceptance/preparation.
 
 ## Phase 3A and 3B boundaries
 
 Phase 3A added restaurant application submission and status viewing, an admin approval queue, and approve/reject actions. Phase 3B adds member-scoped restaurant operations and menu management. Customer restaurant discovery, orders, cart, checkout, payment processing, settlements, refunds, and delivery remain out of scope.
 
-Phase 3C adds public restaurant discovery and menu browsing only. Cart, orders, checkout, payments, settlements, refunds, and delivery remain out of scope.
+Phase 3C adds public restaurant discovery and menu browsing. Phase 3D-1 adds cart state and unpaid customer order creation/history only; payment and restaurant fulfilment remain out of scope.

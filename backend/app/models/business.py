@@ -270,10 +270,24 @@ class Order(TimestampMixin, Base):
     __tablename__ = "orders"
     __table_args__ = (
         UniqueConstraint("order_number", name="uq_orders_order_number"),
+        UniqueConstraint(
+            "customer_id",
+            "idempotency_key",
+            name="uq_orders_customer_idempotency_key",
+        ),
         CheckConstraint(
             "subtotal >= 0 AND commission_amount >= 0 "
             "AND restaurant_amount >= 0 AND total_amount >= 0",
             name="ck_orders_amounts_nonnegative",
+        ),
+        CheckConstraint(
+            "(idempotency_key IS NULL AND idempotency_payload_hash IS NULL) OR "
+            "(idempotency_key IS NOT NULL AND idempotency_payload_hash IS NOT NULL)",
+            name="ck_orders_idempotency_fields_paired",
+        ),
+        CheckConstraint(
+            "idempotency_payload_hash IS NULL OR length(idempotency_payload_hash) = 64",
+            name="ck_orders_idempotency_hash_length",
         ),
         CheckConstraint(
             "order_status IN ('pending_acceptance', 'accepted', 'preparing', "
@@ -304,6 +318,8 @@ class Order(TimestampMixin, Base):
         ForeignKey("restaurants.id", ondelete="RESTRICT"),
         nullable=False,
     )
+    idempotency_key: Mapped[Optional[str]] = mapped_column(String(128))
+    idempotency_payload_hash: Mapped[Optional[str]] = mapped_column(String(64))
     order_number: Mapped[str] = mapped_column(String(64), nullable=False)
     subtotal: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     commission_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)

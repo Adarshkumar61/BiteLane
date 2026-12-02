@@ -144,7 +144,47 @@ def test_supabase_profile_reference_and_uniqueness_constraints() -> None:
     assert "uq_restaurants_slug" in unique_constraints
     assert "uq_restaurant_members_restaurant_user" in unique_constraints
     assert "uq_orders_order_number" in unique_constraints
+    assert "uq_orders_customer_idempotency_key" in unique_constraints
     assert "uq_payments_idempotency_key" in unique_constraints
+
+
+def test_order_idempotency_is_unique_per_customer(db_session: Session) -> None:
+    first_user_id = uuid4()
+    second_user_id = uuid4()
+    auth_users = Base.metadata.tables["auth.users"]
+    db_session.execute(
+        auth_users.insert(),
+        [{"id": first_user_id}, {"id": second_user_id}],
+    )
+    first_profile = Profile(id=first_user_id)
+    second_profile = Profile(id=second_user_id)
+    restaurant = Restaurant(name="Idempotency cafe", slug="idempotency-cafe")
+    db_session.add_all([first_profile, second_profile, restaurant])
+    db_session.flush()
+    restaurant_id = restaurant.id
+
+    def make_order(customer_id, order_number: str) -> Order:
+        return Order(
+            customer_id=customer_id,
+            restaurant_id=restaurant_id,
+            idempotency_key="same-key",
+            idempotency_payload_hash="a" * 64,
+            order_number=order_number,
+            subtotal=Decimal("1.00"),
+            commission_amount=Decimal("0.03"),
+            restaurant_amount=Decimal("0.97"),
+            total_amount=Decimal("1.00"),
+        )
+
+    db_session.add(make_order(first_user_id, "IDEMPOTENCY-1"))
+    db_session.commit()
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.add(make_order(first_user_id, "IDEMPOTENCY-2"))
+            db_session.flush()
+
+    db_session.add(make_order(second_user_id, "IDEMPOTENCY-3"))
+    db_session.commit()
 
 
 def test_database_rejects_negative_amounts_and_nonpositive_quantities(
