@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 from uuid import UUID, uuid4
 
 import httpx
@@ -31,6 +31,7 @@ from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api import payments as payments_api
+from app.api import refunds as refunds_api
 from app.api import webhooks as webhooks_api
 from app.auth.dependencies import get_customer_profile
 from app.core.config import Settings
@@ -43,10 +44,13 @@ from app.models import (
     Payment,
     PaymentStatus,
     Profile,
+    Refund,
+    RefundStatus,
     RazorpayWebhookEvent,
     RazorpayWebhookOutcome,
     Restaurant,
     RestaurantStatus,
+    OrderStatusHistory,
 )
 from app.services.razorpay_client import RazorpayClient
 
@@ -70,6 +74,14 @@ class SeededOrder:
     payment_id: UUID
     customer_id: UUID
     provider_order_id: str
+
+
+@dataclass(frozen=True)
+class SeededRefundOrder:
+    order_id: UUID
+    payment_id: UUID
+    admin_id: UUID
+    provider_payment_id: str
 
 
 def _validated_database_url(raw_url: str) -> URL:
@@ -339,6 +351,151 @@ def _seed_order(
         )
 
 
+def _seed_refund_order(database: PostgreSQLDatabase) -> SeededRefundOrder:
+    suffix = uuid4().hex
+    customer_id = uuid4()
+    admin_id = uuid4()
+    provider_payment_id = f"pay_{suffix}"
+    with database.session_factory() as session:
+        session.execute(
+            Base.metadata.tables["auth.users"].insert(),
+            [{"id": customer_id}, {"id": admin_id}],
+        )
+        customer = Profile(id=customer_id, role="customer")
+        admin = Profile(id=admin_id, role="admin")
+        restaurant = Restaurant(
+            name=f"PostgreSQL refund cafe {suffix}",
+            slug=f"pg-refund-{suffix}",
+            status=RestaurantStatus.APPROVED.value,
+        )
+        session.add_all([customer, admin, restaurant])
+        session.flush()
+
+        order = Order(
+            customer_id=customer_id,
+            restaurant_id=restaurant.id,
+            order_number=f"BLPG-REFUND-{suffix}",
+            subtotal=Decimal("10.00"),
+            commission_amount=Decimal("0.50"),
+            restaurant_amount=Decimal("9.50"),
+            total_amount=Decimal("10.00"),
+            order_status=OrderStatus.PENDING_ACCEPTANCE.value,
+            payment_status=PaymentStatus.SUCCESS.value,
+        )
+        session.add(order)
+        session.flush()
+        payment = Payment(
+            order_id=order.id,
+            provider="razorpay",
+            provider_order_id=f"order_{suffix}",
+            provider_payment_id=provider_payment_id,
+            provider_receipt=f"bl-{suffix}",
+            amount=Decimal("10.00"),
+            currency="INR",
+            status=PaymentStatus.SUCCESS.value,
+            provider_amount=Decimal("10.00"),
+            provider_currency="INR",
+            idempotency_key=f"pg-refund-{suffix}",
+        )
+        session.add(payment)
+        session.add(
+            CommissionLedger(
+                order_id=order.id,
+                restaurant_id=restaurant.id,
+                payment_id=payment.id,
+                entry_type="commission",
+                amount=order.commission_amount,
+                description="Fixed 5% commission after verified captured payment",
+            )
+        )
+        session.commit()
+        return SeededRefundOrder(
+            order_id=order.id,
+            payment_id=payment.id,
+            admin_id=admin_id,
+            provider_payment_id=provider_payment_id,
+        )
+
+
+def _create_refund_app(
+    database: PostgreSQLDatabase,
+    seeded: SeededRefundOrder,
+    provider_handler: Callable[[httpx.Request], httpx.Response],
+) -> FastAPI:
+    app = FastAPI()
+    app.include_router(refunds_api.router)
+    app.include_router(webhooks_api.router)
+    app.state.connection_pids = []
+    app.state.connection_pids_lock = Lock()
+    app.state.request_barrier = None
+
+    settings = Settings(
+        _env_file=None,
+        razorpay_key_id=_TEST_KEY_ID,
+        razorpay_key_secret=_TEST_KEY_SECRET,
+        razorpay_webhook_secret=_TEST_WEBHOOK_SECRET,
+    )
+
+    def override_get_db() -> Iterator[Session]:
+        with database.session_factory() as session:
+            backend_pid = session.execute(
+                text("SELECT pg_backend_pid()")
+            ).scalar_one()
+            with app.state.connection_pids_lock:
+                app.state.connection_pids.append(backend_pid)
+            barrier = app.state.request_barrier
+            if barrier is not None:
+                barrier.wait(timeout=20)
+            yield session
+
+    def override_razorpay_client() -> Iterator[RazorpayClient]:
+        client = RazorpayClient(
+            _TEST_KEY_ID,
+            _TEST_KEY_SECRET,
+            transport=httpx.MockTransport(provider_handler),
+        )
+        try:
+            yield client
+        finally:
+            client.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[refunds_api.get_admin_profile] = lambda: Profile(
+        id=seeded.admin_id,
+        role="admin",
+    )
+    app.dependency_overrides[
+        refunds_api.get_razorpay_client
+    ] = override_razorpay_client
+    app.dependency_overrides[webhooks_api.get_settings] = lambda: settings
+    return app
+
+
+def _refund_webhook_body(
+    payment_id: str,
+    refund_id: str,
+) -> bytes:
+    return json.dumps(
+        {
+            "entity": "event",
+            "event": "refund.processed",
+            "contains": ["refund"],
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": refund_id,
+                        "payment_id": payment_id,
+                        "amount": 1000,
+                        "currency": "INR",
+                        "status": "processed",
+                    }
+                }
+            },
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
 def _create_app(
     database: PostgreSQLDatabase,
     seeded: SeededOrder,
@@ -529,6 +686,151 @@ def _read_payment_state(
             )
         ).all()
         return order, payment, list(ledger_entries), list(webhook_events)
+
+
+def test_concurrent_admin_refunds_create_one_refund_and_provider_request(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_refund_order(postgres_database)
+    provider_requests: list[httpx.Request] = []
+    provider_requests_lock = Lock()
+
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        with provider_requests_lock:
+            provider_requests.append(request)
+        request_data = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"rfnd_{uuid4().hex}",
+                "payment_id": seeded.provider_payment_id,
+                "amount": request_data["amount"],
+                "currency": "INR",
+                "status": "pending",
+            },
+        )
+
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        provider_handler,
+    )
+
+    def initiate(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/admin/orders/{seeded.order_id}/refund",
+            json={"reason": "Restaurant rejected the order"},
+        )
+
+    responses = _run_concurrently(app, [initiate, initiate])
+
+    assert sorted(response.status_code for response in responses) == [202, 409]
+    assert len(provider_requests) == 1
+    assert json.loads(provider_requests[0].content) == {"amount": 1000}
+    assert "X-Refund-Idempotency" in provider_requests[0].headers
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        refunds = session.scalars(
+            select(Refund).where(Refund.order_id == seeded.order_id)
+        ).all()
+        history = session.scalars(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == seeded.order_id
+            )
+        ).all()
+        assert order is not None
+        assert order.order_status == OrderStatus.REJECTED.value
+        assert len(refunds) == 1
+        assert refunds[0].status == RefundStatus.PENDING.value
+        assert len(history) == 1
+        assert history[0].old_status == OrderStatus.PENDING_ACCEPTANCE.value
+        assert history[0].new_status == OrderStatus.REJECTED.value
+        assert history[0].changed_by == seeded.admin_id
+
+
+def test_processed_refund_webhook_races_provider_response_without_regression(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_refund_order(postgres_database)
+    provider_started = Event()
+    allow_provider_response = Event()
+    refund_id = f"rfnd_{uuid4().hex}"
+    provider_requests: list[httpx.Request] = []
+
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        provider_requests.append(request)
+        provider_started.set()
+        if not allow_provider_response.wait(timeout=20):
+            return httpx.Response(504)
+        return httpx.Response(
+            200,
+            json={
+                "id": refund_id,
+                "payment_id": seeded.provider_payment_id,
+                "amount": 1000,
+                "currency": "INR",
+                "status": "processed",
+            },
+        )
+
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        provider_handler,
+    )
+
+    def initiate_refund() -> httpx.Response:
+        with TestClient(app) as client:
+            return client.post(
+                f"/admin/orders/{seeded.order_id}/refund",
+                json={"reason": "Restaurant rejected the order"},
+            )
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            api_future = executor.submit(initiate_refund)
+            assert provider_started.wait(timeout=20)
+            with TestClient(app) as webhook_client:
+                webhook_response = _post_webhook(
+                    webhook_client,
+                    _refund_webhook_body(
+                        seeded.provider_payment_id,
+                        refund_id,
+                    ),
+                    f"evt_{uuid4().hex}",
+                )
+            allow_provider_response.set()
+            api_response = api_future.result(timeout=30)
+    finally:
+        allow_provider_response.set()
+
+    assert webhook_response.status_code == 200
+    assert api_response.status_code == 201
+    assert api_response.json()["status"] == RefundStatus.PROCESSED.value
+    assert len(provider_requests) == 1
+    assert len(app.state.connection_pids) == 2
+    assert len(set(app.state.connection_pids)) == 2
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        payment = session.get(Payment, seeded.payment_id)
+        refunds = session.scalars(
+            select(Refund).where(Refund.order_id == seeded.order_id)
+        ).all()
+        reversals = session.scalars(
+            select(CommissionLedger).where(
+                CommissionLedger.order_id == seeded.order_id,
+                CommissionLedger.entry_type == "commission_reversal",
+            )
+        ).all()
+        assert order is not None
+        assert payment is not None
+        assert order.order_status == OrderStatus.REJECTED.value
+        assert order.payment_status == PaymentStatus.REFUNDED.value
+        assert payment.status == PaymentStatus.REFUNDED.value
+        assert len(refunds) == 1
+        assert refunds[0].status == RefundStatus.PROCESSED.value
+        assert refunds[0].provider_refund_id == refund_id
+        assert len(reversals) == 1
 
 
 def test_browser_verification_races_webhook_capture(

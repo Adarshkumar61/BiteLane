@@ -175,8 +175,8 @@ class RazorpayClient:
         response = self._request(
             "POST",
             f"payments/{quote(payment_id, safe='')}/refund",
-            json={"amount": amount_paise, "currency": "INR"},
-            headers={"X-Refund-Idempotency-Key": idempotency_key},
+            json={"amount": amount_paise},
+            headers={"X-Refund-Idempotency": idempotency_key},
             creation_request=True,
             conflict_is_unknown=True,
         )

@@ -4746,6 +4746,8 @@ def test_database_failure_does_not_acknowledge_webhook(
 
 def create_refund_eligible_order(
     db_session: Session,
+    *,
+    order_status: str = OrderStatus.PENDING_ACCEPTANCE.value,
 ) -> tuple[Order, Payment, UUID]:
     provider_payment_id = f"pay_refund_{uuid4().hex}"
     order, payment = create_webhook_order_and_payment(db_session)
@@ -4755,7 +4757,7 @@ def create_refund_eligible_order(
         payment,
         provider_payment_id,
     )
-    order.order_status = OrderStatus.REJECTED.value
+    order.order_status = order_status
     admin_id = uuid4()
     add_profile(db_session, admin_id, role="admin")
     db_session.commit()
@@ -4819,7 +4821,7 @@ def provider_refund_handler(
                 "id": f"rfnd_{uuid4().hex}",
                 "payment_id": payment_id or provider_payment_id,
                 "amount": response_amount,
-                "currency": request_data["currency"],
+                "currency": "INR",
                 "status": status_value,
             },
         )
@@ -4852,8 +4854,8 @@ def test_admin_refund_is_full_amount_persisted_and_customer_safe(
     request = requests[0]
     assert request.method == "POST"
     assert request.url.path == f"/v1/payments/{payment.provider_payment_id}/refund"
-    assert json.loads(request.content) == {"amount": 1000, "currency": "INR"}
-    idempotency_key = request.headers["X-Refund-Idempotency-Key"]
+    assert json.loads(request.content) == {"amount": 1000}
+    idempotency_key = request.headers["X-Refund-Idempotency"]
     assert idempotency_key.startswith("blref_")
 
     refund = db_session.scalar(select(Refund))
@@ -4864,6 +4866,14 @@ def test_admin_refund_is_full_amount_persisted_and_customer_safe(
     assert "provider_refund_id" not in response.json()
     assert payment.status == PaymentStatus.SUCCESS.value
     assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert order.order_status == OrderStatus.REJECTED.value
+    history = db_session.scalars(
+        select(OrderStatusHistory).where(OrderStatusHistory.order_id == order.id)
+    ).all()
+    assert len(history) == 1
+    assert history[0].old_status == OrderStatus.PENDING_ACCEPTANCE.value
+    assert history[0].new_status == OrderStatus.REJECTED.value
+    assert history[0].changed_by == admin_id
 
     duplicate = client.post(
         f"/admin/orders/{order.id}/refund",
@@ -4921,6 +4931,47 @@ def test_admin_refund_requires_admin_and_rejected_paid_order(
     assert db_session.scalars(select(Refund)).all() == []
 
 
+@pytest.mark.parametrize(
+    ("amount", "expected_status", "expected_request_count"),
+    [
+        ("0.99", 409, 0),
+        ("1.00", 202, 1),
+    ],
+)
+def test_admin_refund_enforces_one_rupee_minimum(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    amount: str,
+    expected_status: int,
+    expected_request_count: int,
+) -> None:
+    requests, _ = configure_razorpay_mock(
+        client,
+        provider_refund_handler(),
+    )
+    order, payment, admin_id = create_refund_eligible_order(db_session)
+    payment.amount = Decimal(amount)
+    db_session.commit()
+
+    response = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Restaurant rejected the order"},
+    )
+
+    assert response.status_code == expected_status
+    assert len(requests) == expected_request_count
+    assert len(db_session.scalars(select(Refund)).all()) == expected_request_count
+    assert order.order_status == (
+        OrderStatus.REJECTED.value
+        if expected_request_count
+        else OrderStatus.PENDING_ACCEPTANCE.value
+    )
+    if requests:
+        assert json.loads(requests[0].content) == {"amount": 100}
+
+
 def test_processed_provider_refund_reverses_commission_once(
     client: TestClient,
     db_session: Session,
@@ -4930,7 +4981,10 @@ def test_processed_provider_refund_reverses_commission_once(
         client,
         provider_refund_handler(status_value="processed"),
     )
-    order, payment, admin_id = create_refund_eligible_order(db_session)
+    order, payment, admin_id = create_refund_eligible_order(
+        db_session,
+        order_status=OrderStatus.REJECTED.value,
+    )
     order_id = order.id
 
     response = client.post(
@@ -5000,8 +5054,8 @@ def test_pending_refund_retry_reuses_stable_idempotency_and_body(
     assert retry.json()["status"] == RefundStatus.PENDING.value
     assert len(first_requests) == len(retry_requests) == 1
     assert first_requests[0].content == retry_requests[0].content
-    assert first_requests[0].headers["X-Refund-Idempotency-Key"] == stable_key
-    assert retry_requests[0].headers["X-Refund-Idempotency-Key"] == stable_key
+    assert first_requests[0].headers["X-Refund-Idempotency"] == stable_key
+    assert retry_requests[0].headers["X-Refund-Idempotency"] == stable_key
     assert retry_requests[0].url == first_requests[0].url
     assert db_session.scalars(select(Refund)).all() == [refund]
 

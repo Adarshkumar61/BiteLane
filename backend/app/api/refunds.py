@@ -15,6 +15,7 @@ from app.models import (
     CommissionLedger,
     Order,
     OrderStatus,
+    OrderStatusHistory,
     Payment,
     PaymentStatus,
     Profile,
@@ -259,7 +260,11 @@ def create_order_refund(
             detail="Order not found.",
         )
     if (
-        order.order_status != OrderStatus.REJECTED.value
+        order.order_status
+        not in {
+            OrderStatus.PENDING_ACCEPTANCE.value,
+            OrderStatus.REJECTED.value,
+        }
         or order.payment_status != PaymentStatus.SUCCESS.value
     ):
         raise HTTPException(
@@ -284,10 +289,12 @@ def create_order_refund(
             detail="This order is not eligible for a refund.",
         )
     payment = successful_payments[0]
+    amount_paise = amount_to_paise(payment.amount)
     if (
         payment.provider != "razorpay"
         or payment.provider_payment_id is None
-        or amount_to_paise(payment.amount) is None
+        or amount_paise is None
+        or amount_paise < 100
     ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -317,6 +324,18 @@ def create_order_refund(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This payment requires manual reconciliation.",
+        )
+
+    if order.order_status == OrderStatus.PENDING_ACCEPTANCE.value:
+        old_status = order.order_status
+        order.order_status = OrderStatus.REJECTED.value
+        db.add(
+            OrderStatusHistory(
+                order_id=order.id,
+                old_status=old_status,
+                new_status=OrderStatus.REJECTED.value,
+                changed_by=admin.id,
+            )
         )
 
     refund = Refund(
