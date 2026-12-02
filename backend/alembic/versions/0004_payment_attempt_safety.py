@@ -150,6 +150,15 @@ def downgrade() -> None:
             "UNION ALL "
             "SELECT 1 FROM payments "
             "WHERE status IN ('expired', 'late_captured') "
+            "UNION ALL "
+            "SELECT 1 FROM payments "
+            "WHERE idempotency_payload_hash IS NOT NULL "
+            "OR provider_amount IS NOT NULL "
+            "OR provider_currency IS NOT NULL "
+            "OR provider_receipt IS NOT NULL "
+            "UNION ALL "
+            "SELECT 1 FROM commission_ledger "
+            "WHERE payment_id IS NOT NULL "
             "LIMIT 1"
         )
     ).first()
