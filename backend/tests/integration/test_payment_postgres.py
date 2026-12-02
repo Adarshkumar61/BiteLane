@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.api import payments as payments_api
 from app.api import refunds as refunds_api
+from app.api import restaurant_orders as restaurant_orders_api
 from app.api import webhooks as webhooks_api
 from app.auth.dependencies import get_customer_profile
 from app.core.config import Settings
@@ -49,6 +50,8 @@ from app.models import (
     RazorpayWebhookEvent,
     RazorpayWebhookOutcome,
     Restaurant,
+    RestaurantMember,
+    RestaurantMemberRole,
     RestaurantStatus,
     OrderStatusHistory,
 )
@@ -82,6 +85,8 @@ class SeededRefundOrder:
     payment_id: UUID
     admin_id: UUID
     provider_payment_id: str
+    restaurant_id: UUID
+    member_id: UUID
 
 
 def _validated_database_url(raw_url: str) -> URL:
@@ -355,21 +360,30 @@ def _seed_refund_order(database: PostgreSQLDatabase) -> SeededRefundOrder:
     suffix = uuid4().hex
     customer_id = uuid4()
     admin_id = uuid4()
+    member_id = uuid4()
     provider_payment_id = f"pay_{suffix}"
     with database.session_factory() as session:
         session.execute(
             Base.metadata.tables["auth.users"].insert(),
-            [{"id": customer_id}, {"id": admin_id}],
+            [{"id": customer_id}, {"id": admin_id}, {"id": member_id}],
         )
         customer = Profile(id=customer_id, role="customer")
         admin = Profile(id=admin_id, role="admin")
+        member = Profile(id=member_id, role="customer")
         restaurant = Restaurant(
             name=f"PostgreSQL refund cafe {suffix}",
             slug=f"pg-refund-{suffix}",
             status=RestaurantStatus.APPROVED.value,
         )
-        session.add_all([customer, admin, restaurant])
+        session.add_all([customer, admin, member, restaurant])
         session.flush()
+        session.add(
+            RestaurantMember(
+                restaurant_id=restaurant.id,
+                user_id=member_id,
+                role=RestaurantMemberRole.STAFF.value,
+            )
+        )
 
         order = Order(
             customer_id=customer_id,
@@ -414,6 +428,8 @@ def _seed_refund_order(database: PostgreSQLDatabase) -> SeededRefundOrder:
             payment_id=payment.id,
             admin_id=admin_id,
             provider_payment_id=provider_payment_id,
+            restaurant_id=restaurant.id,
+            member_id=member_id,
         )
 
 
@@ -424,6 +440,7 @@ def _create_refund_app(
 ) -> FastAPI:
     app = FastAPI()
     app.include_router(refunds_api.router)
+    app.include_router(restaurant_orders_api.router)
     app.include_router(webhooks_api.router)
     app.state.connection_pids = []
     app.state.connection_pids_lock = Lock()
@@ -466,6 +483,16 @@ def _create_refund_app(
     )
     app.dependency_overrides[
         refunds_api.get_razorpay_client
+    ] = override_razorpay_client
+    app.dependency_overrides[
+        restaurant_orders_api.get_approved_restaurant_member
+    ] = lambda: RestaurantMember(
+        restaurant_id=seeded.restaurant_id,
+        user_id=seeded.member_id,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+    app.dependency_overrides[
+        restaurant_orders_api.get_razorpay_client
     ] = override_razorpay_client
     app.dependency_overrides[webhooks_api.get_settings] = lambda: settings
     return app
@@ -746,6 +773,95 @@ def test_concurrent_admin_refunds_create_one_refund_and_provider_request(
         assert history[0].old_status == OrderStatus.PENDING_ACCEPTANCE.value
         assert history[0].new_status == OrderStatus.REJECTED.value
         assert history[0].changed_by == seeded.admin_id
+
+
+def test_concurrent_restaurant_rejections_create_one_refund_and_provider_request(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_refund_order(postgres_database)
+    provider_requests: list[httpx.Request] = []
+    provider_requests_lock = Lock()
+
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        with provider_requests_lock:
+            provider_requests.append(request)
+        request_data = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"rfnd_{uuid4().hex}",
+                "payment_id": seeded.provider_payment_id,
+                "amount": request_data["amount"],
+                "currency": "INR",
+                "status": "pending",
+            },
+        )
+
+    app = _create_refund_app(postgres_database, seeded, provider_handler)
+
+    def reject(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/reject",
+            json={"reason": "Restaurant rejected the order"},
+        )
+
+    responses = _run_concurrently(app, [reject, reject])
+
+    assert sorted(response.status_code for response in responses) == [202, 409]
+    assert len(provider_requests) == 1
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        refunds = session.scalars(
+            select(Refund).where(Refund.order_id == seeded.order_id)
+        ).all()
+        history = session.scalars(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == seeded.order_id
+            )
+        ).all()
+        assert order is not None
+        assert order.order_status == OrderStatus.REJECTED.value
+        assert order.payment_status == PaymentStatus.SUCCESS.value
+        assert len(refunds) == 1
+        assert refunds[0].status == RefundStatus.PENDING.value
+        assert refunds[0].initiated_by == seeded.member_id
+        assert len(history) == 1
+        assert history[0].changed_by == seeded.member_id
+
+
+def test_concurrent_restaurant_accepts_record_one_transition(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_refund_order(postgres_database)
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        lambda _request: httpx.Response(502),
+    )
+
+    def accept(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/accept"
+        )
+
+    responses = _run_concurrently(app, [accept, accept])
+
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        history = session.scalars(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == seeded.order_id
+            )
+        ).all()
+        assert order is not None
+        assert order.order_status == OrderStatus.ACCEPTED.value
+        assert len(history) == 1
+        assert history[0].old_status == OrderStatus.PENDING_ACCEPTANCE.value
+        assert history[0].new_status == OrderStatus.ACCEPTED.value
+        assert history[0].changed_by == seeded.member_id
 
 
 def test_processed_refund_webhook_races_provider_response_without_regression(

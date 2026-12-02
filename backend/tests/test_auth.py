@@ -35,6 +35,7 @@ from app.api.webhooks import router as webhooks_router
 from app.api.public_restaurants import router as public_restaurants_router
 from app.api.restaurant_applications import router as restaurant_applications_router
 from app.api.restaurant_menu import router as restaurant_menu_router
+from app.api.restaurant_orders import router as restaurant_orders_router
 from app.api.restaurants import router as restaurants_router
 from app.api.refunds import router as refunds_router
 from app.auth import dependencies
@@ -180,6 +181,7 @@ def create_test_app() -> FastAPI:
     app.include_router(payments_router)
     app.include_router(restaurants_router)
     app.include_router(restaurant_menu_router)
+    app.include_router(restaurant_orders_router)
     app.include_router(restaurant_applications_router)
     app.include_router(admin_restaurant_applications_router)
     app.include_router(refunds_router)
@@ -5060,6 +5062,38 @@ def test_pending_refund_retry_reuses_stable_idempotency_and_body(
     assert db_session.scalars(select(Refund)).all() == [refund]
 
 
+def test_processed_admin_refund_retry_preserves_success_status_code(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    def timeout_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("simulated provider timeout")
+
+    configure_razorpay_mock(client, timeout_handler)
+    order, _payment, admin_id = create_refund_eligible_order(db_session)
+    initial = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Restaurant rejected the order"},
+    )
+    refund = db_session.scalar(select(Refund))
+    assert initial.status_code == 202
+    assert refund is not None
+
+    configure_razorpay_mock(
+        client,
+        provider_refund_handler(status_value="processed"),
+    )
+    retried = client.post(
+        f"/admin/refunds/{refund.id}/retry",
+        headers=bearer(token_factory(admin_id)),
+    )
+
+    assert retried.status_code == 200
+    assert retried.json()["status"] == RefundStatus.PROCESSED.value
+
+
 def test_provider_conflict_keeps_refund_pending_for_idempotent_retry(
     client: TestClient,
     db_session: Session,
@@ -5447,3 +5481,607 @@ def test_refund_speed_change_event_is_persisted_and_ignored(
     assert event_record.outcome == RazorpayWebhookOutcome.IGNORED.value
     assert event_record.provider_refund_id == refund_id
     assert db_session.scalars(select(Refund)).all() == []
+
+
+def add_member_to_order(
+    db_session: Session,
+    order: Order,
+    *,
+    role: str,
+) -> UUID:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    db_session.add(
+        RestaurantMember(
+            restaurant_id=order.restaurant_id,
+            user_id=user_id,
+            role=role,
+        )
+    )
+    db_session.commit()
+    return user_id
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        RestaurantMemberRole.OWNER.value,
+        RestaurantMemberRole.MANAGER.value,
+        RestaurantMemberRole.STAFF.value,
+    ],
+)
+def test_restaurant_members_can_view_paid_order_safely(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    role: str,
+) -> None:
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    member_id = add_member_to_order(db_session, order, role=role)
+
+    response = client.get(
+        f"/restaurants/{order.restaurant_id}/orders",
+        headers=bearer(token_factory(member_id)),
+    )
+
+    assert response.status_code == 200
+    assert [entry["id"] for entry in response.json()] == [str(order.id)]
+    order_json = response.json()[0]
+    assert order_json["payment_status"] == PaymentStatus.SUCCESS.value
+    assert set(order_json) == {
+        "id",
+        "order_number",
+        "restaurant_id",
+        "total_amount",
+        "order_status",
+        "payment_status",
+        "special_instructions",
+        "created_at",
+        "updated_at",
+        "items",
+    }
+    assert "provider_payment_id" not in response.text
+    assert "refund_id" not in response.text
+    assert "code_hash" not in response.text
+    detail = client.get(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}",
+        headers=bearer(token_factory(member_id)),
+    )
+    assert detail.status_code == 200
+    assert detail.json() == order_json
+
+
+def test_nonmember_cannot_view_restaurant_orders(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    nonmember_id = uuid4()
+    add_profile(db_session, nonmember_id)
+
+    response = client.get(
+        f"/restaurants/{order.restaurant_id}/orders",
+        headers=bearer(token_factory(nonmember_id)),
+    )
+
+    assert response.status_code == 404
+
+
+def test_unapproved_restaurant_cannot_access_orders(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    member_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.OWNER.value,
+    )
+    restaurant = db_session.get(Restaurant, order.restaurant_id)
+    assert restaurant is not None
+    restaurant.status = RestaurantStatus.SUSPENDED.value
+    db_session.commit()
+
+    response = client.get(
+        f"/restaurants/{order.restaurant_id}/orders",
+        headers=bearer(token_factory(member_id)),
+    )
+
+    assert response.status_code == 403
+
+
+def test_restaurant_member_cannot_view_another_restaurants_order(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    own_order, _own_payment, _admin_id = create_refund_eligible_order(db_session)
+    other_order, _other_payment, _other_admin_id = create_refund_eligible_order(
+        db_session
+    )
+    member_id = add_member_to_order(
+        db_session,
+        own_order,
+        role=RestaurantMemberRole.MANAGER.value,
+    )
+
+    response = client.get(
+        f"/restaurants/{own_order.restaurant_id}/orders/{other_order.id}",
+        headers=bearer(token_factory(member_id)),
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("attempt_status", "order_payment_status", "order_status"),
+    [
+        (
+            PaymentStatus.PENDING.value,
+            PaymentStatus.PENDING.value,
+            OrderStatus.PENDING_ACCEPTANCE.value,
+        ),
+        (
+            PaymentStatus.FAILED.value,
+            PaymentStatus.FAILED.value,
+            OrderStatus.PENDING_ACCEPTANCE.value,
+        ),
+        (
+            PaymentStatus.EXPIRED.value,
+            PaymentStatus.FAILED.value,
+            OrderStatus.EXPIRED.value,
+        ),
+        (
+            PaymentStatus.LATE_CAPTURED.value,
+            PaymentStatus.RECONCILIATION_REQUIRED.value,
+            OrderStatus.EXPIRED.value,
+        ),
+        (
+            PaymentStatus.SUCCESS.value,
+            PaymentStatus.RECONCILIATION_REQUIRED.value,
+            OrderStatus.PENDING_ACCEPTANCE.value,
+        ),
+        (
+            PaymentStatus.REFUNDED.value,
+            PaymentStatus.REFUNDED.value,
+            OrderStatus.REJECTED.value,
+        ),
+    ],
+)
+def test_restaurant_order_inbox_excludes_ineligible_payment_states(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    attempt_status: str,
+    order_payment_status: str,
+    order_status: str,
+) -> None:
+    order, payment, _admin_id = create_refund_eligible_order(db_session)
+    member_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+    order.payment_status = order_payment_status
+    order.order_status = order_status
+    payment.status = attempt_status
+    db_session.commit()
+
+    response = client.get(
+        f"/restaurants/{order.restaurant_id}/orders",
+        headers=bearer(token_factory(member_id)),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_restaurant_order_inbox_requires_matching_captured_payment(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    order, payment, _admin_id = create_refund_eligible_order(db_session)
+    member_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+    payment.provider_amount = Decimal("9.99")
+    db_session.commit()
+
+    response = client.get(
+        f"/restaurants/{order.restaurant_id}/orders",
+        headers=bearer(token_factory(member_id)),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        RestaurantMemberRole.OWNER.value,
+        RestaurantMemberRole.MANAGER.value,
+        RestaurantMemberRole.STAFF.value,
+    ],
+)
+def test_restaurant_members_can_accept_and_start_preparation(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    role: str,
+) -> None:
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    member_id = add_member_to_order(db_session, order, role=role)
+    headers = bearer(token_factory(member_id))
+
+    accepted = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/accept",
+        headers=headers,
+    )
+    preparing = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/preparing",
+        headers=headers,
+    )
+
+    assert accepted.status_code == 200
+    assert accepted.json()["order_status"] == OrderStatus.ACCEPTED.value
+    assert preparing.status_code == 200
+    assert preparing.json()["order_status"] == OrderStatus.PREPARING.value
+    history = db_session.scalars(
+        select(OrderStatusHistory)
+        .where(OrderStatusHistory.order_id == order.id)
+        .order_by(OrderStatusHistory.created_at, OrderStatusHistory.id)
+    ).all()
+    assert {
+        entry.new_status: (entry.old_status, entry.changed_by)
+        for entry in history
+    } == {
+        OrderStatus.ACCEPTED.value: (
+            OrderStatus.PENDING_ACCEPTANCE.value,
+            member_id,
+        ),
+        OrderStatus.PREPARING.value: (
+            OrderStatus.ACCEPTED.value,
+            member_id,
+        ),
+    }
+
+
+def test_invalid_order_transitions_are_rejected(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _settings = configure_razorpay_mock(
+        client,
+        provider_refund_handler(),
+    )
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    member_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+    response = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/preparing",
+        headers=bearer(token_factory(member_id)),
+    )
+
+    assert response.status_code == 409
+    assert requests == []
+    assert db_session.scalars(select(Refund)).all() == []
+    arbitrary_status = client.patch(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}",
+        headers=bearer(token_factory(member_id)),
+        json={"order_status": "completed"},
+    )
+    assert arbitrary_status.status_code == 405
+
+
+@pytest.mark.parametrize("current_status", [
+    OrderStatus.ACCEPTED.value,
+    OrderStatus.PREPARING.value,
+])
+def test_restaurant_cannot_reject_after_acceptance(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    current_status: str,
+) -> None:
+    requests, _settings = configure_razorpay_mock(
+        client,
+        provider_refund_handler(),
+    )
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    member_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+    order.order_status = current_status
+    db_session.commit()
+
+    response = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reject",
+        headers=bearer(token_factory(member_id)),
+        json={"reason": "Not available"},
+    )
+
+    assert response.status_code == 409
+    assert requests == []
+    assert db_session.scalars(select(Refund)).all() == []
+
+
+def test_staff_rejection_uses_shared_full_refund_service_safely(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _settings = configure_razorpay_mock(
+        client,
+        provider_refund_handler(status_value="pending"),
+    )
+    order, payment, _admin_id = create_refund_eligible_order(db_session)
+    staff_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+
+    response = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reject",
+        headers=bearer(token_factory(staff_id)),
+        json={"reason": "The shop cannot fulfil this order"},
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    refund = db_session.scalar(select(Refund).where(Refund.order_id == order.id))
+    assert response.status_code == 202
+    assert response.json()["order_status"] == OrderStatus.REJECTED.value
+    assert response.json()["payment_status"] == PaymentStatus.SUCCESS.value
+    assert "provider_refund_id" not in response.text
+    assert "provider_idempotency_key" not in response.text
+    assert "provider_error_code" not in response.text
+    assert refund is not None
+    assert refund.reason == "The shop cannot fulfil this order"
+    assert refund.initiated_by == staff_id
+    assert refund.status == RefundStatus.PENDING.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    history = db_session.scalars(
+        select(OrderStatusHistory).where(OrderStatusHistory.order_id == order.id)
+    ).all()
+    assert len(history) == 1
+    assert history[0].old_status == OrderStatus.PENDING_ACCEPTANCE.value
+    assert history[0].new_status == OrderStatus.REJECTED.value
+    assert history[0].changed_by == staff_id
+    assert len(requests) == 1
+    assert json.loads(requests[0].content) == {"amount": 1000}
+
+    duplicate = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reject",
+        headers=bearer(token_factory(staff_id)),
+        json={"reason": "Repeated"},
+    )
+    assert duplicate.status_code == 409
+    assert len(requests) == 1
+    assert len(db_session.scalars(select(Refund)).all()) == 1
+
+
+def test_staff_rejection_rejects_client_controlled_refund_fields(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _settings = configure_razorpay_mock(
+        client,
+        provider_refund_handler(),
+    )
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    staff_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+
+    response = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reject",
+        headers=bearer(token_factory(staff_id)),
+        json={"reason": "Not available", "amount": "0.01"},
+    )
+
+    assert response.status_code == 422
+    assert requests == []
+    assert db_session.scalars(select(Refund)).all() == []
+    assert order.order_status == OrderStatus.PENDING_ACCEPTANCE.value
+
+
+def test_staff_rejection_requires_verified_captured_payment(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _settings = configure_razorpay_mock(
+        client,
+        provider_refund_handler(),
+    )
+    order, payment, _admin_id = create_refund_eligible_order(db_session)
+    staff_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+    payment.provider_amount = Decimal("9.99")
+    db_session.commit()
+
+    response = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reject",
+        headers=bearer(token_factory(staff_id)),
+        json={"reason": "Not available"},
+    )
+
+    assert response.status_code == 409
+    assert requests == []
+    assert db_session.scalars(select(Refund)).all() == []
+    assert order.order_status == OrderStatus.PENDING_ACCEPTANCE.value
+
+
+def test_staff_rejection_does_not_claim_failed_refund_was_processed(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _settings = configure_razorpay_mock(
+        client,
+        lambda _request: httpx.Response(400, json={"error": "provider details"}),
+    )
+    order, payment, _admin_id = create_refund_eligible_order(db_session)
+    staff_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+
+    response = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reject",
+        headers=bearer(token_factory(staff_id)),
+        json={"reason": "Not available"},
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    refund = db_session.scalar(select(Refund).where(Refund.order_id == order.id))
+    assert response.status_code == 502
+    assert response.json()["order_status"] == OrderStatus.REJECTED.value
+    assert response.json()["payment_status"] == PaymentStatus.SUCCESS.value
+    assert "provider details" not in response.text
+    assert refund is not None
+    assert refund.status == RefundStatus.FAILED.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert len(requests) == 1
+
+
+def test_staff_rejection_preserves_pending_state_after_ambiguous_provider_result(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    def timeout_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("simulated provider timeout")
+
+    requests, _settings = configure_razorpay_mock(client, timeout_handler)
+    order, payment, _admin_id = create_refund_eligible_order(db_session)
+    staff_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+
+    response = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reject",
+        headers=bearer(token_factory(staff_id)),
+        json={"reason": "Not available"},
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    refund = db_session.scalar(select(Refund).where(Refund.order_id == order.id))
+    assert response.status_code == 202
+    assert refund is not None
+    assert refund.status == RefundStatus.PENDING.value
+    assert order.order_status == OrderStatus.REJECTED.value
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert len(requests) == 1
+
+
+def test_staff_rejection_processed_webhook_posts_one_commission_reversal(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    configure_razorpay_mock(
+        client,
+        provider_refund_handler(status_value="pending"),
+    )
+    order, payment, _admin_id = create_refund_eligible_order(db_session)
+    staff_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+    pending = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reject",
+        headers=bearer(token_factory(staff_id)),
+        json={"reason": "Not available"},
+    )
+    refund = db_session.scalar(select(Refund).where(Refund.order_id == order.id))
+    assert pending.status_code == 202
+    assert refund is not None
+    assert refund.provider_refund_id is not None
+
+    configure_webhook_secret(client)
+    processed = post_signed_webhook(
+        client,
+        refund_webhook_body(
+            "refund.processed",
+            payment_id=payment.provider_payment_id or "",
+            refund_id=refund.provider_refund_id,
+        ),
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    db_session.refresh(refund)
+    reversals = db_session.scalars(
+        select(CommissionLedger).where(
+            CommissionLedger.refund_id == refund.id,
+            CommissionLedger.entry_type == "commission_reversal",
+        )
+    ).all()
+    assert processed.status_code == 200
+    assert refund.status == RefundStatus.PROCESSED.value
+    assert payment.status == PaymentStatus.REFUNDED.value
+    assert order.payment_status == PaymentStatus.REFUNDED.value
+    assert len(reversals) == 1
+
+
+def test_restaurant_staff_cannot_use_admin_refund_management(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    configure_razorpay_mock(client, provider_refund_handler())
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    staff_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+    rejected = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reject",
+        headers=bearer(token_factory(staff_id)),
+        json={"reason": "Not available"},
+    )
+    refund = db_session.scalar(select(Refund).where(Refund.order_id == order.id))
+    assert rejected.status_code == 202
+    assert refund is not None
+
+    retry = client.post(
+        f"/admin/refunds/{refund.id}/retry",
+        headers=bearer(token_factory(staff_id)),
+    )
+    detail = client.get(
+        f"/admin/refunds/{refund.id}",
+        headers=bearer(token_factory(staff_id)),
+    )
+
+    assert retry.status_code == 403
+    assert detail.status_code == 403

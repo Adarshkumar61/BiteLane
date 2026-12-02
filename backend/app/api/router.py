@@ -8,6 +8,7 @@ from app.api.payments import router as payments_router
 from app.api.public_restaurants import router as public_restaurants_router
 from app.api.restaurant_applications import router as restaurant_applications_router
 from app.api.restaurant_menu import router as restaurant_menu_router
+from app.api.restaurant_orders import router as restaurant_orders_router
 from app.api.restaurants import router as restaurants_router
 from app.api.refunds import router as refunds_router
 from app.api.webhooks import router as webhooks_router
@@ -19,6 +20,7 @@ api_router.include_router(orders_router)
 api_router.include_router(payments_router)
 api_router.include_router(restaurants_router)
 api_router.include_router(restaurant_menu_router)
+api_router.include_router(restaurant_orders_router)
 api_router.include_router(restaurant_applications_router)
 api_router.include_router(admin_restaurant_applications_router)
 api_router.include_router(refunds_router)
