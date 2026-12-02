@@ -11,6 +11,16 @@ export type CartLine = {
 type CartData = {
   restaurantSlug: string | null
   items: CartLine[]
+  checkout: CheckoutProgress
+}
+
+type CheckoutProgress = {
+  ownerId: string | null
+  orderIdempotencyKey: string | null
+  orderId: string | null
+  orderNumber: string | null
+  paymentIdempotencyKey: string | null
+  paymentId: string | null
 }
 
 type AddItemResult = 'added' | 'different-restaurant' | 'quantity-limit'
@@ -21,15 +31,31 @@ type CartStore = CartData & {
   setQuantity: (menuItemId: string, quantity: number) => void
   removeItem: (menuItemId: string) => void
   clearCart: () => void
+  clearPurchasedCart: () => void
+  setCheckoutProgress: (progress: Partial<CheckoutProgress>) => void
+  setCheckoutOwner: (ownerId: string) => void
+  resetCheckout: () => void
 }
 
-type PersistedCart = Pick<CartData, 'restaurantSlug' | 'items'>
+type PersistedCart = Pick<CartData, 'restaurantSlug' | 'items' | 'checkout'>
+
+function emptyCheckoutProgress(): CheckoutProgress {
+  return {
+    ownerId: null,
+    orderIdempotencyKey: null,
+    orderId: null,
+    orderNumber: null,
+    paymentIdempotencyKey: null,
+    paymentId: null,
+  }
+}
 
 export const useCartStore = create<CartStore>()(
   persist<CartStore, [], [], PersistedCart>(
     (set, get) => ({
       restaurantSlug: null,
       items: [],
+      checkout: emptyCheckoutProgress(),
       addItem: (restaurantSlug, menuItemId) => {
         const current = get()
         if (
@@ -48,6 +74,7 @@ export const useCartStore = create<CartStore>()(
 
         set({
           restaurantSlug,
+          checkout: emptyCheckoutProgress(),
           items: existingItem
             ? current.items.map((item) =>
                 item.menuItemId === menuItemId
@@ -62,6 +89,7 @@ export const useCartStore = create<CartStore>()(
         set({
           restaurantSlug,
           items: [{ menuItemId, quantity: 1 }],
+          checkout: emptyCheckoutProgress(),
         })
       },
       setQuantity: (menuItemId, quantity) => {
@@ -73,6 +101,7 @@ export const useCartStore = create<CartStore>()(
           return
         }
         set((state) => ({
+          checkout: emptyCheckoutProgress(),
           items: state.items.map((item) =>
             item.menuItemId === menuItemId ? { ...item, quantity } : item,
           ),
@@ -86,17 +115,53 @@ export const useCartStore = create<CartStore>()(
           return {
             items,
             restaurantSlug: items.length === 0 ? null : state.restaurantSlug,
+            checkout: emptyCheckoutProgress(),
           }
         })
       },
-      clearCart: () => set({ restaurantSlug: null, items: [] }),
+      clearCart: () =>
+        set({
+          restaurantSlug: null,
+          items: [],
+          checkout: emptyCheckoutProgress(),
+        }),
+      clearPurchasedCart: () =>
+        set({
+          restaurantSlug: null,
+          items: [],
+        }),
+      setCheckoutProgress: (progress) =>
+        set((state) => ({
+          checkout: { ...state.checkout, ...progress },
+        })),
+      setCheckoutOwner: (ownerId) =>
+        set((state) =>
+          state.checkout.ownerId === ownerId
+            ? state
+            : {
+                checkout: {
+                  ...emptyCheckoutProgress(),
+                  ownerId,
+                },
+              },
+        ),
+      resetCheckout: () => set({ checkout: emptyCheckoutProgress() }),
     }),
     {
       name: 'bitelane-customer-cart',
-      version: 1,
+      version: 2,
+      migrate: (persistedState) => {
+        const previous = persistedState as Partial<PersistedCart>
+        return {
+          restaurantSlug: previous.restaurantSlug ?? null,
+          items: previous.items ?? [],
+          checkout: previous.checkout ?? emptyCheckoutProgress(),
+        }
+      },
       partialize: (state) => ({
         restaurantSlug: state.restaurantSlug,
         items: state.items,
+        checkout: state.checkout,
       }),
     },
   ),

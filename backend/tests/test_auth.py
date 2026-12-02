@@ -1,3 +1,7 @@
+import base64
+import hashlib
+import hmac
+import json
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -6,6 +10,7 @@ from typing import Callable
 from uuid import UUID, uuid4
 
 import jwt
+import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import APIRouter, Depends, FastAPI
@@ -18,8 +23,10 @@ from app.api.admin_restaurant_applications import (
     router as admin_restaurant_applications_router,
 )
 from app.api import orders as orders_api
+from app.api import payments as payments_api
 from app.api.auth import router as auth_router
 from app.api.orders import router as orders_router
+from app.api.payments import router as payments_router
 from app.api.public_restaurants import router as public_restaurants_router
 from app.api.restaurant_applications import router as restaurant_applications_router
 from app.api.restaurant_menu import router as restaurant_menu_router
@@ -35,12 +42,14 @@ from app.auth.dependencies import (
 from app.core.config import Settings
 from app.db.base import Base
 from app.models import (
+    CommissionLedger,
     MenuCategory,
     MenuItem,
     Order,
     OrderItem,
     OrderStatus,
     OrderStatusHistory,
+    Payment,
     PaymentStatus,
     Profile,
     Restaurant,
@@ -48,6 +57,7 @@ from app.models import (
     RestaurantMemberRole,
     RestaurantStatus,
 )
+from app.services.razorpay_client import RazorpayClient
 
 SUPABASE_URL = "https://example-project.supabase.co"
 SUPABASE_ISSUER = f"{SUPABASE_URL}/auth/v1"
@@ -157,6 +167,7 @@ def create_test_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(public_restaurants_router)
     app.include_router(orders_router)
+    app.include_router(payments_router)
     app.include_router(restaurants_router)
     app.include_router(restaurant_menu_router)
     app.include_router(restaurant_applications_router)
@@ -2279,3 +2290,985 @@ def test_order_history_and_details_are_customer_scoped(
     assert own_order.status_code == 200
     assert "pickup_verification" not in own_order.json()
     assert "idempotency_payload_hash" not in own_order.json()
+
+
+def configure_razorpay_mock(
+    client: TestClient,
+    handler: Callable[[httpx.Request], httpx.Response],
+) -> tuple[list[httpx.Request], Settings]:
+    requests: list[httpx.Request] = []
+    settings = Settings(
+        _env_file=None,
+        razorpay_key_id="rzp_test_fake_key",
+        razorpay_key_secret="fake_test_secret",
+    )
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return handler(request)
+
+    def override_razorpay_client() -> Iterator[RazorpayClient]:
+        razorpay = RazorpayClient(
+            settings.razorpay_key_id or "",
+            settings.razorpay_key_secret or "",
+            transport=httpx.MockTransport(handle_request),
+        )
+        try:
+            yield razorpay
+        finally:
+            razorpay.close()
+
+    client.app.dependency_overrides[payments_api.get_settings] = lambda: settings
+    client.app.dependency_overrides[
+        payments_api.get_razorpay_client
+    ] = override_razorpay_client
+    return requests, settings
+
+
+def start_payment(
+    client: TestClient,
+    token: str,
+    order_id: str,
+    idempotency_key: str,
+):
+    return client.post(
+        f"/orders/{order_id}/payments",
+        headers={
+            **bearer(token),
+            "Idempotency-Key": idempotency_key,
+        },
+    )
+
+
+def verify_payment(
+    client: TestClient,
+    token: str,
+    order_id: str,
+    payment_id: str,
+    *,
+    provider_order_id: str,
+    provider_payment_id: str,
+    signature: str | None = None,
+):
+    data: dict[str, str] = {
+        "razorpay_order_id": provider_order_id,
+        "razorpay_payment_id": provider_payment_id,
+    }
+    if signature is not None:
+        data["razorpay_signature"] = signature
+    return client.post(
+        f"/orders/{order_id}/payments/{payment_id}/verify",
+        headers=bearer(token),
+        json=data,
+    )
+
+
+def provider_order_response(request: httpx.Request) -> httpx.Response:
+    request_data = json.loads(request.content)
+    return httpx.Response(
+        200,
+        json={
+            "id": "order_test_provider_1",
+            "amount": request_data["amount"],
+            "currency": "INR",
+            "receipt": request_data["receipt"],
+        },
+    )
+
+
+def checkout_signature(
+    secret: str,
+    provider_order_id: str,
+    provider_payment_id: str,
+) -> str:
+    message = f"{provider_order_id}|{provider_payment_id}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def test_payment_attempt_uses_server_amount_and_replays_idempotently(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/v1/orders"
+        assert request.headers["Authorization"] == (
+            "Basic "
+            + base64.b64encode(b"rzp_test_fake_key:fake_test_secret").decode()
+        )
+        return provider_order_response(request)
+
+    requests, settings = configure_razorpay_mock(client, provider_handler)
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-amount-cafe",
+        price=Decimal("10.01"),
+    )
+    order_response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="payment-order-amount",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 2)],
+    )
+    order_id = order_response.json()["id"]
+
+    first = start_payment(
+        client,
+        token_factory(user_id),
+        order_id,
+        "payment-attempt-amount",
+    )
+    replay = start_payment(
+        client,
+        token_factory(user_id),
+        order_id,
+        "payment-attempt-amount",
+    )
+
+    assert first.status_code == 201
+    assert first.json()["checkout"] == {
+        "key": "rzp_test_fake_key",
+        "order_id": "order_test_provider_1",
+        "amount": 2002,
+        "currency": "INR",
+    }
+    assert first.json()["amount"] == "20.02"
+    assert first.json()["attempt_status"] == PaymentStatus.PENDING.value
+    assert "fake_test_secret" not in first.text
+    assert replay.status_code == 200
+    assert replay.json()["id"] == first.json()["id"]
+    assert len(requests) == 1
+    assert json.loads(requests[0].content) == {
+        "amount": 2002,
+        "currency": "INR",
+        "receipt": db_session.scalar(select(Payment)).provider_receipt,
+    }
+    payments = db_session.scalars(select(Payment)).all()
+    assert len(payments) == 1
+    assert payments[0].amount == Decimal("20.02")
+
+
+def test_payment_creation_requires_customer_ownership(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _ = configure_razorpay_mock(client, provider_order_response)
+    owner_id = uuid4()
+    other_id = uuid4()
+    admin_id = uuid4()
+    add_profile(db_session, owner_id)
+    add_profile(db_session, other_id)
+    add_profile(db_session, admin_id, role="admin")
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-owner-cafe",
+    )
+    order = post_order(
+        client,
+        token_factory(owner_id),
+        idempotency_key="payment-owner-order",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order.json()["id"]
+
+    unauthenticated = client.post(
+        f"/orders/{order_id}/payments",
+        headers={"Idempotency-Key": "guest-payment"},
+    )
+    other_customer = start_payment(
+        client,
+        token_factory(other_id),
+        order_id,
+        "other-customer-payment",
+    )
+    admin = start_payment(
+        client,
+        token_factory(admin_id),
+        order_id,
+        "admin-payment",
+    )
+
+    assert unauthenticated.status_code == 401
+    assert other_customer.status_code == 404
+    assert admin.status_code == 403
+    assert requests == []
+    assert db_session.scalars(select(Payment)).all() == []
+
+
+def test_payment_idempotency_key_cannot_be_reused_for_another_order(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _ = configure_razorpay_mock(client, provider_order_response)
+    first_user_id = uuid4()
+    second_user_id = uuid4()
+    add_profile(db_session, first_user_id)
+    add_profile(db_session, second_user_id)
+    first_restaurant, first_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-first-idempotency-cafe",
+    )
+    second_restaurant, second_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-second-idempotency-cafe",
+    )
+    first_order = post_order(
+        client,
+        token_factory(first_user_id),
+        idempotency_key="payment-first-order-key",
+        restaurant_slug=first_restaurant.slug,
+        items=[(first_item.id, 1)],
+    )
+    second_order = post_order(
+        client,
+        token_factory(second_user_id),
+        idempotency_key="payment-second-order-key",
+        restaurant_slug=second_restaurant.slug,
+        items=[(second_item.id, 1)],
+    )
+
+    first_attempt = start_payment(
+        client,
+        token_factory(first_user_id),
+        first_order.json()["id"],
+        "payment-global-idempotency-key",
+    )
+    cross_customer_read = client.get(
+        f"/orders/{first_order.json()['id']}/payments/{first_attempt.json()['id']}",
+        headers=bearer(token_factory(second_user_id)),
+    )
+    conflicting_attempt = start_payment(
+        client,
+        token_factory(second_user_id),
+        second_order.json()["id"],
+        "payment-global-idempotency-key",
+    )
+
+    assert first_attempt.status_code == 201
+    assert cross_customer_read.status_code == 404
+    assert conflicting_attempt.status_code == 409
+    assert len(requests) == 1
+    assert len(db_session.scalars(select(Payment)).all()) == 1
+
+
+def test_provider_rejection_allows_a_new_payment_attempt(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    provider_requests = 0
+
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal provider_requests
+        provider_requests += 1
+        if provider_requests == 1:
+            return httpx.Response(400, json={"error": {"description": "private"}})
+        return provider_order_response(request)
+
+    configure_razorpay_mock(client, provider_handler)
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-retry-cafe",
+    )
+    order_response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="payment-retry-order",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order_response.json()["id"]
+
+    rejected = start_payment(
+        client,
+        token_factory(user_id),
+        order_id,
+        "payment-retry-first",
+    )
+    rejected_replay = start_payment(
+        client,
+        token_factory(user_id),
+        order_id,
+        "payment-retry-first",
+    )
+    retried = start_payment(
+        client,
+        token_factory(user_id),
+        order_id,
+        "payment-retry-second",
+    )
+
+    assert rejected.status_code == 201
+    assert rejected.json()["attempt_status"] == PaymentStatus.FAILED.value
+    assert rejected_replay.status_code == 200
+    assert rejected_replay.json()["id"] == rejected.json()["id"]
+    assert rejected_replay.json()["attempt_status"] == PaymentStatus.FAILED.value
+    assert "private" not in rejected.text
+    assert retried.status_code == 201
+    assert retried.json()["attempt_status"] == PaymentStatus.PENDING.value
+    assert retried.json()["checkout"]["order_id"] == "order_test_provider_1"
+    assert provider_requests == 2
+    assert len(db_session.scalars(select(Payment)).all()) == 2
+
+
+def test_ambiguous_provider_timeout_is_not_retried_or_duplicated(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _ = configure_razorpay_mock(
+        client,
+        lambda _request: (_ for _ in ()).throw(httpx.ReadTimeout("timeout")),
+    )
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-timeout-cafe",
+    )
+    order_response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="payment-timeout-order",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order_response.json()["id"]
+    token = token_factory(user_id)
+
+    first = start_payment(
+        client,
+        token,
+        order_id,
+        "payment-timeout-key",
+    )
+    replay = start_payment(
+        client,
+        token,
+        order_id,
+        "payment-timeout-key",
+    )
+    second_key = start_payment(
+        client,
+        token,
+        order_id,
+        "payment-timeout-new-key",
+    )
+
+    assert first.status_code == 202
+    assert first.json()["attempt_status"] == PaymentStatus.PENDING.value
+    assert first.json()["requires_reconciliation"] is True
+    assert replay.status_code == 200
+    assert replay.json()["id"] == first.json()["id"]
+    assert second_key.status_code == 409
+    assert len(requests) == 1
+    assert len(db_session.scalars(select(Payment)).all()) == 1
+
+
+def test_captured_payment_verification_posts_commission_once(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        if request.url.path.endswith("pay_test_late_failed"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "pay_test_late_failed",
+                    "order_id": "order_test_provider_1",
+                    "amount": 50,
+                    "currency": "INR",
+                    "status": "failed",
+                },
+            )
+        assert request.url.path == "/v1/payments/pay_test_captured"
+        return httpx.Response(
+            200,
+            json={
+                "id": "pay_test_captured",
+                "order_id": "order_test_provider_1",
+                "amount": 50,
+                "currency": "INR",
+                "status": "captured",
+            },
+        )
+
+    requests, settings = configure_razorpay_mock(client, provider_handler)
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-captured-cafe",
+        price=Decimal("0.50"),
+    )
+    order_response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="payment-captured-order",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order_response.json()["id"]
+    token = token_factory(user_id)
+    attempt = start_payment(
+        client,
+        token,
+        order_id,
+        "payment-captured-attempt",
+    )
+    payment_id = attempt.json()["id"]
+    signature = checkout_signature(
+        settings.razorpay_key_secret or "",
+        "order_test_provider_1",
+        "pay_test_captured",
+    )
+
+    verified = verify_payment(
+        client,
+        token,
+        order_id,
+        payment_id,
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_captured",
+        signature=signature,
+    )
+    replay = verify_payment(
+        client,
+        token,
+        order_id,
+        payment_id,
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_captured",
+        signature=signature,
+    )
+    stale_failure = verify_payment(
+        client,
+        token,
+        order_id,
+        payment_id,
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_late_failed",
+    )
+    second_payment = start_payment(
+        client,
+        token,
+        order_id,
+        "payment-after-success",
+    )
+    successful_attempt_replay = start_payment(
+        client,
+        token,
+        order_id,
+        "payment-captured-attempt",
+    )
+
+    order = db_session.get(Order, UUID(order_id))
+    payment = db_session.get(Payment, UUID(payment_id))
+    entries = db_session.scalars(select(CommissionLedger)).all()
+    assert verified.status_code == 200
+    assert verified.json()["attempt_status"] == PaymentStatus.SUCCESS.value
+    assert verified.json()["order_payment_status"] == PaymentStatus.SUCCESS.value
+    assert verified.json()["order_status"] == OrderStatus.PENDING_ACCEPTANCE.value
+    assert replay.status_code == 200
+    assert stale_failure.status_code == 409
+    assert second_payment.status_code == 409
+    assert successful_attempt_replay.status_code == 200
+    assert successful_attempt_replay.json()["attempt_status"] == PaymentStatus.SUCCESS.value
+    assert len([request for request in requests if request.method == "GET"]) == 2
+    assert order is not None and order.total_amount == Decimal("0.50")
+    assert payment is not None and payment.status == PaymentStatus.SUCCESS.value
+    assert len(entries) == 1
+    assert entries[0].amount == Decimal("0.03")
+    assert entries[0].payment_id == payment.id
+
+
+def test_captured_payment_without_checkout_signature_requires_reconciliation(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "pay_test_unsigned",
+                "order_id": "order_test_provider_1",
+                "amount": 1000,
+                "currency": "INR",
+                "status": "captured",
+            },
+        )
+
+    configure_razorpay_mock(client, provider_handler)
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-unsigned-cafe",
+        price=Decimal("10.00"),
+    )
+    order_response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="payment-unsigned-order",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order_response.json()["id"]
+    token = token_factory(user_id)
+    attempt = start_payment(
+        client,
+        token,
+        order_id,
+        "payment-unsigned-attempt",
+    )
+
+    result = verify_payment(
+        client,
+        token,
+        order_id,
+        attempt.json()["id"],
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_unsigned",
+    )
+
+    order = db_session.get(Order, UUID(order_id))
+    payment = db_session.get(Payment, UUID(attempt.json()["id"]))
+    assert result.status_code == 200
+    assert result.json()["attempt_status"] == PaymentStatus.LATE_CAPTURED.value
+    assert result.json()["requires_reconciliation"] is True
+    assert order is not None
+    assert order.payment_status == PaymentStatus.RECONCILIATION_REQUIRED.value
+    assert payment is not None and payment.provider_amount == Decimal("10.00")
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_bad_checkout_signature_does_not_query_or_mark_payment_successful(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _ = configure_razorpay_mock(client, provider_order_response)
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-bad-signature-cafe",
+    )
+    order_response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="payment-bad-signature-order",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order_response.json()["id"]
+    token = token_factory(user_id)
+    attempt = start_payment(
+        client,
+        token,
+        order_id,
+        "payment-bad-signature-attempt",
+    )
+
+    result = verify_payment(
+        client,
+        token,
+        order_id,
+        attempt.json()["id"],
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_invalid_signature",
+        signature="0" * 64,
+    )
+    mismatched_order = verify_payment(
+        client,
+        token,
+        order_id,
+        attempt.json()["id"],
+        provider_order_id="order_not_for_this_attempt",
+        provider_payment_id="pay_test_invalid_signature",
+    )
+
+    payment = db_session.get(Payment, UUID(attempt.json()["id"]))
+    assert result.status_code == 400
+    assert mismatched_order.status_code == 409
+    assert len(requests) == 1
+    assert payment is not None and payment.status == PaymentStatus.PENDING.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_expired_order_cannot_start_payment(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests, _ = configure_razorpay_mock(client, provider_order_response)
+    fixed_now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(payments_api, "utc_now", lambda: fixed_now)
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-expired-cafe",
+    )
+    order_response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="payment-expired-order",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order_response.json()["id"]
+    order = db_session.get(Order, UUID(order_id))
+    assert order is not None
+    order.created_at = fixed_now - timedelta(minutes=11)
+    db_session.commit()
+
+    result = start_payment(
+        client,
+        token_factory(user_id),
+        order_id,
+        "payment-expired-attempt",
+    )
+
+    assert result.status_code == 409
+    assert result.json()["detail"] == "This order has expired and cannot be paid."
+    assert order.order_status == OrderStatus.EXPIRED.value
+    assert order.payment_status == PaymentStatus.FAILED.value
+    assert requests == []
+    history = db_session.scalar(
+        select(OrderStatusHistory).where(
+            OrderStatusHistory.order_id == order.id,
+            OrderStatusHistory.new_status == OrderStatus.EXPIRED.value,
+        )
+    )
+    assert history is not None
+    assert history.new_status == OrderStatus.EXPIRED.value
+    assert db_session.scalars(select(Payment)).all() == []
+
+
+def test_failed_provider_payment_can_be_retried_with_a_new_attempt(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    created_provider_orders = 0
+
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal created_provider_orders
+        if request.method == "POST":
+            created_provider_orders += 1
+            request_data = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "id": f"order_test_retry_{created_provider_orders}",
+                    "amount": request_data["amount"],
+                    "currency": "INR",
+                    "receipt": request_data["receipt"],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "pay_test_failed",
+                "order_id": "order_test_retry_1",
+                "amount": 1000,
+                "currency": "INR",
+                "status": "failed",
+            },
+        )
+
+    configure_razorpay_mock(client, provider_handler)
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-failed-cafe",
+    )
+    order_response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="payment-failed-order",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order_response.json()["id"]
+    token = token_factory(user_id)
+    first_attempt = start_payment(
+        client,
+        token,
+        order_id,
+        "payment-failed-first",
+    )
+    failed = verify_payment(
+        client,
+        token,
+        order_id,
+        first_attempt.json()["id"],
+        provider_order_id="order_test_retry_1",
+        provider_payment_id="pay_test_failed",
+    )
+    second_attempt = start_payment(
+        client,
+        token,
+        order_id,
+        "payment-failed-second",
+    )
+
+    order = db_session.get(Order, UUID(order_id))
+    assert failed.status_code == 200
+    assert failed.json()["attempt_status"] == PaymentStatus.FAILED.value
+    assert failed.json()["order_payment_status"] == PaymentStatus.PENDING.value
+    assert second_attempt.status_code == 201
+    assert second_attempt.json()["attempt_status"] == PaymentStatus.PENDING.value
+    assert second_attempt.json()["checkout"]["order_id"] == "order_test_retry_2"
+    assert order is not None and order.payment_status == PaymentStatus.PENDING.value
+    assert len(db_session.scalars(select(Payment)).all()) == 2
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_capture_after_order_expiry_is_reconciled_without_commission(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixed_now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "pay_test_late_capture",
+                "order_id": "order_test_provider_1",
+                "amount": 1000,
+                "currency": "INR",
+                "status": "captured",
+            },
+        )
+
+    _, settings = configure_razorpay_mock(client, provider_handler)
+    monkeypatch.setattr(payments_api, "utc_now", lambda: fixed_now)
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug="payment-late-capture-cafe",
+        price=Decimal("10.00"),
+    )
+    order_response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key="payment-late-capture-order",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order_response.json()["id"]
+    order = db_session.get(Order, UUID(order_id))
+    assert order is not None
+    order.created_at = fixed_now - timedelta(minutes=9)
+    db_session.commit()
+    token = token_factory(user_id)
+    attempt = start_payment(
+        client,
+        token,
+        order_id,
+        "payment-late-capture-attempt",
+    )
+    monkeypatch.setattr(
+        payments_api,
+        "utc_now",
+        lambda: fixed_now + timedelta(minutes=2),
+    )
+    signature = checkout_signature(
+        settings.razorpay_key_secret or "",
+        "order_test_provider_1",
+        "pay_test_late_capture",
+    )
+
+    verified = verify_payment(
+        client,
+        token,
+        order_id,
+        attempt.json()["id"],
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_late_capture",
+        signature=signature,
+    )
+
+    db_session.refresh(order)
+    payment = db_session.get(Payment, UUID(attempt.json()["id"]))
+    assert verified.status_code == 200
+    assert verified.json()["attempt_status"] == PaymentStatus.LATE_CAPTURED.value
+    assert verified.json()["requires_reconciliation"] is True
+    assert order.order_status == OrderStatus.EXPIRED.value
+    assert order.payment_status == PaymentStatus.RECONCILIATION_REQUIRED.value
+    assert payment is not None
+    assert payment.provider_payment_id == "pay_test_late_capture"
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_failed_capture_after_expiry_clears_reconciliation_state(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixed_now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "pay_test_expired_failure",
+                "order_id": "order_test_provider_1",
+                "amount": 1000,
+                "currency": "INR",
+                "status": "failed",
+            },
+        )
+
+    configure_razorpay_mock(client, provider_handler)
+    monkeypatch.setattr(payments_api, "utc_now", lambda: fixed_now)
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug=f"payment-expired-failure-{uuid4().hex}",
+        price=Decimal("10.00"),
+    )
+    order_response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key=f"payment-expired-failure-order-{uuid4().hex}",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order_response.json()["id"]
+    order = db_session.get(Order, UUID(order_id))
+    assert order is not None
+    order.created_at = fixed_now - timedelta(minutes=9)
+    db_session.commit()
+    token = token_factory(user_id)
+    attempt = start_payment(
+        client,
+        token,
+        order_id,
+        f"payment-expired-failure-attempt-{uuid4().hex}",
+    )
+    monkeypatch.setattr(
+        payments_api,
+        "utc_now",
+        lambda: fixed_now + timedelta(minutes=2),
+    )
+
+    verified = verify_payment(
+        client,
+        token,
+        order_id,
+        attempt.json()["id"],
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_expired_failure",
+    )
+
+    db_session.refresh(order)
+    assert verified.status_code == 200
+    assert verified.json()["attempt_status"] == PaymentStatus.FAILED.value
+    assert verified.json()["order_status"] == OrderStatus.EXPIRED.value
+    assert verified.json()["order_payment_status"] == PaymentStatus.FAILED.value
+    assert order.payment_status == PaymentStatus.FAILED.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+@pytest.mark.parametrize(
+    ("provider_amount", "provider_currency"),
+    [(999, "INR"), (1000, "USD")],
+)
+def test_captured_payment_with_mismatched_amount_or_currency_requires_reconciliation(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    provider_amount: int,
+    provider_currency: str,
+) -> None:
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "pay_test_mismatch",
+                "order_id": "order_test_provider_1",
+                "amount": provider_amount,
+                "currency": provider_currency,
+                "status": "captured",
+            },
+        )
+
+    _, settings = configure_razorpay_mock(client, provider_handler)
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug=f"payment-mismatch-{uuid4().hex}",
+        price=Decimal("10.00"),
+    )
+    order_response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key=f"payment-mismatch-order-{uuid4().hex}",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order_response.json()["id"]
+    token = token_factory(user_id)
+    attempt = start_payment(
+        client,
+        token,
+        order_id,
+        f"payment-mismatch-attempt-{uuid4().hex}",
+    )
+    payment_id = "pay_test_mismatch"
+    signature = checkout_signature(
+        settings.razorpay_key_secret or "",
+        "order_test_provider_1",
+        payment_id,
+    )
+
+    result = verify_payment(
+        client,
+        token,
+        order_id,
+        attempt.json()["id"],
+        provider_order_id="order_test_provider_1",
+        provider_payment_id=payment_id,
+        signature=signature,
+    )
+
+    order = db_session.get(Order, UUID(order_id))
+    assert result.status_code == 200
+    assert result.json()["attempt_status"] == PaymentStatus.LATE_CAPTURED.value
+    assert result.json()["requires_reconciliation"] is True
+    assert order is not None
+    assert order.payment_status == PaymentStatus.RECONCILIATION_REQUIRED.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []

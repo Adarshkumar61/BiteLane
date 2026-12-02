@@ -18,6 +18,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Table,
+    text,
     Uuid,
     UniqueConstraint,
     func,
@@ -63,6 +64,7 @@ class OrderStatus(str, Enum):
     COMPLETED = "completed"
     REJECTED = "rejected"
     CANCELLED = "cancelled"
+    EXPIRED = "expired"
 
 
 class PaymentStatus(str, Enum):
@@ -70,6 +72,9 @@ class PaymentStatus(str, Enum):
     SUCCESS = "success"
     FAILED = "failed"
     REFUNDED = "refunded"
+    RECONCILIATION_REQUIRED = "reconciliation_required"
+    EXPIRED = "expired"
+    LATE_CAPTURED = "late_captured"
 
 
 class PaymentProvider(str, Enum):
@@ -291,11 +296,12 @@ class Order(TimestampMixin, Base):
         ),
         CheckConstraint(
             "order_status IN ('pending_acceptance', 'accepted', 'preparing', "
-            "'ready_for_pickup', 'completed', 'rejected', 'cancelled')",
+            "'ready_for_pickup', 'completed', 'rejected', 'cancelled', 'expired')",
             name="ck_orders_order_status",
         ),
         CheckConstraint(
-            "payment_status IN ('pending', 'success', 'failed', 'refunded')",
+            "payment_status IN ('pending', 'success', 'failed', 'refunded', "
+            "'reconciliation_required')",
             name="ck_orders_payment_status",
         ),
         Index("ix_orders_customer_created_at", "customer_id", "created_at"),
@@ -332,7 +338,7 @@ class Order(TimestampMixin, Base):
         server_default=OrderStatus.PENDING_ACCEPTANCE.value,
     )
     payment_status: Mapped[str] = mapped_column(
-        String(16),
+        String(32),
         nullable=False,
         default=PaymentStatus.PENDING.value,
         server_default=PaymentStatus.PENDING.value,
@@ -395,15 +401,38 @@ class Payment(TimestampMixin, Base):
     __table_args__ = (
         CheckConstraint("provider = 'razorpay'", name="ck_payments_provider"),
         CheckConstraint(
-            "status IN ('pending', 'success', 'failed', 'refunded')",
+            "status IN ('pending', 'success', 'failed', 'refunded', 'expired', "
+            "'late_captured')",
             name="ck_payments_status",
         ),
         CheckConstraint("amount >= 0", name="ck_payments_amount_nonnegative"),
+        CheckConstraint(
+            "provider_amount IS NULL OR provider_amount >= 0",
+            name="ck_payments_provider_amount_nonnegative",
+        ),
+        CheckConstraint(
+            "provider_receipt IS NULL OR "
+            "(length(provider_receipt) > 0 AND length(provider_receipt) <= 40)",
+            name="ck_payments_provider_receipt_length",
+        ),
         CheckConstraint("currency = 'INR'", name="ck_payments_currency_inr"),
+        CheckConstraint(
+            "idempotency_payload_hash IS NULL OR "
+            "length(idempotency_payload_hash) = 64",
+            name="ck_payments_idempotency_hash_length",
+        ),
         UniqueConstraint("provider_order_id", name="uq_payments_provider_order_id"),
         UniqueConstraint("provider_payment_id", name="uq_payments_provider_payment_id"),
+        UniqueConstraint("provider_receipt", name="uq_payments_provider_receipt"),
         UniqueConstraint("idempotency_key", name="uq_payments_idempotency_key"),
         Index("ix_payments_order_id", "order_id"),
+        Index(
+            "uq_payments_one_pending_or_success_per_order",
+            "order_id",
+            unique=True,
+            postgresql_where=text("status IN ('pending', 'success')"),
+            sqlite_where=text("status IN ('pending', 'success')"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -420,6 +449,9 @@ class Payment(TimestampMixin, Base):
     )
     provider_order_id: Mapped[Optional[str]] = mapped_column(String(128))
     provider_payment_id: Mapped[Optional[str]] = mapped_column(String(128))
+    provider_receipt: Mapped[Optional[str]] = mapped_column(String(40))
+    provider_amount: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 2))
+    provider_currency: Mapped[Optional[str]] = mapped_column(String(3))
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     currency: Mapped[str] = mapped_column(
         String(3),
@@ -434,14 +466,20 @@ class Payment(TimestampMixin, Base):
         server_default=PaymentStatus.PENDING.value,
     )
     idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    idempotency_payload_hash: Mapped[Optional[str]] = mapped_column(String(64))
 
     order: Mapped[Order] = relationship(back_populates="payments")
+    commission_entry: Mapped[Optional[CommissionLedger]] = relationship(
+        back_populates="payment",
+        uselist=False,
+    )
 
 
 class CommissionLedger(Base):
     __tablename__ = "commission_ledger"
     __table_args__ = (
         CheckConstraint("amount >= 0", name="ck_commission_ledger_amount_nonnegative"),
+        UniqueConstraint("payment_id", name="uq_commission_ledger_payment_id"),
         Index("ix_commission_ledger_order_id", "order_id"),
         Index("ix_commission_ledger_restaurant_created_at", "restaurant_id", "created_at"),
     )
@@ -457,6 +495,10 @@ class CommissionLedger(Base):
         ForeignKey("restaurants.id", ondelete="RESTRICT"),
         nullable=False,
     )
+    payment_id: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("payments.id", ondelete="RESTRICT"),
+    )
     entry_type: Mapped[str] = mapped_column(String(32), nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(String)
@@ -466,6 +508,9 @@ class CommissionLedger(Base):
 
     order: Mapped[Order] = relationship(back_populates="commission_entries")
     restaurant: Mapped[Restaurant] = relationship(back_populates="commission_entries")
+    payment: Mapped[Optional[Payment]] = relationship(
+        back_populates="commission_entry",
+    )
 
 
 class PickupVerification(Base):
@@ -495,12 +540,13 @@ class OrderStatusHistory(Base):
     __table_args__ = (
         CheckConstraint(
             "old_status IS NULL OR old_status IN ('pending_acceptance', 'accepted', "
-            "'preparing', 'ready_for_pickup', 'completed', 'rejected', 'cancelled')",
+            "'preparing', 'ready_for_pickup', 'completed', 'rejected', 'cancelled', "
+            "'expired')",
             name="ck_order_status_history_old_status",
         ),
         CheckConstraint(
             "new_status IN ('pending_acceptance', 'accepted', 'preparing', "
-            "'ready_for_pickup', 'completed', 'rejected', 'cancelled')",
+            "'ready_for_pickup', 'completed', 'rejected', 'cancelled', 'expired')",
             name="ck_order_status_history_new_status",
         ),
         Index("ix_order_status_history_order_created_at", "order_id", "created_at"),

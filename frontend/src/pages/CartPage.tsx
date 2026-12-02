@@ -1,21 +1,73 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from '@/auth/AuthContext'
 import { AppShell } from '@/components/layout/AppShell'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
-import { fetchPublicRestaurant } from '@/lib/api'
+import {
+  ApiError,
+  createOrder,
+  fetchPaymentAttempt,
+  fetchPublicRestaurant,
+  startPaymentAttempt,
+  verifyPaymentAttempt,
+} from '@/lib/api'
+import {
+  loadRazorpayCheckout,
+  openRazorpayCheckout,
+  type RazorpayCheckoutResult,
+  type RazorpayPaymentFailure,
+} from '@/lib/razorpay-checkout'
 import { amountToPaise, formatPaise, formatRupees } from '@/lib/money'
 import { useCartStore } from '@/stores/cart-store'
+import type { CheckoutVerification, PaymentAttempt } from '@/types'
+
+function createIdempotencyKey(): string {
+  if (!globalThis.crypto?.randomUUID) {
+    throw new Error('Secure checkout is unavailable in this browser.')
+  }
+  return globalThis.crypto.randomUUID()
+}
+
+function paymentStatusMessage(attempt: PaymentAttempt): string {
+  if (attempt.requires_reconciliation) {
+    return 'The payment needs manual reconciliation. Do not retry or create another payment for this order.'
+  }
+  if (attempt.order_status === 'expired') {
+    return 'This checkout expired. Start a new checkout to continue.'
+  }
+  if (attempt.attempt_status === 'failed') {
+    return 'The payment was not completed. You can try again securely.'
+  }
+  if (attempt.attempt_status === 'expired') {
+    return 'This checkout expired. Start a new checkout to continue.'
+  }
+  if (attempt.attempt_status === 'late_captured') {
+    return 'A captured payment needs manual reconciliation. The order is not confirmed.'
+  }
+  return attempt.message ?? 'Payment is not confirmed yet. You can check again or reopen checkout.'
+}
 
 export function CartPage() {
   const { session, loading: authLoading } = useAuth()
+  const queryClient = useQueryClient()
   const restaurantSlug = useCartStore((state) => state.restaurantSlug)
   const items = useCartStore((state) => state.items)
+  const checkout = useCartStore((state) => state.checkout)
   const setQuantity = useCartStore((state) => state.setQuantity)
   const removeItem = useCartStore((state) => state.removeItem)
   const clearCart = useCartStore((state) => state.clearCart)
+  const clearPurchasedCart = useCartStore((state) => state.clearPurchasedCart)
+  const setCheckoutProgress = useCartStore((state) => state.setCheckoutProgress)
+  const setCheckoutOwner = useCartStore((state) => state.setCheckoutOwner)
+  const resetCheckout = useCartStore((state) => state.resetCheckout)
+  const [checkoutBusy, setCheckoutBusy] = useState(false)
+  const [checkoutError, setCheckoutError] = useState<string | null>(null)
+  const [checkoutMessage, setCheckoutMessage] = useState<string | null>(null)
+  const verificationInProgress = useRef(false)
+  const checkoutStarting = useRef(false)
+
   const menuQuery = useQuery({
     queryKey: ['public-restaurant', restaurantSlug],
     queryFn: () => fetchPublicRestaurant(restaurantSlug ?? ''),
@@ -24,6 +76,42 @@ export function CartPage() {
     refetchOnWindowFocus: false,
     staleTime: 0,
   })
+
+  const paymentAttemptQuery = useQuery({
+    queryKey: [
+      'payment-attempt',
+      session?.user.id,
+      checkout.orderId,
+      checkout.paymentId,
+    ],
+    queryFn: () =>
+      fetchPaymentAttempt(checkout.orderId ?? '', checkout.paymentId ?? ''),
+    enabled: Boolean(session && checkout.orderId && checkout.paymentId),
+    retry: false,
+    refetchOnWindowFocus: false,
+  })
+
+  useEffect(() => {
+    const userId = session?.user.id
+    if (userId && checkout.ownerId && checkout.ownerId !== userId) {
+      resetCheckout()
+    }
+  }, [checkout.ownerId, resetCheckout, session?.user.id])
+
+  useEffect(() => {
+    const attempt = paymentAttemptQuery.data
+    if (
+      attempt?.attempt_status === 'success' &&
+      attempt.order_payment_status === 'success' &&
+      items.length > 0
+    ) {
+      clearPurchasedCart()
+    }
+  }, [
+    clearPurchasedCart,
+    items.length,
+    paymentAttemptQuery.data,
+  ])
 
   const menuItemById = useMemo(() => {
     const menuItems = [
@@ -48,6 +136,251 @@ export function CartPage() {
     0n,
   )
 
+  function applyPaymentAttempt(attempt: PaymentAttempt): void {
+    if (
+      attempt.attempt_status === 'success' &&
+      attempt.order_payment_status === 'success'
+    ) {
+      clearPurchasedCart()
+      setCheckoutError(null)
+      setCheckoutMessage(null)
+      return
+    }
+    setCheckoutMessage(paymentStatusMessage(attempt))
+  }
+
+  async function verifyFromCheckout(
+    orderId: string,
+    paymentId: string,
+    result: CheckoutVerification,
+  ): Promise<void> {
+    if (verificationInProgress.current) {
+      return
+    }
+    verificationInProgress.current = true
+    setCheckoutBusy(true)
+    setCheckoutError(null)
+    setCheckoutMessage('Verifying payment with BiteLane…')
+    try {
+      const attempt = await verifyPaymentAttempt(orderId, paymentId, result)
+      queryClient.setQueryData(
+        ['payment-attempt', session?.user.id, orderId, paymentId],
+        attempt,
+      )
+      applyPaymentAttempt(attempt)
+    } catch (error) {
+      setCheckoutError(
+        error instanceof Error
+          ? error.message
+          : 'Payment verification could not be completed. Check the payment status before retrying.',
+      )
+      setCheckoutMessage('Payment is not confirmed. Do not submit a second payment while its status is unknown.')
+    } finally {
+      verificationInProgress.current = false
+      setCheckoutBusy(false)
+    }
+  }
+
+  async function handleProviderFailure(
+    orderId: string,
+    paymentId: string,
+    failure: RazorpayPaymentFailure,
+  ): Promise<void> {
+    const providerOrderId = failure.error?.metadata?.order_id
+    const providerPaymentId = failure.error?.metadata?.payment_id
+    if (!providerOrderId || !providerPaymentId) {
+      setCheckoutMessage(
+        failure.error?.description ??
+          'Payment was not confirmed. Check its status before trying again.',
+      )
+      return
+    }
+    await verifyFromCheckout(orderId, paymentId, {
+      razorpay_order_id: providerOrderId,
+      razorpay_payment_id: providerPaymentId,
+    })
+  }
+
+  async function openCheckout(attempt: PaymentAttempt, orderNumber: string | null) {
+    if (!attempt.checkout) {
+      setCheckoutMessage(paymentStatusMessage(attempt))
+      return
+    }
+    await loadRazorpayCheckout()
+    const options = {
+      key: attempt.checkout.key,
+      amount: attempt.checkout.amount,
+      currency: attempt.checkout.currency,
+      name: 'BiteLane',
+      description: orderNumber
+        ? `Campus food order ${orderNumber}`
+        : 'Campus food order',
+      order_id: attempt.checkout.order_id,
+      handler: (result: RazorpayCheckoutResult) => {
+        void verifyFromCheckout(
+          attempt.order_id,
+          attempt.id,
+          result,
+        )
+      },
+      modal: {
+        ondismiss: () => {
+          setCheckoutMessage(
+            'Checkout closed. Payment is not confirmed; you can reopen checkout or check its status.',
+          )
+        },
+      },
+    }
+    openRazorpayCheckout(options, (failure) => {
+      void handleProviderFailure(
+        attempt.order_id,
+        attempt.id,
+        failure,
+      )
+    })
+  }
+
+  async function handleCheckout(): Promise<void> {
+    if (
+      checkoutStarting.current ||
+      !session ||
+      !restaurantSlug ||
+      items.length === 0
+    ) {
+      return
+    }
+    checkoutStarting.current = true
+    setCheckoutBusy(true)
+    setCheckoutError(null)
+    setCheckoutMessage(null)
+    try {
+      const userId = session.user.id
+      let progress = useCartStore.getState().checkout
+      if (progress.ownerId !== userId) {
+        setCheckoutOwner(userId)
+        progress = useCartStore.getState().checkout
+      }
+
+      let orderId = progress.orderId
+      let orderNumber = progress.orderNumber
+      if (!orderId) {
+        const orderKey = progress.orderIdempotencyKey ?? createIdempotencyKey()
+        setCheckoutProgress({
+          ownerId: userId,
+          orderIdempotencyKey: orderKey,
+        })
+        const order = await createOrder(
+          {
+            restaurant_slug: restaurantSlug,
+            items: items.map((item) => ({
+              menu_item_id: item.menuItemId,
+              quantity: item.quantity,
+            })),
+          },
+          orderKey,
+        )
+        orderId = order.id
+        orderNumber = order.order_number
+        setCheckoutProgress({ orderId, orderNumber })
+      }
+      if (!orderId) {
+        throw new Error('Order creation did not return an order ID.')
+      }
+
+      let attempt: PaymentAttempt | undefined
+      if (progress.paymentId && progress.orderId === orderId) {
+        attempt = await fetchPaymentAttempt(orderId, progress.paymentId)
+        if (attempt.attempt_status === 'success') {
+          queryClient.setQueryData(
+            ['payment-attempt', userId, orderId, attempt.id],
+            attempt,
+          )
+          applyPaymentAttempt(attempt)
+          return
+        }
+        if (attempt.attempt_status === 'late_captured' || attempt.requires_reconciliation) {
+          queryClient.setQueryData(
+            ['payment-attempt', userId, orderId, attempt.id],
+            attempt,
+          )
+          applyPaymentAttempt(attempt)
+          return
+        }
+        if (
+          attempt.attempt_status === 'expired' ||
+          attempt.order_status === 'expired'
+        ) {
+          resetCheckout()
+          setCheckoutMessage(paymentStatusMessage(attempt))
+          return
+        }
+        if (attempt.attempt_status === 'failed') {
+          progress = {
+            ...progress,
+            paymentId: null,
+            paymentIdempotencyKey: createIdempotencyKey(),
+          }
+          setCheckoutProgress({
+            paymentId: null,
+            paymentIdempotencyKey: progress.paymentIdempotencyKey,
+          })
+        }
+      }
+
+      if (!attempt || attempt.attempt_status === 'failed') {
+        const paymentKey =
+          progress.paymentIdempotencyKey ?? createIdempotencyKey()
+        setCheckoutProgress({
+          ownerId: userId,
+          orderId,
+          orderNumber,
+          paymentIdempotencyKey: paymentKey,
+        })
+        attempt = await startPaymentAttempt(orderId, paymentKey)
+        setCheckoutProgress({ paymentId: attempt.id })
+      }
+
+      if (!attempt) {
+        throw new Error('Payment status could not be loaded. Please try again.')
+      }
+      queryClient.setQueryData(
+        ['payment-attempt', userId, orderId, attempt.id],
+        attempt,
+      )
+      if (attempt.attempt_status === 'success') {
+        applyPaymentAttempt(attempt)
+        return
+      }
+      await openCheckout(attempt, orderNumber)
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        resetCheckout()
+      }
+      setCheckoutError(
+        error instanceof Error
+          ? error.message
+          : 'Checkout could not be started. Please try again.',
+      )
+    } finally {
+      checkoutStarting.current = false
+      setCheckoutBusy(false)
+    }
+  }
+
+  const savedAttempt = paymentAttemptQuery.data
+  const confirmedOrderNumber =
+    savedAttempt?.attempt_status === 'success' &&
+    savedAttempt.order_payment_status === 'success'
+      ? checkout.orderNumber ?? checkout.orderId
+      : null
+  const checkoutDisabled =
+    checkoutBusy ||
+    paymentAttemptQuery.isFetching ||
+    menuQuery.isPending ||
+    menuQuery.isError ||
+    hasUnavailableItems ||
+    items.length === 0
+
   return (
     <AppShell>
       <Container className="max-w-3xl py-12 sm:py-16">
@@ -61,11 +394,23 @@ export function CartPage() {
             </h1>
           </div>
           {items.length > 0 ? (
-            <Button variant="ghost" onClick={clearCart}>
+            <Button variant="ghost" disabled={checkoutBusy} onClick={clearCart}>
               Clear cart
             </Button>
           ) : null}
         </div>
+
+        {confirmedOrderNumber ? (
+          <section className="mt-8 rounded-2xl border border-green-300 bg-green-50 p-6 text-green-950" role="status">
+            <h2 className="font-semibold">Payment verified</h2>
+            <p className="mt-2 text-sm leading-relaxed">
+              Order {confirmedOrderNumber} is paid and is awaiting the restaurant&apos;s response. Payment does not mean the restaurant has accepted the order.
+            </p>
+            <Link className={buttonClassName('primary', 'mt-5')} to="/#restaurants">
+              Browse restaurants
+            </Link>
+          </section>
+        ) : null}
 
         {items.length === 0 ? (
           <section className="mt-8 rounded-2xl border border-line bg-card p-6">
@@ -148,7 +493,7 @@ export function CartPage() {
                         aria-label={`Decrease quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
                         variant="ghost"
                         className="h-9 w-9 px-0 py-0"
-                        disabled={cartItem.quantity <= 1}
+                        disabled={checkoutBusy || cartItem.quantity <= 1}
                         onClick={() =>
                           setQuantity(
                             cartItem.menuItemId,
@@ -165,7 +510,7 @@ export function CartPage() {
                         aria-label={`Increase quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
                         variant="ghost"
                         className="h-9 w-9 px-0 py-0"
-                        disabled={cartItem.quantity >= 99}
+                        disabled={checkoutBusy || cartItem.quantity >= 99}
                         onClick={() =>
                           setQuantity(
                             cartItem.menuItemId,
@@ -189,6 +534,7 @@ export function CartPage() {
                       <Button
                         variant="ghost"
                         className="px-3 py-2"
+                        disabled={checkoutBusy}
                         onClick={() => removeItem(cartItem.menuItemId)}
                       >
                         Remove
@@ -226,19 +572,53 @@ export function CartPage() {
               ) : session ? (
                 <>
                   <p className="mt-3 text-sm leading-relaxed text-ink-muted">
-                    Payment integration is not available yet. No order will be
-                    submitted or confirmed from this page.
+                    Secure payment is handled by Razorpay Checkout. BiteLane verifies every payment on the server; a paid order still awaits the restaurant&apos;s response.
                   </p>
-                  <Button className="mt-4" disabled>
-                    Checkout unavailable
+                  {savedAttempt ? (
+                    <p className="mt-3 text-sm text-ink-muted" role="status">
+                      Payment status: {savedAttempt.order_payment_status.replaceAll('_', ' ')}.
+                    </p>
+                  ) : null}
+                  {paymentAttemptQuery.isError ? (
+                    <div className="mt-4">
+                      <p className="text-sm text-red-700" role="alert">
+                        Saved payment status could not be loaded. Check again before starting another payment.
+                      </p>
+                      <Button
+                        className="mt-3"
+                        disabled={paymentAttemptQuery.isFetching}
+                        onClick={() => void paymentAttemptQuery.refetch()}
+                      >
+                        {paymentAttemptQuery.isFetching ? 'Checking…' : 'Check payment status'}
+                      </Button>
+                    </div>
+                  ) : null}
+                  {checkoutError ? (
+                    <p className="mt-4 text-sm text-red-700" role="alert">
+                      {checkoutError}
+                    </p>
+                  ) : null}
+                  {checkoutMessage ? (
+                    <p className="mt-4 text-sm text-ink-muted" role="status">
+                      {checkoutMessage}
+                    </p>
+                  ) : null}
+                  <Button
+                    className="mt-4"
+                    disabled={checkoutDisabled}
+                    onClick={() => void handleCheckout()}
+                  >
+                    {checkoutBusy
+                      ? 'Processing…'
+                      : checkout.orderId
+                        ? 'Continue secure checkout'
+                        : 'Continue to payment'}
                   </Button>
                 </>
               ) : (
                 <>
                   <p className="mt-3 text-sm leading-relaxed text-ink-muted">
-                    Sign in is required before an order can be created. Payment
-                    integration is not available yet, so nothing will be
-                    submitted or confirmed.
+                    Sign in is required before an order can be created.
                   </p>
                   <Link
                     className={buttonClassName('primary', 'mt-4')}

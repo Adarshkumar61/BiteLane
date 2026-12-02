@@ -123,6 +123,10 @@ def test_schema_constraints_and_relationships_are_configured() -> None:
         in constraints["ck_order_items_line_total_matches_quantity"]
     )
     assert "amount >= 0" in constraints["ck_payments_amount_nonnegative"]
+    assert (
+        Base.metadata.tables["orders"].c.payment_status.type.length
+        >= len("reconciliation_required")
+    )
 
     configure_mappers()
     assert "items" in inspect(Order).relationships
@@ -185,6 +189,94 @@ def test_order_idempotency_is_unique_per_customer(db_session: Session) -> None:
 
     db_session.add(make_order(second_user_id, "IDEMPOTENCY-3"))
     db_session.commit()
+
+
+def test_payment_attempt_and_commission_uniqueness_constraints(
+    db_session: Session,
+) -> None:
+    user_id = uuid4()
+    db_session.execute(
+        Base.metadata.tables["auth.users"].insert().values(id=user_id)
+    )
+    profile = Profile(id=user_id)
+    restaurant = Restaurant(name="Payment cafe", slug="payment-constraint-cafe")
+    db_session.add_all([profile, restaurant])
+    db_session.flush()
+    order = Order(
+        customer_id=user_id,
+        restaurant_id=restaurant.id,
+        order_number="PAYMENT-UNIQUE-001",
+        subtotal=Decimal("10.00"),
+        commission_amount=Decimal("0.50"),
+        restaurant_amount=Decimal("9.50"),
+        total_amount=Decimal("10.00"),
+    )
+    db_session.add(order)
+    db_session.flush()
+
+    first_attempt = Payment(
+        order_id=order.id,
+        amount=Decimal("10.00"),
+        idempotency_key="payment-attempt-first",
+    )
+    db_session.add(first_attempt)
+    db_session.commit()
+
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.add(
+                Payment(
+                    order_id=order.id,
+                    amount=Decimal("10.00"),
+                    idempotency_key="payment-attempt-overlap",
+                )
+            )
+            db_session.flush()
+
+    first_attempt.status = "failed"
+    db_session.commit()
+    successful_attempt = Payment(
+        order_id=order.id,
+        amount=Decimal("10.00"),
+        idempotency_key="payment-attempt-success",
+        status="success",
+    )
+    db_session.add(successful_attempt)
+    db_session.commit()
+
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.add(
+                Payment(
+                    order_id=order.id,
+                    amount=Decimal("10.00"),
+                    idempotency_key="payment-after-success",
+                )
+            )
+            db_session.flush()
+
+    ledger_entry = CommissionLedger(
+        order_id=order.id,
+        restaurant_id=restaurant.id,
+        payment_id=successful_attempt.id,
+        entry_type="commission",
+        amount=Decimal("0.50"),
+    )
+    db_session.add(ledger_entry)
+    db_session.commit()
+
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.add(
+                CommissionLedger(
+                    order_id=order.id,
+                    restaurant_id=restaurant.id,
+                    payment_id=successful_attempt.id,
+                    entry_type="commission",
+                    amount=Decimal("0.50"),
+                )
+            )
+            db_session.flush()
 
 
 def test_database_rejects_negative_amounts_and_nonpositive_quantities(

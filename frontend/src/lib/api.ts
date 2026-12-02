@@ -17,6 +17,8 @@ import type {
   PublicRestaurantMenu,
   CustomerOrder,
   OrderCreateRequest,
+  PaymentAttempt,
+  CheckoutVerification,
 } from '@/types'
 
 export type HealthResponse = {
@@ -137,6 +139,39 @@ export function fetchMyOrders(): Promise<CustomerOrder[]> {
 export function fetchOrder(orderId: string): Promise<CustomerOrder> {
   return authenticatedRequest<CustomerOrder>(
     `/orders/${encodeURIComponent(orderId)}`,
+  )
+}
+
+export function startPaymentAttempt(
+  orderId: string,
+  idempotencyKey: string,
+): Promise<PaymentAttempt> {
+  return authenticatedRequest<PaymentAttempt>(
+    `/orders/${encodeURIComponent(orderId)}/payments`,
+    {
+      method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
+    },
+  )
+}
+
+export function fetchPaymentAttempt(
+  orderId: string,
+  paymentId: string,
+): Promise<PaymentAttempt> {
+  return authenticatedRequest<PaymentAttempt>(
+    `/orders/${encodeURIComponent(orderId)}/payments/${encodeURIComponent(paymentId)}`,
+  )
+}
+
+export function verifyPaymentAttempt(
+  orderId: string,
+  paymentId: string,
+  result: CheckoutVerification,
+): Promise<PaymentAttempt> {
+  return authenticatedRequest<PaymentAttempt>(
+    `/orders/${encodeURIComponent(orderId)}/payments/${encodeURIComponent(paymentId)}/verify`,
+    { method: 'POST', body: JSON.stringify(result) },
   )
 }
 

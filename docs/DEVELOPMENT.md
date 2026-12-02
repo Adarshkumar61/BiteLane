@@ -69,7 +69,7 @@ pytest
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Set `DATABASE_URL` for profile-backed auth, restaurant, and order endpoints. The API can still start and serve `/health` without it. `0001_phase_2a_database_schema` and `0002_auth_profile` define the existing schema; the project reports these migrations applied to the development Supabase database. Phase 3D-1 adds `0003_order_idempotency` for the customer-scoped order idempotency key and payload hash. This new migration has not been applied to Supabase. No live database connection or migration was performed for this phase. Before applying it, review the migration and confirm the target revision with `alembic current`.
+Set `DATABASE_URL` for profile-backed auth, restaurant, and order endpoints. The API can still start and serve `/health` without it. `0001_phase_2a_database_schema` and `0002_auth_profile` define the existing schema; the project reports these migrations applied to the development Supabase database. Phase 3D-1 added `0003_order_idempotency` for the customer-scoped order idempotency key and payload hash; the project reports it applied to development Supabase, but that state was not independently verified. Phase 3D-2B adds `0004_payment_attempt_safety`, which has not been applied. No live database connection or migration was performed for Phase 3D-2B. Before applying migrations, review them and confirm the target revision with `alembic current`.
 
 ## Restaurant applications
 
@@ -177,14 +177,7 @@ BiteLane charges a fixed 5% commission (`Decimal("0.05")`) on the food subtotal.
 
 `Idempotency-Key` values are unique per customer at the database level. The API stores a SHA-256 hash of the canonical effective request; item order does not affect the hash, and blank special instructions normalize to null. Repeating the same key and payload returns the original order; changing the payload with a used key returns HTTP 409. The database unique constraint resolves concurrent duplicate submissions. SQLite test fixtures do not implement PostgreSQL `FOR UPDATE`, so production row-lock concurrency has not been integration-tested.
 
-The new migration is named `0003_order_idempotency`. It adds nullable key/hash columns (to preserve existing orders), requires the two fields to be paired, and uniquely constrains the customer/key pair. API-created orders always set both values. After review and approval, the command to apply the migration to the configured target is:
-
-```powershell
-cd backend
-.\.venv\Scripts\python.exe -m alembic upgrade head
-```
-
-Do not run it until the migration is approved and `alembic current` confirms the expected starting revision. This command was not run during Phase 3D-1.
+The Phase 3D-1 migration is named `0003_order_idempotency`. It adds nullable key/hash columns (to preserve existing orders), requires the two fields to be paired, and uniquely constrains the customer/key pair. API-created orders always set both values. The project reports this migration applied to development Supabase; confirm that state independently before deployment.
 
 Run the backend and frontend checks locally:
 
@@ -238,6 +231,62 @@ http://localhost:5173,http://127.0.0.1:5173
 
 Do not put `SUPABASE_SERVICE_ROLE_KEY`, `RAZORPAY_KEY_SECRET`, or `RAZORPAY_WEBHOOK_SECRET` in any `VITE_` variable or frontend source file.
 
-## Phase 3D-1 limits
+## Phase 3D-2B Razorpay Test Mode checkout
 
-Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, anonymous approved-restaurant browsing, customer cart, and unpaid order APIs are implemented. Razorpay, payment processing, successful payment updates, restaurant order acceptance/preparation, refunds, commission ledger posting, pickup verification, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.
+The cart checkout creates an unpaid customer order, then asks FastAPI to create a Razorpay payment attempt. The browser loads Razorpay's hosted Checkout script and receives only the public key ID, provider order ID, amount in paise, and currency. `RAZORPAY_KEY_SECRET` stays in the backend environment and is never sent to or stored by the frontend. Never place Razorpay secret or webhook values in a `VITE_` variable.
+
+Set `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` in the local `backend/.env` using Razorpay **Test Mode** credentials. Automatic capture must be enabled in the Razorpay account dashboard; a merely authorized payment will not be treated as paid. Do not copy real credentials into source code, examples, documentation, logs, or issue reports. No payment is started by the backend tests: the provider client is exercised through HTTPX `MockTransport`.
+
+The relevant endpoints are:
+
+- `POST /orders/{order_id}/payments` — customer-owned order; requires an `Idempotency-Key` header. The API creates and persists a payment attempt, then creates the provider order. A replay with the same key returns the existing attempt; a pending attempt with an unknown provider result is not automatically repeated.
+- `GET /orders/{order_id}/payments/{payment_id}` — returns the authenticated customer's attempt state.
+- `POST /orders/{order_id}/payments/{payment_id}/verify` — verifies the Checkout callback and checks the payment against Razorpay's authenticated API.
+
+Example payment-attempt request:
+
+```http
+POST /orders/00000000-0000-4000-8000-000000000010/payments
+Authorization: Bearer <SUPABASE_ACCESS_TOKEN>
+Idempotency-Key: 2f7398a5-c447-4024-aeb4-21d4556d588d
+```
+
+The API derives amount from the stored order; clients cannot provide or change it. An initial response resembles:
+
+```json
+{
+  "id": "00000000-0000-4000-8000-000000000020",
+  "order_id": "00000000-0000-4000-8000-000000000010",
+  "attempt_status": "pending",
+  "order_status": "pending_acceptance",
+  "order_payment_status": "pending",
+  "amount": "160.00",
+  "currency": "INR",
+  "expires_at": "2026-12-02T10:10:00Z",
+  "checkout": {
+    "key": "rzp_test_public_key_id",
+    "order_id": "order_test_provider_id",
+    "amount": 16000,
+    "currency": "INR"
+  },
+  "requires_reconciliation": false,
+  "message": null
+}
+```
+
+After Checkout, send `razorpay_order_id`, `razorpay_payment_id`, and `razorpay_signature` to the verify endpoint. A browser callback alone is not proof of payment. FastAPI checks the signature, fetches the payment from Razorpay, and only accepts a captured INR payment with matching order and amount. It atomically marks payment/order payment status successful and posts the fixed 5% commission once. The food subtotal remains the customer's total; the order stays `pending_acceptance` until a later restaurant-operations phase.
+
+An order expires ten minutes after its original creation time; retries do not reset this window. A definitive failed payment can be retried with a new payment-attempt key. Reusing the key for the same order returns its existing attempt; using it for another order conflicts. The database permits only one pending or successful attempt per order. Ambiguous provider timeouts are retained as pending and require reconciliation rather than an automatic duplicate call. A capture after expiry, with mismatched amount/currency/order, or without a valid signature is recorded for reconciliation and never triggers fulfilment or commission.
+
+Webhooks and refunds are not implemented. If Checkout succeeds but the customer closes the page before server verification, the current phase has no webhook to recover the result automatically; use provider records and the stored receipt for manual reconciliation. Do not treat the browser's persisted order/payment identifiers as payment confirmation.
+
+Phase 3D-2B adds the reversible Alembic migration `0004_payment_attempt_safety`, based on `0003_order_idempotency`. It expands order/payment/history status checks, adds payment-attempt idempotency hash, provider receipt and observed amount/currency fields, enforces one pending-or-success attempt per order, and links commission postings uniquely to a payment. Do not run this migration against Supabase until it has been reviewed and the current database revision has been independently confirmed. The command for a separately approved deployment is:
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m alembic upgrade head
+```
+
+This migration was not executed and no Supabase or Razorpay connection was made during Phase 3D-2B.
+
+Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, anonymous approved-restaurant browsing, customer cart/order APIs, and Test Mode payment verification are implemented. Restaurant order acceptance/preparation, webhooks, refunds, pickup verification, commission settlement, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.

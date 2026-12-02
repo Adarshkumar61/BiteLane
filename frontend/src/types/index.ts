@@ -131,8 +131,47 @@ export type OrderStatus =
   | 'completed'
   | 'rejected'
   | 'cancelled'
+  | 'expired'
 
-export type PaymentStatus = 'pending' | 'success' | 'failed' | 'refunded'
+export type PaymentStatus =
+  | 'pending'
+  | 'success'
+  | 'failed'
+  | 'refunded'
+  | 'reconciliation_required'
+
+export type PaymentAttemptStatus =
+  | 'pending'
+  | 'success'
+  | 'failed'
+  | 'refunded'
+  | 'expired'
+  | 'late_captured'
+
+export type PaymentAttempt = {
+  id: string
+  order_id: string
+  attempt_status: PaymentAttemptStatus
+  order_status: OrderStatus
+  order_payment_status: PaymentStatus
+  amount: string
+  currency: string
+  expires_at: string
+  checkout: {
+    key: string
+    order_id: string
+    amount: number
+    currency: string
+  } | null
+  requires_reconciliation: boolean
+  message: string | null
+}
+
+export type CheckoutVerification = {
+  razorpay_order_id: string
+  razorpay_payment_id: string
+  razorpay_signature?: string
+}
 
 export type OrderCreateRequest = {
   restaurant_slug: string
