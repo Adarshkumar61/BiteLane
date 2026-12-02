@@ -2340,6 +2340,39 @@ def start_payment(
     )
 
 
+def create_payment_attempt(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    *,
+    slug_prefix: str,
+) -> tuple[str, str, str]:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug=f"{slug_prefix}-{uuid4().hex}",
+        price=Decimal("10.00"),
+    )
+    token = token_factory(user_id)
+    order_response = post_order(
+        client,
+        token,
+        idempotency_key=f"{slug_prefix}-order-{uuid4().hex}",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+    )
+    order_id = order_response.json()["id"]
+    attempt = start_payment(
+        client,
+        token,
+        order_id,
+        f"{slug_prefix}-attempt-{uuid4().hex}",
+    )
+    assert attempt.status_code == 201
+    return token, order_id, attempt.json()["id"]
+
+
 def verify_payment(
     client: TestClient,
     token: str,
@@ -2794,7 +2827,7 @@ def test_captured_payment_verification_posts_commission_once(
     assert entries[0].payment_id == payment.id
 
 
-def test_captured_payment_without_checkout_signature_requires_reconciliation(
+def test_invalid_signature_capture_is_reconciled_idempotently(
     client: TestClient,
     db_session: Session,
     token_factory: Callable[..., str],
@@ -2813,7 +2846,7 @@ def test_captured_payment_without_checkout_signature_requires_reconciliation(
             },
         )
 
-    configure_razorpay_mock(client, provider_handler)
+    requests, _ = configure_razorpay_mock(client, provider_handler)
     user_id = uuid4()
     add_profile(db_session, user_id)
     restaurant, menu_item = add_order_restaurant_and_item(
@@ -2844,20 +2877,36 @@ def test_captured_payment_without_checkout_signature_requires_reconciliation(
         attempt.json()["id"],
         provider_order_id="order_test_provider_1",
         provider_payment_id="pay_test_unsigned",
+        signature="not-a-valid-checkout-signature",
+    )
+    replay = verify_payment(
+        client,
+        token,
+        order_id,
+        attempt.json()["id"],
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_unsigned",
+        signature="not-a-valid-checkout-signature",
     )
 
     order = db_session.get(Order, UUID(order_id))
     payment = db_session.get(Payment, UUID(attempt.json()["id"]))
-    assert result.status_code == 200
-    assert result.json()["attempt_status"] == PaymentStatus.LATE_CAPTURED.value
-    assert result.json()["requires_reconciliation"] is True
+    assert result.status_code == 400
+    assert result.json() == {"detail": "Payment verification failed."}
+    assert replay.status_code == 400
+    assert replay.json() == {"detail": "Payment verification failed."}
+    assert len([request for request in requests if request.method == "GET"]) == 1
     assert order is not None
     assert order.payment_status == PaymentStatus.RECONCILIATION_REQUIRED.value
-    assert payment is not None and payment.provider_amount == Decimal("10.00")
+    assert payment is not None
+    assert payment.status == PaymentStatus.LATE_CAPTURED.value
+    assert payment.provider_payment_id == "pay_test_unsigned"
+    assert payment.provider_amount == Decimal("10.00")
+    assert payment.provider_currency == "INR"
     assert db_session.scalars(select(CommissionLedger)).all() == []
 
 
-def test_bad_checkout_signature_does_not_query_or_mark_payment_successful(
+def test_mismatched_provider_order_id_does_not_query_or_change_payment(
     client: TestClient,
     db_session: Session,
     token_factory: Callable[..., str],
@@ -2890,23 +2939,279 @@ def test_bad_checkout_signature_does_not_query_or_mark_payment_successful(
         token,
         order_id,
         attempt.json()["id"],
-        provider_order_id="order_test_provider_1",
-        provider_payment_id="pay_test_invalid_signature",
-        signature="0" * 64,
-    )
-    mismatched_order = verify_payment(
-        client,
-        token,
-        order_id,
-        attempt.json()["id"],
         provider_order_id="order_not_for_this_attempt",
-        provider_payment_id="pay_test_invalid_signature",
+        provider_payment_id="pay_test_order_mismatch",
+        signature="0" * 64,
     )
 
     payment = db_session.get(Payment, UUID(attempt.json()["id"]))
     assert result.status_code == 400
-    assert mismatched_order.status_code == 409
+    assert result.json() == {"detail": "Payment verification failed."}
     assert len(requests) == 1
+    assert payment is not None and payment.status == PaymentStatus.PENDING.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_another_customer_cannot_reconcile_a_payment_attempt(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "pay_test_other_customer",
+                "order_id": "order_test_provider_1",
+                "amount": 1000,
+                "currency": "INR",
+                "status": "captured",
+            },
+        )
+
+    requests, _ = configure_razorpay_mock(client, provider_handler)
+    _, order_id, payment_id = create_payment_attempt(
+        client,
+        db_session,
+        token_factory,
+        slug_prefix="other-customer-reconcile",
+    )
+    other_user_id = uuid4()
+    add_profile(db_session, other_user_id)
+
+    result = verify_payment(
+        client,
+        token_factory(other_user_id),
+        order_id,
+        payment_id,
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_other_customer",
+        signature="0" * 64,
+    )
+
+    payment = db_session.get(Payment, UUID(payment_id))
+    assert result.status_code == 404
+    assert len([request for request in requests if request.method == "GET"]) == 0
+    assert payment is not None and payment.status == PaymentStatus.PENDING.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_malformed_provider_payment_id_is_rejected_before_lookup(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _ = configure_razorpay_mock(client, provider_order_response)
+    token, order_id, payment_id = create_payment_attempt(
+        client,
+        db_session,
+        token_factory,
+        slug_prefix="malformed-payment-id",
+    )
+
+    result = verify_payment(
+        client,
+        token,
+        order_id,
+        payment_id,
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="not-a-payment-id",
+        signature="0" * 64,
+    )
+
+    payment = db_session.get(Payment, UUID(payment_id))
+    assert result.status_code == 422
+    assert len([request for request in requests if request.method == "GET"]) == 0
+    assert payment is not None and payment.status == PaymentStatus.PENDING.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_invalid_signature_authorized_payment_remains_pending(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "pay_test_authorized_invalid",
+                "order_id": "order_test_provider_1",
+                "amount": 1000,
+                "currency": "INR",
+                "status": "authorized",
+            },
+        )
+
+    configure_razorpay_mock(client, provider_handler)
+    token, order_id, payment_id = create_payment_attempt(
+        client,
+        db_session,
+        token_factory,
+        slug_prefix="invalid-signature-authorized",
+    )
+
+    result = verify_payment(
+        client,
+        token,
+        order_id,
+        payment_id,
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_authorized_invalid",
+        signature="0" * 64,
+    )
+
+    order = db_session.get(Order, UUID(order_id))
+    payment = db_session.get(Payment, UUID(payment_id))
+    assert result.status_code == 400
+    assert result.json() == {"detail": "Payment verification failed."}
+    assert order is not None
+    assert order.payment_status == PaymentStatus.PENDING.value
+    assert order.order_status == OrderStatus.PENDING_ACCEPTANCE.value
+    assert payment is not None and payment.status == PaymentStatus.PENDING.value
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_invalid_signature_captured_amount_mismatch_is_not_reconciled(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "pay_test_invalid_amount",
+                "order_id": "order_test_provider_1",
+                "amount": 999,
+                "currency": "INR",
+                "status": "captured",
+            },
+        )
+
+    configure_razorpay_mock(client, provider_handler)
+    token, order_id, payment_id = create_payment_attempt(
+        client,
+        db_session,
+        token_factory,
+        slug_prefix="invalid-signature-amount-mismatch",
+    )
+
+    result = verify_payment(
+        client,
+        token,
+        order_id,
+        payment_id,
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_invalid_amount",
+        signature="0" * 64,
+    )
+
+    order = db_session.get(Order, UUID(order_id))
+    payment = db_session.get(Payment, UUID(payment_id))
+    assert result.status_code == 400
+    assert result.json() == {"detail": "Payment verification failed."}
+    assert order is not None
+    assert order.payment_status == PaymentStatus.PENDING.value
+    assert payment is not None and payment.status == PaymentStatus.PENDING.value
+    assert payment.provider_payment_id is None
+    assert payment.provider_amount is None
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_invalid_signature_provider_timeout_returns_generic_failure(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        raise httpx.ReadTimeout("simulated provider timeout")
+
+    requests, _ = configure_razorpay_mock(client, provider_handler)
+    token, order_id, payment_id = create_payment_attempt(
+        client,
+        db_session,
+        token_factory,
+        slug_prefix="invalid-signature-timeout",
+    )
+
+    result = verify_payment(
+        client,
+        token,
+        order_id,
+        payment_id,
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_timeout_lookup",
+        signature="0" * 64,
+    )
+
+    order = db_session.get(Order, UUID(order_id))
+    payment = db_session.get(Payment, UUID(payment_id))
+    assert result.status_code == 400
+    assert result.json() == {"detail": "Payment verification failed."}
+    assert len([request for request in requests if request.method == "GET"]) == 1
+    assert order is not None and order.payment_status == PaymentStatus.PENDING.value
+    assert payment is not None and payment.status == PaymentStatus.PENDING.value
+    assert payment.provider_payment_id is None
+    assert db_session.scalars(select(CommissionLedger)).all() == []
+
+
+def test_valid_signature_authorized_payment_remains_pending(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return provider_order_response(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "pay_test_authorized_valid",
+                "order_id": "order_test_provider_1",
+                "amount": 1000,
+                "currency": "INR",
+                "status": "authorized",
+            },
+        )
+
+    _, settings = configure_razorpay_mock(client, provider_handler)
+    token, order_id, payment_id = create_payment_attempt(
+        client,
+        db_session,
+        token_factory,
+        slug_prefix="valid-signature-authorized",
+    )
+    signature = checkout_signature(
+        settings.razorpay_key_secret or "",
+        "order_test_provider_1",
+        "pay_test_authorized_valid",
+    )
+
+    result = verify_payment(
+        client,
+        token,
+        order_id,
+        payment_id,
+        provider_order_id="order_test_provider_1",
+        provider_payment_id="pay_test_authorized_valid",
+        signature=signature,
+    )
+
+    order = db_session.get(Order, UUID(order_id))
+    payment = db_session.get(Payment, UUID(payment_id))
+    assert result.status_code == 202
+    assert result.json()["attempt_status"] == PaymentStatus.PENDING.value
+    assert result.json()["order_payment_status"] == PaymentStatus.PENDING.value
+    assert order is not None and order.order_status == OrderStatus.PENDING_ACCEPTANCE.value
     assert payment is not None and payment.status == PaymentStatus.PENDING.value
     assert db_session.scalars(select(CommissionLedger)).all() == []
 
@@ -3032,9 +3337,11 @@ def test_failed_provider_payment_can_be_retried_with_a_new_attempt(
     )
 
     order = db_session.get(Order, UUID(order_id))
-    assert failed.status_code == 200
-    assert failed.json()["attempt_status"] == PaymentStatus.FAILED.value
-    assert failed.json()["order_payment_status"] == PaymentStatus.PENDING.value
+    failed_payment = db_session.get(Payment, UUID(first_attempt.json()["id"]))
+    assert failed.status_code == 400
+    assert failed.json() == {"detail": "Payment verification failed."}
+    assert failed_payment is not None
+    assert failed_payment.status == PaymentStatus.FAILED.value
     assert second_attempt.status_code == 201
     assert second_attempt.json()["attempt_status"] == PaymentStatus.PENDING.value
     assert second_attempt.json()["checkout"]["order_id"] == "order_test_retry_2"
@@ -3192,11 +3499,12 @@ def test_failed_capture_after_expiry_clears_reconciliation_state(
     )
 
     db_session.refresh(order)
-    assert verified.status_code == 200
-    assert verified.json()["attempt_status"] == PaymentStatus.FAILED.value
-    assert verified.json()["order_status"] == OrderStatus.EXPIRED.value
-    assert verified.json()["order_payment_status"] == PaymentStatus.FAILED.value
+    payment = db_session.get(Payment, UUID(attempt.json()["id"]))
+    assert verified.status_code == 400
+    assert verified.json() == {"detail": "Payment verification failed."}
     assert order.payment_status == PaymentStatus.FAILED.value
+    assert order.order_status == OrderStatus.EXPIRED.value
+    assert payment is not None and payment.status == PaymentStatus.FAILED.value
     assert db_session.scalars(select(CommissionLedger)).all() == []
 
 

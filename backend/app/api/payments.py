@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Iterator, Optional
@@ -63,11 +64,12 @@ class CheckoutVerificationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     razorpay_order_id: str = Field(min_length=1, max_length=128)
-    razorpay_payment_id: str = Field(min_length=1, max_length=128)
-    razorpay_signature: Optional[str] = Field(
-        default=None,
-        pattern=r"^[a-fA-F0-9]{64}$",
+    razorpay_payment_id: str = Field(
+        min_length=5,
+        max_length=128,
+        pattern=r"^pay_[A-Za-z0-9_]{1,124}$",
     )
+    razorpay_signature: Optional[str] = Field(default=None, max_length=256)
 
 
 def get_razorpay_client(
@@ -628,26 +630,34 @@ def verify_payment_attempt(
     provider_order_id = payment.provider_order_id
     if provider_order_id is None or provider_order_id != verification.razorpay_order_id:
         raise HTTPException(
-            status_code=409,
-            detail="Payment verification could not be matched to this attempt.",
+            status_code=400,
+            detail="Payment verification failed.",
         )
+    signature = verification.razorpay_signature
+    signature_is_well_formed = bool(
+        signature and re.fullmatch(r"[a-fA-F0-9]{64}", signature)
+    )
     signature_is_valid = bool(
-        verification.razorpay_signature
+        signature_is_well_formed
         and settings.razorpay_key_secret
         and _signature_is_valid(
             settings.razorpay_key_secret,
             provider_order_id,
             verification.razorpay_payment_id,
-            verification.razorpay_signature,
+            signature or "",
         )
     )
-    if verification.razorpay_signature is not None and not signature_is_valid:
+    if not signature_is_valid and payment.status in {
+        PaymentStatus.SUCCESS.value,
+        PaymentStatus.FAILED.value,
+        PaymentStatus.LATE_CAPTURED.value,
+    } and payment.provider_payment_id == verification.razorpay_payment_id:
         raise HTTPException(
             status_code=400,
             detail="Payment verification failed.",
         )
 
-    if payment.status in {
+    if signature_is_valid and payment.status in {
         PaymentStatus.SUCCESS.value,
         PaymentStatus.FAILED.value,
         PaymentStatus.LATE_CAPTURED.value,
@@ -660,6 +670,11 @@ def verify_payment_attempt(
             verification.razorpay_payment_id,
         )
     except (RazorpayOutcomeUnknown, RazorpayResourceNotFound):
+        if not signature_is_valid:
+            raise HTTPException(
+                status_code=400,
+                detail="Payment verification failed.",
+            )
         response.status_code = status.HTTP_202_ACCEPTED
         return _attempt_response(
             payment,
@@ -673,8 +688,8 @@ def verify_payment_attempt(
         or provider_payment.order_id != provider_order_id
     ):
         raise HTTPException(
-            status_code=409,
-            detail="Payment verification could not be matched to this attempt.",
+            status_code=400,
+            detail="Payment verification failed.",
         )
 
     order, payment = _get_or_404(
@@ -692,6 +707,43 @@ def verify_payment_attempt(
         payment_id,
         lock=True,
     )
+    if not signature_is_valid and provider_payment.status == "captured":
+        provider_amount = _provider_amount_to_decimal(provider_payment.amount)
+        capture_matches_order = (
+            provider_payment.amount == _amount_to_paise(payment.amount)
+            and provider_payment.currency == "INR"
+            and payment.currency == "INR"
+        )
+        already_reconciled = (
+            payment.status == PaymentStatus.LATE_CAPTURED.value
+            and payment.provider_payment_id == provider_payment.id
+        )
+        payment_id_already_recorded = (
+            payment.provider_payment_id is not None
+            and payment.provider_payment_id != provider_payment.id
+            and payment.status == PaymentStatus.LATE_CAPTURED.value
+        )
+        if (
+            capture_matches_order
+            and not already_reconciled
+            and not payment_id_already_recorded
+            and payment.status != PaymentStatus.SUCCESS.value
+        ):
+            payment.provider_amount = provider_amount
+            payment.provider_currency = provider_payment.currency
+            payment.provider_payment_id = provider_payment.id
+            payment.status = PaymentStatus.LATE_CAPTURED.value
+            if order.payment_status != PaymentStatus.SUCCESS.value:
+                order.payment_status = PaymentStatus.RECONCILIATION_REQUIRED.value
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail="Payment verification failed.",
+        )
+
     if payment.status == PaymentStatus.SUCCESS.value:
         if payment.provider_payment_id == provider_payment.id:
             return _attempt_response(payment, order, settings)
@@ -734,6 +786,11 @@ def verify_payment_attempt(
             if unresolved_attempt is None:
                 order.payment_status = PaymentStatus.FAILED.value
         db.commit()
+        if not signature_is_valid:
+            raise HTTPException(
+                status_code=400,
+                detail="Payment verification failed.",
+            )
         return _attempt_response(
             payment,
             order,
@@ -747,6 +804,11 @@ def verify_payment_attempt(
             db.commit()
         else:
             db.commit()
+        if not signature_is_valid:
+            raise HTTPException(
+                status_code=400,
+                detail="Payment verification failed.",
+            )
         response.status_code = status.HTTP_202_ACCEPTED
         return _attempt_response(
             payment,
