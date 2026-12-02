@@ -2480,6 +2480,32 @@ def create_webhook_order_and_payment(
     return order, payment
 
 
+def mark_webhook_payment_success(
+    db_session: Session,
+    order: Order,
+    payment: Payment,
+    provider_payment_id: str,
+) -> None:
+    payment.status = PaymentStatus.SUCCESS.value
+    payment.provider_payment_id = provider_payment_id
+    payment.provider_amount = Decimal("10.00")
+    payment.provider_currency = "INR"
+    order.payment_status = PaymentStatus.SUCCESS.value
+    db_session.add(
+        CommissionLedger(
+            order_id=order.id,
+            restaurant_id=order.restaurant_id,
+            payment_id=payment.id,
+            entry_type="commission",
+            amount=order.commission_amount,
+            description="Fixed 5% commission after verified captured payment",
+        )
+    )
+    db_session.commit()
+    db_session.refresh(order)
+    db_session.refresh(payment)
+
+
 def create_file_backed_webhook_app(
     database_path: Path,
     *,
@@ -3782,6 +3808,153 @@ def test_signed_capture_webhook_marks_payment_paid_and_posts_commission(
     assert len(ledger_entries) == 1
     assert ledger_entries[0].payment_id == payment.id
     assert ledger_entries[0].amount == Decimal("0.50")
+
+
+@pytest.mark.parametrize(
+    ("amount", "currency", "reason"),
+    [
+        (999, "INR", "provider_amount_mismatch"),
+        (1000, "USD", "provider_currency_mismatch"),
+    ],
+)
+def test_successful_payment_is_preserved_when_capture_details_mismatch(
+    client: TestClient,
+    db_session: Session,
+    amount: int,
+    currency: str,
+    reason: str,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    provider_payment_id = "pay_test_already_successful_mismatch"
+    mark_webhook_payment_success(
+        db_session,
+        order,
+        payment,
+        provider_payment_id,
+    )
+    event_id = f"evt_{uuid4().hex}"
+    body = webhook_body(
+        "payment.captured",
+        payment_id=provider_payment_id,
+        order_id=payment.provider_order_id or "",
+        amount=amount,
+        currency=currency,
+    )
+
+    response = post_signed_webhook(client, body, event_id=event_id)
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    event_row = db_session.scalar(
+        select(RazorpayWebhookEvent).where(
+            RazorpayWebhookEvent.event_id == event_id,
+        )
+    )
+    ledger_entries = db_session.scalars(select(CommissionLedger)).all()
+    assert response.status_code == 200
+    assert event_row is not None
+    assert event_row.outcome == RazorpayWebhookOutcome.RECONCILIATION_REQUIRED.value
+    assert event_row.error_reason == reason
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert payment.provider_payment_id == provider_payment_id
+    assert payment.provider_amount == Decimal("10.00")
+    assert payment.provider_currency == "INR"
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert order.order_status == OrderStatus.PENDING_ACCEPTANCE.value
+    assert len(ledger_entries) == 1
+    assert ledger_entries[0].payment_id == payment.id
+
+
+def test_successful_payment_is_preserved_when_capture_has_different_payment_id(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    existing_payment_id = "pay_test_already_successful_original"
+    mark_webhook_payment_success(
+        db_session,
+        order,
+        payment,
+        existing_payment_id,
+    )
+    event_id = f"evt_{uuid4().hex}"
+    body = webhook_body(
+        "payment.captured",
+        payment_id="pay_test_already_successful_conflict",
+        order_id=payment.provider_order_id or "",
+    )
+
+    response = post_signed_webhook(client, body, event_id=event_id)
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    event_row = db_session.scalar(
+        select(RazorpayWebhookEvent).where(
+            RazorpayWebhookEvent.event_id == event_id,
+        )
+    )
+    ledger_entries = db_session.scalars(select(CommissionLedger)).all()
+    assert response.status_code == 200
+    assert event_row is not None
+    assert event_row.outcome == RazorpayWebhookOutcome.RECONCILIATION_REQUIRED.value
+    assert event_row.error_reason == "provider_payment_id_mismatch"
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert payment.provider_payment_id == existing_payment_id
+    assert payment.provider_amount == Decimal("10.00")
+    assert payment.provider_currency == "INR"
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert len(ledger_entries) == 1
+    assert ledger_entries[0].payment_id == payment.id
+
+
+def test_repeated_valid_capture_preserves_success_and_single_commission(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    order, payment = create_webhook_order_and_payment(db_session)
+    provider_payment_id = "pay_test_already_successful_replay"
+    mark_webhook_payment_success(
+        db_session,
+        order,
+        payment,
+        provider_payment_id,
+    )
+    body = webhook_body(
+        "payment.captured",
+        payment_id=provider_payment_id,
+        order_id=payment.provider_order_id or "",
+    )
+
+    first = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+    replay = post_signed_webhook(
+        client,
+        body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    event_rows = db_session.scalars(select(RazorpayWebhookEvent)).all()
+    ledger_entries = db_session.scalars(select(CommissionLedger)).all()
+    assert first.status_code == 200
+    assert replay.status_code == 200
+    assert len(event_rows) == 2
+    assert all(
+        event_row.outcome == RazorpayWebhookOutcome.PROCESSED.value
+        for event_row in event_rows
+    )
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert payment.provider_payment_id == provider_payment_id
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert len(ledger_entries) == 1
+    assert ledger_entries[0].payment_id == payment.id
 
 
 def test_invalid_webhook_signature_has_no_database_effect(

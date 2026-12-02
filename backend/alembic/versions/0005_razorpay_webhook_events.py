@@ -81,6 +81,15 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    has_events = op.get_bind().execute(
+        sa.text("SELECT EXISTS (SELECT 1 FROM razorpay_webhook_events)")
+    ).scalar()
+    if has_events:
+        raise RuntimeError(
+            "Refusing downgrade: razorpay_webhook_events contains webhook event "
+            "records that would be lost."
+        )
+
     op.drop_index(
         "ix_razorpay_webhook_events_received_at",
         table_name="razorpay_webhook_events",

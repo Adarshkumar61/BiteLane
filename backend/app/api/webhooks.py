@@ -279,6 +279,30 @@ def _process_payment_event(
     event.provider_amount_paise = details.amount_paise
     event.provider_currency = details.currency
 
+    if payment.status == PaymentStatus.SUCCESS.value:
+        if payment.provider_payment_id != details.payment_id:
+            return (
+                RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+                "provider_payment_id_mismatch",
+            )
+        expected_amount = _payment_amount_paise(payment)
+        if (
+            expected_amount is None
+            or details.amount_paise != expected_amount
+        ):
+            return (
+                RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+                "provider_amount_mismatch",
+            )
+        if details.currency != payment.currency:
+            return (
+                RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+                "provider_currency_mismatch",
+            )
+        if event.event_type == "payment.captured":
+            return RazorpayWebhookOutcome.PROCESSED, None
+        return RazorpayWebhookOutcome.IGNORED, "payment_attempt_already_successful"
+
     existing_payment_id = db.scalar(
         select(Payment.id)
         .where(
@@ -362,12 +386,6 @@ def _process_payment_event(
         return RazorpayWebhookOutcome.IGNORED, "payment_attempt_not_pending"
 
     expired = _expire_order_for_capture(db, order, attempts, now)
-    if (
-        payment.status == PaymentStatus.SUCCESS.value
-        and payment.provider_payment_id == details.payment_id
-        and order.payment_status == PaymentStatus.SUCCESS.value
-    ):
-        return RazorpayWebhookOutcome.PROCESSED, None
     if payment.status == PaymentStatus.LATE_CAPTURED.value:
         return (
             RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
