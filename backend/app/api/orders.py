@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from app.auth.dependencies import get_customer_profile
-from app.core.config import get_settings
+from app.core.config import PLATFORM_COMMISSION_RATE
 from app.db.session import get_db
 from app.models import (
     MenuCategory,
@@ -274,7 +274,6 @@ def create_order(
             detail=_MENU_UNAVAILABLE,
         )
 
-    settings = get_settings()
     quantities = {item.menu_item_id: item.quantity for item in order_request.items}
     line_totals = {
         item.id: (item.price * quantities[item.id]).quantize(
@@ -287,7 +286,7 @@ def create_order(
         _MONEY_QUANTUM,
         rounding=ROUND_HALF_UP,
     )
-    commission_amount = (subtotal * settings.commission_rate).quantize(
+    commission_amount = (subtotal * PLATFORM_COMMISSION_RATE).quantize(
         _MONEY_QUANTUM,
         rounding=ROUND_HALF_UP,
     )

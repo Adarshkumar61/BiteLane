@@ -92,7 +92,6 @@ All secrets live in environment variables.
 | Database URL | never | `DATABASE_URL` |
 | Razorpay key secret | **never** | backend only |
 | CORS | n/a | `CORS_ORIGINS` |
-| Order commission | n/a | `COMMISSION_RATE` (fraction; defaults to `0.03`) |
 
 Phase 1 starts without production credentials. The landing page and `GET /health` do not require a live database.
 
@@ -171,7 +170,7 @@ The API uses structured application logging configured at process start. `GET /h
 - Guests may browse and build a cart. The cart prompts them to sign in before order creation. Checkout remains unavailable until payment integration is implemented; the current UI does not submit an order or claim confirmation.
 - `POST /orders` requires `get_customer_profile`. The request accepts only `restaurant_slug`, a non-empty list of `{menu_item_id, quantity}`, and optional `special_instructions`, plus a required `Idempotency-Key` header. Quantity is 1–99 per item, duplicate item IDs are rejected, and instructions are limited to 1,000 characters. Client-supplied identity, restaurant ID, prices, totals, status, and payment status are forbidden.
 - The API resolves only approved restaurants, locks the restaurant and requested menu rows while validating them, and checks restaurant ownership, item availability, and active category status. It recalculates item snapshots and amounts with `Decimal`, then commits the order, order items, and initial status-history record atomically. Approved status is the existing operational-state signal; there is no separate restaurant operating flag.
-- `COMMISSION_RATE` is a validated server-side Decimal fraction with default `0.03`. Commission is calculated from the food subtotal and rounded to two decimals using `ROUND_HALF_UP`. Restaurant share is subtotal minus commission; customer total remains the subtotal. No tax or gateway fee is introduced.
+- BiteLane charges a fixed 5% commission (`Decimal("0.05")`) on the food subtotal. It is rounded to two decimals using `ROUND_HALF_UP`; restaurant share is subtotal minus commission, and customer total remains the subtotal. The rate is a code constant, not an environment or administrator setting. No tax or gateway fee is introduced.
 - Order idempotency is scoped to the customer through a database unique constraint on `(customer_id, idempotency_key)`. The request's canonical effective payload is stored as a SHA-256 hash: item order is ignored and blank instructions normalize to null. A retry with the same key and payload returns the existing order; a different payload returns HTTP 409. A unique constraint handles concurrent duplicates; PostgreSQL row locks also serialize menu/restaurant revalidation. Existing pre-migration orders may have null idempotency fields; new API-created orders always have both fields.
 - `GET /orders/mine` and `GET /orders/{order_id}` return explicit customer-scoped responses with restaurant display details, monetary totals, statuses, and order-item snapshots. Other customers' orders return 404. Pickup hashes and internal idempotency data are never included.
 - No restaurant order-operation endpoint reads these unpaid orders. This phase does not implement payment processing, Razorpay, webhooks, refunds, pickup verification, commission ledger posting, or restaurant acceptance/preparation.

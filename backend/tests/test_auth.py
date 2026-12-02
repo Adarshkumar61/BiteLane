@@ -1231,8 +1231,8 @@ def test_menu_item_crud_nullable_category_and_order_snapshot(
         restaurant_id=restaurant.id,
         order_number=f"SNAP-{uuid4().hex[:12]}",
         subtotal=Decimal("12.35"),
-        commission_amount=Decimal("1.24"),
-        restaurant_amount=Decimal("11.11"),
+        commission_amount=Decimal("0.62"),
+        restaurant_amount=Decimal("11.73"),
         total_amount=Decimal("12.35"),
     )
     db_session.add(order)
@@ -1964,17 +1964,11 @@ def test_order_creation_rejects_invalid_quantities_and_duplicate_items(
     assert duplicate_item.status_code == 422
 
 
-def test_order_recalculates_amounts_and_preserves_snapshots(
+def test_order_rounds_fixed_five_percent_commission_half_up_and_preserves_snapshots(
     client: TestClient,
     db_session: Session,
     token_factory: Callable[..., str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        orders_api,
-        "get_settings",
-        lambda: Settings(_env_file=None),
-    )
     user_id = uuid4()
     add_profile(db_session, user_id)
     restaurant, menu_item = add_order_restaurant_and_item(
@@ -1993,8 +1987,8 @@ def test_order_recalculates_amounts_and_preserves_snapshots(
     assert response.status_code == 201
     order_data = response.json()
     assert order_data["subtotal"] == "0.50"
-    assert order_data["commission_amount"] == "0.02"
-    assert order_data["restaurant_amount"] == "0.48"
+    assert order_data["commission_amount"] == "0.03"
+    assert order_data["restaurant_amount"] == "0.47"
     assert order_data["total_amount"] == "0.50"
     assert order_data["order_status"] == OrderStatus.PENDING_ACCEPTANCE.value
     assert order_data["payment_status"] == PaymentStatus.PENDING.value
@@ -2067,36 +2061,33 @@ def test_order_write_failure_rolls_back_order_items_and_history(
     assert db_session.scalars(select(OrderStatusHistory)).all() == []
 
 
-def test_order_uses_configured_commission_rate(
+def test_order_uses_fixed_five_percent_commission_without_environment_override(
     client: TestClient,
     db_session: Session,
     token_factory: Callable[..., str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(
-        orders_api,
-        "get_settings",
-        lambda: Settings(commission_rate=Decimal("0.10"), _env_file=None),
-    )
+    monkeypatch.setenv("COMMISSION_RATE", "0.10")
+    assert not hasattr(Settings(_env_file=None), "commission_rate")
     user_id = uuid4()
     add_profile(db_session, user_id)
     restaurant, menu_item = add_order_restaurant_and_item(
         db_session,
-        slug="configured-commission-cafe",
+        slug="fixed-commission-cafe",
         price=Decimal("10.00"),
     )
 
     response = post_order(
         client,
         token_factory(user_id),
-        idempotency_key="configured-commission",
+        idempotency_key="fixed-commission",
         restaurant_slug=restaurant.slug,
         items=[(menu_item.id, 1)],
     )
 
     assert response.status_code == 201
-    assert response.json()["commission_amount"] == "1.00"
-    assert response.json()["restaurant_amount"] == "9.00"
+    assert response.json()["commission_amount"] == "0.50"
+    assert response.json()["restaurant_amount"] == "9.50"
     assert response.json()["total_amount"] == "10.00"
 
 

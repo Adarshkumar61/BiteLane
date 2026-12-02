@@ -2,8 +2,10 @@ from decimal import Decimal
 from functools import lru_cache
 from typing import List, Optional
 
-from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+PLATFORM_COMMISSION_RATE = Decimal("0.05")
 
 
 class Settings(BaseSettings):
@@ -30,11 +32,6 @@ class Settings(BaseSettings):
     razorpay_key_id: Optional[str] = None
     razorpay_key_secret: Optional[str] = None
     razorpay_webhook_secret: Optional[str] = None
-    commission_rate: Decimal = Field(
-        default=Decimal("0.03"),
-        ge=Decimal("0"),
-        le=Decimal("1"),
-    )
 
     @property
     def cors_origin_list(self) -> List[str]:

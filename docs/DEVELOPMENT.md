@@ -151,8 +151,8 @@ The server rejects unknown fields such as `customer_id`, `restaurant_id`, `unit_
   "order_number": "BL-0123456789ABCDEF0123456789ABCDEF",
   "restaurant": { "name": "Campus Cafe", "slug": "campus-cafe" },
   "subtotal": "160.00",
-  "commission_amount": "4.80",
-  "restaurant_amount": "155.20",
+  "commission_amount": "8.00",
+  "restaurant_amount": "152.00",
   "total_amount": "160.00",
   "order_status": "pending_acceptance",
   "payment_status": "pending",
@@ -173,7 +173,7 @@ The server rejects unknown fields such as `customer_id`, `restaurant_id`, `unit_
 
 Order creation requires an approved restaurant, available items, and active categories where an item is categorized. The API locks and revalidates the restaurant and requested menu rows before it stores immutable item-name/price snapshots. It atomically writes the order, snapshots, and initial `pending_acceptance` status-history record. New orders use `payment_status=pending`; creation does not mean payment success or restaurant acceptance. The API response omits pickup verification data and idempotency internals. No unpaid-order endpoint is available to restaurant users.
 
-Configure the server-side commission fraction with `COMMISSION_RATE`; the default is `0.03` (3%). It is calculated only on the food subtotal. Amounts use Decimal and round to two places with `ROUND_HALF_UP`; restaurant share is subtotal minus commission, and customer total equals subtotal. No taxes or gateway fees are added. No commission ledger entry is created before verified payment.
+BiteLane charges a fixed 5% commission (`Decimal("0.05")`) on the food subtotal. It is not configurable through environment variables, runtime settings, or administrator controls. Amounts use Decimal and round to two places with `ROUND_HALF_UP`; restaurant share is subtotal minus commission, and customer total equals subtotal. No taxes or gateway fees are added. No commission ledger entry is created before verified payment.
 
 `Idempotency-Key` values are unique per customer at the database level. The API stores a SHA-256 hash of the canonical effective request; item order does not affect the hash, and blank special instructions normalize to null. Repeating the same key and payload returns the original order; changing the payload with a used key returns HTTP 409. The database unique constraint resolves concurrent duplicate submissions. SQLite test fixtures do not implement PostgreSQL `FOR UPDATE`, so production row-lock concurrency has not been integration-tested.
 

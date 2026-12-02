@@ -171,8 +171,8 @@ def test_order_idempotency_is_unique_per_customer(db_session: Session) -> None:
             idempotency_payload_hash="a" * 64,
             order_number=order_number,
             subtotal=Decimal("1.00"),
-            commission_amount=Decimal("0.03"),
-            restaurant_amount=Decimal("0.97"),
+            commission_amount=Decimal("0.05"),
+            restaurant_amount=Decimal("0.95"),
             total_amount=Decimal("1.00"),
         )
 
@@ -205,8 +205,8 @@ def test_database_rejects_negative_amounts_and_nonpositive_quantities(
         restaurant_id=restaurant_id,
         order_number="TEST-001",
         subtotal=Decimal("10.00"),
-        commission_amount=Decimal("1.00"),
-        restaurant_amount=Decimal("9.00"),
+        commission_amount=Decimal("0.50"),
+        restaurant_amount=Decimal("9.50"),
         total_amount=Decimal("10.00"),
     )
     db_session.add(order)
@@ -282,8 +282,8 @@ def test_deleting_menu_item_preserves_order_item_snapshot(db_session: Session) -
         restaurant=restaurant,
         order_number="TEST-002",
         subtotal=Decimal("24.70"),
-        commission_amount=Decimal("2.47"),
-        restaurant_amount=Decimal("22.23"),
+        commission_amount=Decimal("1.24"),
+        restaurant_amount=Decimal("23.46"),
         total_amount=Decimal("24.70"),
     )
     order_item = OrderItem(
@@ -363,8 +363,8 @@ def test_order_item_line_total_must_match_quantity_calculation(
         restaurant=restaurant,
         order_number="TEST-CALCULATION",
         subtotal=Decimal("25.00"),
-        commission_amount=Decimal("2.50"),
-        restaurant_amount=Decimal("22.50"),
+        commission_amount=Decimal("1.25"),
+        restaurant_amount=Decimal("23.75"),
         total_amount=Decimal("25.00"),
     )
     db_session.add(order)
