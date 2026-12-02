@@ -1,10 +1,12 @@
 import { Route, Routes } from 'react-router-dom'
 import { ProtectedRoute } from '@/auth/ProtectedRoute'
 import { AccountPage } from '@/pages/AccountPage'
+import { AdminRestaurantApplicationsPage } from '@/pages/AdminRestaurantApplicationsPage'
 import { AuthCallbackPage } from '@/pages/AuthCallbackPage'
 import { LandingPage } from '@/pages/LandingPage'
 import { LoginPage } from '@/pages/LoginPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
+import { RestaurantApplicationPage } from '@/pages/RestaurantApplicationPage'
 import { SignupPage } from '@/pages/SignupPage'
 
 export function AppRouter() {
@@ -14,6 +16,22 @@ export function AppRouter() {
       <Route path="/login" element={<LoginPage />} />
       <Route path="/signup" element={<SignupPage />} />
       <Route path="/auth/callback" element={<AuthCallbackPage />} />
+      <Route
+        path="/restaurants/apply"
+        element={
+          <ProtectedRoute allowedRole="customer">
+            <RestaurantApplicationPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/admin/restaurant-applications"
+        element={
+          <ProtectedRoute allowedRole="admin">
+            <AdminRestaurantApplicationsPage />
+          </ProtectedRoute>
+        }
+      />
       <Route
         path="/app"
         element={

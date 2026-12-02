@@ -9,10 +9,15 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi import APIRouter, Depends, FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.admin_restaurant_applications import (
+    router as admin_restaurant_applications_router,
+)
 from app.api.auth import router as auth_router
+from app.api.restaurant_applications import router as restaurant_applications_router
 from app.auth import dependencies
 from app.auth.dependencies import (
     get_admin_profile,
@@ -23,7 +28,13 @@ from app.auth.dependencies import (
 )
 from app.core.config import Settings
 from app.db.base import Base
-from app.models import Profile, Restaurant, RestaurantMember
+from app.models import (
+    Profile,
+    Restaurant,
+    RestaurantMember,
+    RestaurantMemberRole,
+    RestaurantStatus,
+)
 
 SUPABASE_URL = "https://example-project.supabase.co"
 SUPABASE_ISSUER = f"{SUPABASE_URL}/auth/v1"
@@ -131,6 +142,8 @@ def create_test_app() -> FastAPI:
 
     app = FastAPI()
     app.include_router(auth_router)
+    app.include_router(restaurant_applications_router)
+    app.include_router(admin_restaurant_applications_router)
     app.include_router(test_router)
     return app
 
@@ -352,3 +365,347 @@ def test_profile_trigger_forces_customer_and_ignores_duplicate_signup() -> None:
     assert "raw_user_meta_data ->> 'role'" not in migration_source
     assert "SECURITY DEFINER" in migration_source
     assert "SET search_path = ''" in migration_source
+
+
+def test_unauthenticated_user_cannot_submit_restaurant_application(
+    client: TestClient,
+) -> None:
+    response = client.post(
+        "/restaurant-applications",
+        json={"name": "BiteLane Cafe"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_customer_application_creates_pending_restaurant_and_owner_membership(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+
+    response = client.post(
+        "/restaurant-applications",
+        headers=bearer(token_factory(user_id)),
+        json={
+            "name": "BiteLane Cafe",
+            "description": "Fresh food",
+            "address": "Campus road",
+            "phone": "+91 9876543210",
+        },
+    )
+
+    assert response.status_code == 201
+    application = response.json()
+    assert application["name"] == "BiteLane Cafe"
+    assert application["slug"] == "bitelane-cafe"
+    assert application["status"] == RestaurantStatus.PENDING.value
+    membership = db_session.scalar(
+        select(RestaurantMember).where(
+            RestaurantMember.restaurant_id == UUID(application["id"]),
+            RestaurantMember.user_id == user_id,
+        )
+    )
+    assert membership is not None
+    assert membership.role == RestaurantMemberRole.OWNER.value
+
+
+def test_owner_application_list_requires_authentication(client: TestClient) -> None:
+    response = client.get("/restaurant-applications/mine")
+
+    assert response.status_code == 401
+
+
+def test_application_rejects_client_supplied_owner_status_or_role(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    other_user_id = uuid4()
+    add_profile(db_session, user_id)
+    add_profile(db_session, other_user_id)
+
+    response = client.post(
+        "/restaurant-applications",
+        headers=bearer(token_factory(user_id)),
+        json={
+            "name": "Privileged Cafe",
+            "owner_id": str(other_user_id),
+            "user_id": str(other_user_id),
+            "role": "admin",
+            "status": "approved",
+        },
+    )
+
+    assert response.status_code == 422
+    assert db_session.scalar(select(Restaurant.id)) is None
+
+
+def test_failed_owner_membership_insert_rolls_back_restaurant(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    original_flush = db_session.flush
+    flush_count = 0
+
+    def fail_membership_flush(*args, **kwargs) -> None:
+        nonlocal flush_count
+        flush_count += 1
+        if flush_count == 2:
+            raise IntegrityError(
+                "INSERT restaurant_members",
+                {},
+                RuntimeError("simulated membership constraint failure"),
+            )
+        original_flush(*args, **kwargs)
+
+    monkeypatch.setattr(db_session, "flush", fail_membership_flush)
+    response = client.post(
+        "/restaurant-applications",
+        headers=bearer(token_factory(user_id)),
+        json={"name": "Atomic Cafe"},
+    )
+
+    assert response.status_code == 409
+    assert db_session.scalar(select(Restaurant.id)) is None
+    assert db_session.scalar(select(RestaurantMember.id)) is None
+
+
+def test_application_slug_conflict_returns_safe_409(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    headers = bearer(token_factory(user_id))
+    payload = {"name": "Same Slug Cafe"}
+
+    first_response = client.post(
+        "/restaurant-applications",
+        headers=headers,
+        json=payload,
+    )
+    assert first_response.status_code == 201
+    assert len(db_session.scalars(select(Restaurant)).all()) == 1
+    second_response = client.post(
+        "/restaurant-applications",
+        headers=headers,
+        json=payload,
+    )
+
+    assert second_response.status_code == 409
+    assert "conflicts" in second_response.json()["detail"]
+
+
+def test_owner_sees_only_their_own_restaurant_applications(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    owner_id = uuid4()
+    another_owner_id = uuid4()
+    add_profile(db_session, owner_id)
+    add_profile(db_session, another_owner_id)
+    own_response = client.post(
+        "/restaurant-applications",
+        headers=bearer(token_factory(owner_id)),
+        json={"name": "Owner One Cafe"},
+    )
+    client.post(
+        "/restaurant-applications",
+        headers=bearer(token_factory(another_owner_id)),
+        json={"name": "Owner Two Cafe"},
+    )
+    own_id = own_response.json()["id"]
+
+    response = client.get(
+        "/restaurant-applications/mine",
+        headers=bearer(token_factory(owner_id)),
+    )
+
+    assert response.status_code == 200
+    assert [application["id"] for application in response.json()] == [own_id]
+
+
+def test_customer_cannot_list_or_decide_admin_applications(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    customer_id = uuid4()
+    admin_id = uuid4()
+    add_profile(db_session, customer_id)
+    add_profile(db_session, admin_id, role="admin")
+    application_response = client.post(
+        "/restaurant-applications",
+        headers=bearer(token_factory(customer_id)),
+        json={"name": "Customer Cafe"},
+    )
+    restaurant_id = application_response.json()["id"]
+    headers = bearer(token_factory(customer_id))
+
+    listing_response = client.get(
+        "/admin/restaurant-applications?status=pending",
+        headers=headers,
+    )
+    approve_response = client.post(
+        f"/admin/restaurant-applications/{restaurant_id}/approve",
+        headers=headers,
+    )
+    reject_response = client.post(
+        f"/admin/restaurant-applications/{restaurant_id}/reject",
+        headers=headers,
+    )
+    admin_submission_response = client.post(
+        "/restaurant-applications",
+        headers=bearer(token_factory(admin_id)),
+        json={"name": "Admin Submission Cafe"},
+    )
+
+    assert listing_response.status_code == 403
+    assert approve_response.status_code == 403
+    assert reject_response.status_code == 403
+    assert admin_submission_response.status_code == 403
+
+
+def test_admin_lists_pending_applications_only_by_default(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    customer_id = uuid4()
+    admin_id = uuid4()
+    add_profile(db_session, customer_id)
+    add_profile(db_session, admin_id, role="admin")
+    pending_response = client.post(
+        "/restaurant-applications",
+        headers=bearer(token_factory(customer_id)),
+        json={"name": "Pending Cafe"},
+    )
+    approved = Restaurant(
+        name="Approved Cafe",
+        slug="approved-cafe",
+        status=RestaurantStatus.APPROVED.value,
+    )
+    db_session.add(approved)
+    db_session.commit()
+
+    response = client.get(
+        "/admin/restaurant-applications?status=pending",
+        headers=bearer(token_factory(admin_id)),
+    )
+
+    assert pending_response.status_code == 201
+    assert response.status_code == 200
+    assert [item["status"] for item in response.json()] == [
+        RestaurantStatus.PENDING.value
+    ]
+
+
+def test_admin_can_approve_pending_application(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    customer_id = uuid4()
+    admin_id = uuid4()
+    add_profile(db_session, customer_id)
+    add_profile(db_session, admin_id, role="admin")
+    application = client.post(
+        "/restaurant-applications",
+        headers=bearer(token_factory(customer_id)),
+        json={"name": "Approve Cafe"},
+    ).json()
+
+    response = client.post(
+        f"/admin/restaurant-applications/{application['id']}/approve",
+        headers=bearer(token_factory(admin_id)),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == RestaurantStatus.APPROVED.value
+    assert db_session.get(Restaurant, UUID(application["id"])).status == (
+        RestaurantStatus.APPROVED.value
+    )
+
+
+def test_admin_can_reject_pending_application(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    customer_id = uuid4()
+    admin_id = uuid4()
+    add_profile(db_session, customer_id)
+    add_profile(db_session, admin_id, role="admin")
+    application = client.post(
+        "/restaurant-applications",
+        headers=bearer(token_factory(customer_id)),
+        json={"name": "Reject Cafe"},
+    ).json()
+
+    response = client.post(
+        f"/admin/restaurant-applications/{application['id']}/reject",
+        headers=bearer(token_factory(admin_id)),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == RestaurantStatus.REJECTED.value
+    assert db_session.get(Restaurant, UUID(application["id"])).status == (
+        RestaurantStatus.REJECTED.value
+    )
+
+
+def test_repeated_or_stale_admin_decision_returns_conflict(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    customer_id = uuid4()
+    admin_id = uuid4()
+    add_profile(db_session, customer_id)
+    add_profile(db_session, admin_id, role="admin")
+    application = client.post(
+        "/restaurant-applications",
+        headers=bearer(token_factory(customer_id)),
+        json={"name": "Stale Decision Cafe"},
+    ).json()
+    decision_url = (
+        f"/admin/restaurant-applications/{application['id']}/approve"
+    )
+    headers = bearer(token_factory(admin_id))
+
+    first_response = client.post(decision_url, headers=headers)
+    repeated_response = client.post(decision_url, headers=headers)
+    conflicting_response = client.post(
+        f"/admin/restaurant-applications/{application['id']}/reject",
+        headers=headers,
+    )
+
+    assert first_response.status_code == 200
+    assert repeated_response.status_code == 409
+    assert conflicting_response.status_code == 409
+
+
+def test_admin_decision_for_missing_application_returns_not_found(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    admin_id = uuid4()
+    add_profile(db_session, admin_id, role="admin")
+
+    response = client.post(
+        f"/admin/restaurant-applications/{uuid4()}/approve",
+        headers=bearer(token_factory(admin_id)),
+    )
+
+    assert response.status_code == 404

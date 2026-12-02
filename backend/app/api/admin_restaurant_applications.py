@@ -1,0 +1,107 @@
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.api.restaurant_applications import RestaurantApplicationResponse
+from app.auth.dependencies import get_admin_profile
+from app.db.session import get_db
+from app.models import Profile, Restaurant, RestaurantStatus
+
+router = APIRouter(prefix="/admin/restaurant-applications", tags=["admin"])
+
+
+@router.get("", response_model=list[RestaurantApplicationResponse])
+def list_restaurant_applications(
+    application_status: RestaurantStatus = Query(
+        default=RestaurantStatus.PENDING,
+        alias="status",
+    ),
+    _admin: Profile = Depends(get_admin_profile),
+    db: Session = Depends(get_db),
+) -> list[RestaurantApplicationResponse]:
+    statement = (
+        select(Restaurant)
+        .where(Restaurant.status == application_status.value)
+        .order_by(Restaurant.created_at.asc(), Restaurant.id)
+    )
+    return [
+        RestaurantApplicationResponse.model_validate(restaurant)
+        for restaurant in db.scalars(statement).all()
+    ]
+
+
+def _decide_pending_application(
+    restaurant_id: UUID,
+    new_status: RestaurantStatus,
+    db: Session,
+) -> RestaurantApplicationResponse:
+    try:
+        result = db.execute(
+            update(Restaurant)
+            .where(
+                Restaurant.id == restaurant_id,
+                Restaurant.status == RestaurantStatus.PENDING.value,
+            )
+            .values(status=new_status.value, updated_at=func.now())
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            restaurant = db.get(Restaurant, restaurant_id)
+            if restaurant is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Restaurant application not found.",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This application is no longer pending.",
+            )
+
+        restaurant = db.get(Restaurant, restaurant_id)
+        if restaurant is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Restaurant application not found.",
+            )
+        db.refresh(restaurant)
+        response = RestaurantApplicationResponse.model_validate(restaurant)
+        db.commit()
+        return response
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+
+@router.post(
+    "/{restaurant_id}/approve",
+    response_model=RestaurantApplicationResponse,
+)
+def approve_restaurant_application(
+    restaurant_id: UUID,
+    _admin: Profile = Depends(get_admin_profile),
+    db: Session = Depends(get_db),
+) -> RestaurantApplicationResponse:
+    return _decide_pending_application(
+        restaurant_id,
+        RestaurantStatus.APPROVED,
+        db,
+    )
+
+
+@router.post(
+    "/{restaurant_id}/reject",
+    response_model=RestaurantApplicationResponse,
+)
+def reject_restaurant_application(
+    restaurant_id: UUID,
+    _admin: Profile = Depends(get_admin_profile),
+    db: Session = Depends(get_db),
+) -> RestaurantApplicationResponse:
+    return _decide_pending_application(
+        restaurant_id,
+        RestaurantStatus.REJECTED,
+        db,
+    )

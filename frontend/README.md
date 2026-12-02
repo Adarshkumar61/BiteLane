@@ -9,3 +9,9 @@ npm run dev
 ```
 
 See `/docs/DEVELOPMENT.md` in the repository root.
+
+
+to run:
+backend/uvicorn app.main:app --reload
+then next terminal 
+frontend/npm.cmd run devee3

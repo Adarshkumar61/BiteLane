@@ -2,7 +2,7 @@
 
 Approved technical architecture for implementation. Do not silently change the stack, database, authentication, payments, order workflow, roles, or business model.
 
-The current implementation phase is Phase 2B: Supabase Auth integration and FastAPI authorization are implemented. The Phase 2A and 2B Alembic migrations are review-only and must not be applied to Supabase until approved.
+The current implementation phase is Phase 3A: restaurant applications and admin approval. The Phase 2A and 2B migrations define the existing schema; the project reports them applied to the development Supabase database. Phase 3A does not add or apply a migration. Live database state was not independently verified as part of this implementation.
 
 ## System shape
 
@@ -113,6 +113,28 @@ Profiles reference Supabase Auth's `auth.users(id)`; the application does not cr
 - Customer/admin permissions are read from `public.profiles`; restaurant permissions are queried by both authenticated user ID and requested restaurant ID. Owner/manager-only actions check the stored membership role.
 - The provisioning migration enables RLS on `public.profiles` and creates no client policies. The API's current `DATABASE_URL` connection does not automatically carry the caller's Supabase JWT or set `auth.uid()` transaction context; a privileged database role may bypass RLS. Therefore RLS is not an authorization boundary for FastAPI requests, and every API operation must enforce database-backed authorization explicitly.
 
+## Restaurant onboarding and approval
+
+- `POST /restaurant-applications` requires a database-backed customer profile. FastAPI derives the applicant from the verified profile, creates a pending restaurant, derives its slug from the submitted name, and creates the applicant's owner membership in the same SQLAlchemy transaction. The client cannot choose a status, owner, user ID, or membership role.
+- `GET /restaurant-applications/mine` returns only restaurants where the authenticated profile has owner membership.
+- `GET /admin/restaurant-applications?status=pending`, `POST /admin/restaurant-applications/{restaurant_id}/approve`, and `POST /admin/restaurant-applications/{restaurant_id}/reject` require a database-backed admin profile. Decisions are conditional on the application still being pending; stale or repeated decisions return a conflict.
+- Profile roles remain `customer` and `admin`; `owner`, `manager`, and `staff` are restaurant membership roles. Restaurant owners do not receive a new profile role.
+- The frontend's role guard is only a navigation aid. FastAPI remains the authorization boundary. Restaurant public discovery, menu management, orders, payments, and suspension actions are not implemented in Phase 3A.
+- The existing restaurant and membership tables support this workflow; Phase 3A changes no schema or RLS policy.
+
+### Admin provisioning
+
+There is no public admin signup or role-promotion endpoint. An authorized database operator must verify the intended Supabase Auth user out of band, verify the corresponding profile, and promote only that verified UUID using a controlled, auditable database operation. For example, in the restricted Supabase SQL Editor:
+
+```sql
+UPDATE public.profiles
+SET role = 'admin'
+WHERE id = '<VERIFIED_AUTH_USER_UUID>'::uuid
+  AND role = 'customer';
+```
+
+Confirm exactly one row was updated. Stop and investigate if no row or more than one row is reported; do not use user-editable metadata to grant roles. Do not run this operation automatically or expose database credentials to the frontend.
+
 ## Payments
 
 Razorpay is the payment provider. Razorpay Route is the approved marketplace settlement approach, pending provider eligibility and account approval.
@@ -123,6 +145,6 @@ The Phase 2A schema includes payment records, commission ledger entries, and ord
 
 The API uses structured application logging configured at process start. `GET /health` is a liveness check and does not imply database connectivity.
 
-## Phase 2B boundaries
+## Phase 3A boundaries
 
-This phase adds signup/login/logout, a small account page, protected-route handling, backend identity and authorization dependencies, `/auth/me`, and profile provisioning. It does not implement dashboards, restaurant/menu/order APIs, cart, checkout, payment processing, settlements, or refunds.
+This phase adds restaurant application submission and status viewing, an admin approval queue, and approve/reject actions. It does not implement customer restaurant discovery, menu CRUD, restaurant dashboards, orders, cart, checkout, payment processing, settlements, refunds, or delivery.
