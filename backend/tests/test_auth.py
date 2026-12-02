@@ -36,6 +36,7 @@ from app.api.public_restaurants import router as public_restaurants_router
 from app.api.restaurant_applications import router as restaurant_applications_router
 from app.api.restaurant_menu import router as restaurant_menu_router
 from app.api.restaurants import router as restaurants_router
+from app.api.refunds import router as refunds_router
 from app.auth import dependencies
 from app.auth.dependencies import (
     get_admin_profile,
@@ -57,6 +58,8 @@ from app.models import (
     Payment,
     PaymentStatus,
     Profile,
+    Refund,
+    RefundStatus,
     RazorpayWebhookEvent,
     RazorpayWebhookOutcome,
     Restaurant,
@@ -179,6 +182,7 @@ def create_test_app() -> FastAPI:
     app.include_router(restaurant_menu_router)
     app.include_router(restaurant_applications_router)
     app.include_router(admin_restaurant_applications_router)
+    app.include_router(refunds_router)
     app.include_router(webhooks_router)
     app.include_router(test_router)
     return app
@@ -4290,7 +4294,7 @@ def test_unsupported_webhook_event_is_durably_ignored(
 ) -> None:
     configure_webhook_secret(client)
     order, payment = create_webhook_order_and_payment(db_session)
-    body = webhook_body("refund.created")
+    body = webhook_body("refund.updated")
 
     response = post_signed_webhook(
         client,
@@ -4738,3 +4742,654 @@ def test_database_failure_does_not_acknowledge_webhook(
             assert verify_session.scalars(select(CommissionLedger)).all() == []
     finally:
         engine.dispose()
+
+
+def create_refund_eligible_order(
+    db_session: Session,
+) -> tuple[Order, Payment, UUID]:
+    provider_payment_id = f"pay_refund_{uuid4().hex}"
+    order, payment = create_webhook_order_and_payment(db_session)
+    mark_webhook_payment_success(
+        db_session,
+        order,
+        payment,
+        provider_payment_id,
+    )
+    order.order_status = OrderStatus.REJECTED.value
+    admin_id = uuid4()
+    add_profile(db_session, admin_id, role="admin")
+    db_session.commit()
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    return order, payment, admin_id
+
+
+def refund_webhook_body(
+    event_type: str,
+    *,
+    payment_id: str,
+    refund_id: str,
+    amount: int = 1000,
+    currency: str = "INR",
+    refund_status: str | None = None,
+) -> bytes:
+    if refund_status is None:
+        refund_status = {
+            "refund.created": "pending",
+            "refund.processed": "processed",
+            "refund.failed": "failed",
+            "refund.speed_changed": "pending",
+        }[event_type]
+    return json.dumps(
+        {
+            "entity": "event",
+            "event": event_type,
+            "contains": ["refund"],
+            "payload": {
+                "refund": {
+                    "entity": {
+                        "id": refund_id,
+                        "payment_id": payment_id,
+                        "amount": amount,
+                        "currency": currency,
+                        "status": refund_status,
+                    }
+                }
+            },
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def provider_refund_handler(
+    *,
+    status_value: str = "pending",
+    amount: int | None = None,
+    payment_id: str | None = None,
+) -> Callable[[httpx.Request], httpx.Response]:
+    def handle(request: httpx.Request) -> httpx.Response:
+        request_data = json.loads(request.content)
+        provider_payment_id = request.url.path.split("/")[3]
+        response_amount = (
+            request_data["amount"] if amount is None else amount
+        )
+        return httpx.Response(
+            200,
+            json={
+                "id": f"rfnd_{uuid4().hex}",
+                "payment_id": payment_id or provider_payment_id,
+                "amount": response_amount,
+                "currency": request_data["currency"],
+                "status": status_value,
+            },
+        )
+
+    return handle
+
+
+def test_admin_refund_is_full_amount_persisted_and_customer_safe(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _ = configure_razorpay_mock(
+        client,
+        provider_refund_handler(status_value="pending"),
+    )
+    order, payment, admin_id = create_refund_eligible_order(db_session)
+
+    response = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Restaurant rejected the order"},
+    )
+
+    assert response.status_code == 202
+    assert response.json()["status"] == RefundStatus.PENDING.value
+    assert response.json()["amount"] == "10.00"
+    assert response.json()["currency"] == "INR"
+    assert len(requests) == 1
+    request = requests[0]
+    assert request.method == "POST"
+    assert request.url.path == f"/v1/payments/{payment.provider_payment_id}/refund"
+    assert json.loads(request.content) == {"amount": 1000, "currency": "INR"}
+    idempotency_key = request.headers["X-Refund-Idempotency-Key"]
+    assert idempotency_key.startswith("blref_")
+
+    refund = db_session.scalar(select(Refund))
+    assert refund is not None
+    assert refund.reason == "Restaurant rejected the order"
+    assert refund.provider_idempotency_key == idempotency_key
+    assert refund.provider_refund_id is not None
+    assert "provider_refund_id" not in response.json()
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+
+    duplicate = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Repeated request"},
+    )
+    assert duplicate.status_code == 409
+    assert len(requests) == 1
+
+    customer_order = client.get(
+        f"/orders/{order.id}",
+        headers=bearer(token_factory(order.customer_id)),
+    )
+    assert customer_order.status_code == 200
+    assert customer_order.json()["refund"] == {
+        "status": "pending",
+        "amount": "10.00",
+        "currency": "INR",
+        "reason": "Restaurant rejected the order",
+        "created_at": refund.created_at.isoformat(),
+        "processed_at": None,
+    }
+    assert "provider_refund_id" not in customer_order.text
+    assert "provider_idempotency_key" not in customer_order.text
+    assert "provider_error_code" not in customer_order.text
+
+
+def test_admin_refund_requires_admin_and_rejected_paid_order(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _ = configure_razorpay_mock(
+        client,
+        provider_refund_handler(),
+    )
+    order, _payment, admin_id = create_refund_eligible_order(db_session)
+
+    customer_response = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(order.customer_id)),
+        json={"reason": "Rejected by restaurant"},
+    )
+    assert customer_response.status_code == 403
+
+    order.order_status = OrderStatus.ACCEPTED.value
+    db_session.commit()
+    ineligible_response = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Rejected by restaurant"},
+    )
+    assert ineligible_response.status_code == 409
+    assert requests == []
+    assert db_session.scalars(select(Refund)).all() == []
+
+
+def test_processed_provider_refund_reverses_commission_once(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    configure_razorpay_mock(
+        client,
+        provider_refund_handler(status_value="processed"),
+    )
+    order, payment, admin_id = create_refund_eligible_order(db_session)
+    order_id = order.id
+
+    response = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Restaurant rejected the order"},
+    )
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    refund = db_session.scalar(select(Refund))
+    entries = db_session.scalars(
+        select(CommissionLedger).where(CommissionLedger.order_id == order.id)
+    ).all()
+    assert response.status_code == 201
+    assert response.json()["status"] == RefundStatus.PROCESSED.value
+    assert refund is not None
+    assert refund.status == RefundStatus.PROCESSED.value
+    assert refund.processed_at is not None
+    assert payment.status == PaymentStatus.REFUNDED.value
+    assert order.payment_status == PaymentStatus.REFUNDED.value
+    assert len(entries) == 2
+    original = next(entry for entry in entries if entry.entry_type == "commission")
+    reversal = next(
+        entry for entry in entries if entry.entry_type == "commission_reversal"
+    )
+    assert reversal.payment_id is None
+    assert reversal.refund_id == refund.id
+    assert reversal.amount == original.amount == order.commission_amount
+
+
+def test_pending_refund_retry_reuses_stable_idempotency_and_body(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    first_requests: list[httpx.Request] = []
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        first_requests.append(request)
+        raise httpx.ReadTimeout("simulated provider timeout")
+
+    configure_razorpay_mock(client, timeout_handler)
+    order, _payment, admin_id = create_refund_eligible_order(db_session)
+    first = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Restaurant rejected the order"},
+    )
+    assert first.status_code == 202
+    assert first.json()["status"] == RefundStatus.PENDING.value
+
+    refund = db_session.scalar(select(Refund))
+    assert refund is not None
+    stable_key = refund.provider_idempotency_key
+
+    retry_requests, _ = configure_razorpay_mock(
+        client,
+        provider_refund_handler(status_value="created"),
+    )
+    retry = client.post(
+        f"/admin/refunds/{refund.id}/retry",
+        headers=bearer(token_factory(admin_id)),
+    )
+
+    assert retry.status_code == 202
+    assert retry.json()["status"] == RefundStatus.PENDING.value
+    assert len(first_requests) == len(retry_requests) == 1
+    assert first_requests[0].content == retry_requests[0].content
+    assert first_requests[0].headers["X-Refund-Idempotency-Key"] == stable_key
+    assert retry_requests[0].headers["X-Refund-Idempotency-Key"] == stable_key
+    assert retry_requests[0].url == first_requests[0].url
+    assert db_session.scalars(select(Refund)).all() == [refund]
+
+
+def test_provider_conflict_keeps_refund_pending_for_idempotent_retry(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    requests, _ = configure_razorpay_mock(
+        client,
+        lambda _request: httpx.Response(409, json={"error": "conflict"}),
+    )
+    order, payment, admin_id = create_refund_eligible_order(db_session)
+
+    response = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Restaurant rejected the order"},
+    )
+
+    refund = db_session.scalar(
+        select(Refund).where(Refund.payment_id == payment.id)
+    )
+    assert response.status_code == 202
+    assert refund is not None
+    assert refund.status == RefundStatus.PENDING.value
+    assert refund.provider_refund_id is None
+    assert len(requests) == 1
+    assert "conflict" not in response.text
+
+
+def test_provider_refund_rejection_and_mismatch_never_mark_paid_as_refunded(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    order, payment, admin_id = create_refund_eligible_order(db_session)
+
+    def rejected(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "sensitive provider details"})
+
+    configure_razorpay_mock(client, rejected)
+    rejected_response = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Restaurant rejected the order"},
+    )
+    refund = db_session.scalar(select(Refund))
+    assert rejected_response.status_code == 502
+    assert "sensitive provider details" not in rejected_response.text
+    assert refund is not None
+    assert refund.status == RefundStatus.FAILED.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    admin_detail = client.get(
+        f"/admin/refunds/{refund.id}",
+        headers=bearer(token_factory(admin_id)),
+    )
+    customer_detail = client.get(
+        f"/admin/refunds/{refund.id}",
+        headers=bearer(token_factory(order.customer_id)),
+    )
+    assert admin_detail.status_code == 200
+    assert admin_detail.json()["status"] == RefundStatus.FAILED.value
+    assert "provider_error_code" not in admin_detail.json()
+    assert customer_detail.status_code == 403
+
+    second_order, second_payment, second_admin = create_refund_eligible_order(
+        db_session
+    )
+    configure_razorpay_mock(
+        client,
+        provider_refund_handler(
+            status_value="processed",
+            amount=999,
+        ),
+    )
+    mismatch = client.post(
+        f"/admin/orders/{second_order.id}/refund",
+        headers=bearer(token_factory(second_admin)),
+        json={"reason": "Restaurant rejected the order"},
+    )
+    second_refund = db_session.scalar(
+        select(Refund).where(Refund.payment_id == second_payment.id)
+    )
+    assert mismatch.status_code == 202
+    assert second_refund is not None
+    assert second_refund.status == RefundStatus.PENDING.value
+    assert second_payment.status == PaymentStatus.SUCCESS.value
+    assert second_order.payment_status == PaymentStatus.SUCCESS.value
+    assert len(
+        db_session.scalars(
+            select(CommissionLedger).where(
+                CommissionLedger.order_id == second_order.id,
+                CommissionLedger.entry_type == "commission_reversal",
+            )
+        ).all()
+    ) == 0
+
+
+def test_refund_webhooks_finalize_once_and_ignore_late_failure(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    configure_razorpay_mock(
+        client,
+        provider_refund_handler(status_value="pending"),
+    )
+    order, payment, admin_id = create_refund_eligible_order(db_session)
+    order_id = order.id
+    payment_id = payment.id
+    pending = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Restaurant rejected the order"},
+    )
+    assert pending.status_code == 202
+    refund = db_session.scalar(select(Refund))
+    assert refund is not None
+    assert refund.provider_refund_id is not None
+    refund_id = refund.id
+    configure_webhook_secret(client)
+    processed_body = refund_webhook_body(
+        "refund.processed",
+        payment_id=payment.provider_payment_id or "",
+        refund_id=refund.provider_refund_id,
+    )
+    processed_event_id = f"evt_{uuid4().hex}"
+    processed = post_signed_webhook(
+        client,
+        processed_body,
+        event_id=processed_event_id,
+    )
+    replay = post_signed_webhook(
+        client,
+        processed_body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+    assert db_session.scalar(
+        select(Payment.id).where(Payment.id == payment_id)
+    ) == payment_id
+    db_session.expire_all()
+    order = db_session.get(Order, order_id)
+    payment = db_session.get(Payment, payment_id)
+    refund = db_session.get(Refund, refund_id)
+    assert order is not None
+    assert payment is not None
+    assert refund is not None
+    assert processed.status_code == 200
+    assert replay.status_code == 200
+    assert refund.status == RefundStatus.PROCESSED.value
+    assert payment.status == PaymentStatus.REFUNDED.value
+    assert order.payment_status == PaymentStatus.REFUNDED.value
+    assert db_session.scalar(
+        select(CommissionLedger.id).where(
+            CommissionLedger.refund_id == refund.id,
+            CommissionLedger.entry_type == "commission_reversal",
+        )
+    ) is not None
+
+    failed_body = refund_webhook_body(
+        "refund.failed",
+        payment_id=payment.provider_payment_id or "",
+        refund_id=refund.provider_refund_id,
+    )
+    late_failure = post_signed_webhook(
+        client,
+        failed_body,
+        event_id=f"evt_{uuid4().hex}",
+    )
+    db_session.refresh(refund)
+    db_session.refresh(payment)
+    db_session.refresh(order)
+    assert late_failure.status_code == 200
+    assert refund.status == RefundStatus.PROCESSED.value
+    assert payment.status == PaymentStatus.REFUNDED.value
+    assert order.payment_status == PaymentStatus.REFUNDED.value
+    assert len(
+        db_session.scalars(
+            select(CommissionLedger).where(
+                CommissionLedger.order_id == order.id,
+                CommissionLedger.entry_type == "commission_reversal",
+            )
+        ).all()
+    ) == 1
+
+
+def test_failed_refund_event_can_be_followed_by_processed_event(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    configure_razorpay_mock(
+        client,
+        provider_refund_handler(status_value="pending"),
+    )
+    order, payment, admin_id = create_refund_eligible_order(db_session)
+    response = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Restaurant rejected the order"},
+    )
+    refund = db_session.scalar(select(Refund))
+    assert response.status_code == 202
+    assert refund is not None
+    assert refund.provider_refund_id is not None
+    configure_webhook_secret(client)
+
+    for event_type in ("refund.failed", "refund.processed"):
+        body = refund_webhook_body(
+            event_type,
+            payment_id=payment.provider_payment_id or "",
+            refund_id=refund.provider_refund_id,
+        )
+        event_response = post_signed_webhook(
+            client,
+            body,
+            event_id=f"evt_{uuid4().hex}",
+        )
+        assert event_response.status_code == 200
+
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    db_session.refresh(refund)
+    assert refund.status == RefundStatus.PROCESSED.value
+    assert payment.status == PaymentStatus.REFUNDED.value
+    assert order.payment_status == PaymentStatus.REFUNDED.value
+    assert len(
+        db_session.scalars(
+            select(CommissionLedger).where(
+                CommissionLedger.order_id == order.id,
+                CommissionLedger.entry_type == "commission_reversal",
+            )
+        ).all()
+    ) == 1
+
+
+def test_refund_webhook_mismatch_is_reconciliation_only(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    configure_razorpay_mock(
+        client,
+        provider_refund_handler(status_value="pending"),
+    )
+    order, payment, admin_id = create_refund_eligible_order(db_session)
+    response = client.post(
+        f"/admin/orders/{order.id}/refund",
+        headers=bearer(token_factory(admin_id)),
+        json={"reason": "Restaurant rejected the order"},
+    )
+    refund = db_session.scalar(select(Refund))
+    assert response.status_code == 202
+    assert refund is not None
+    assert refund.provider_refund_id is not None
+    configure_webhook_secret(client)
+    mismatch = post_signed_webhook(
+        client,
+        refund_webhook_body(
+            "refund.processed",
+            payment_id=payment.provider_payment_id or "",
+            refund_id=refund.provider_refund_id,
+            amount=999,
+        ),
+        event_id=f"evt_{uuid4().hex}",
+    )
+    db_session.refresh(order)
+    db_session.refresh(payment)
+    db_session.refresh(refund)
+    event_record = db_session.scalar(
+        select(RazorpayWebhookEvent).order_by(
+            RazorpayWebhookEvent.received_at.desc()
+        )
+    )
+    assert mismatch.status_code == 200
+    assert event_record is not None
+    assert event_record.outcome == RazorpayWebhookOutcome.RECONCILIATION_REQUIRED.value
+    assert refund.status == RefundStatus.PENDING.value
+    assert payment.status == PaymentStatus.SUCCESS.value
+    assert order.payment_status == PaymentStatus.SUCCESS.value
+    assert db_session.scalars(
+        select(CommissionLedger).where(
+            CommissionLedger.order_id == order.id,
+            CommissionLedger.entry_type == "commission_reversal",
+        )
+    ).all() == []
+
+
+def test_duplicate_refund_webhook_event_is_durable_and_idempotent(
+    tmp_path: Path,
+    token_factory: Callable[..., str],
+) -> None:
+    app, engine, session_factory = create_file_backed_webhook_app(
+        tmp_path / "refund-webhook-replay.sqlite",
+    )
+    try:
+        with session_factory() as setup_session:
+            order, payment, admin_id = create_refund_eligible_order(setup_session)
+            order_id = order.id
+            payment_id = payment.id
+            provider_payment_id = payment.provider_payment_id or ""
+
+        with TestClient(app) as test_client:
+            configure_razorpay_mock(
+                test_client,
+                provider_refund_handler(status_value="pending"),
+            )
+            pending = test_client.post(
+                f"/admin/orders/{order_id}/refund",
+                headers=bearer(token_factory(admin_id)),
+                json={"reason": "Restaurant rejected the order"},
+            )
+            assert pending.status_code == 202
+            refund_id = UUID(pending.json()["id"])
+            with session_factory() as read_session:
+                refund = read_session.get(Refund, refund_id)
+                assert refund is not None
+                refund_provider_id = refund.provider_refund_id
+            assert refund_provider_id is not None
+
+            configure_webhook_secret(test_client)
+            event_body = refund_webhook_body(
+                "refund.processed",
+                payment_id=provider_payment_id,
+                refund_id=refund_provider_id,
+            )
+            event_id = f"evt_{uuid4().hex}"
+            first = post_signed_webhook(
+                test_client,
+                event_body,
+                event_id=event_id,
+            )
+            replay = post_signed_webhook(
+                test_client,
+                event_body,
+                event_id=event_id,
+            )
+
+        with session_factory() as verify_session:
+            refund = verify_session.get(Refund, refund_id)
+            payment = verify_session.get(Payment, payment_id)
+            order = verify_session.get(Order, order_id)
+            events = verify_session.scalars(
+                select(RazorpayWebhookEvent).where(
+                    RazorpayWebhookEvent.event_id == event_id
+                )
+            ).all()
+            reversals = verify_session.scalars(
+                select(CommissionLedger).where(
+                    CommissionLedger.order_id == order_id,
+                    CommissionLedger.entry_type == "commission_reversal",
+                )
+            ).all()
+            assert first.status_code == replay.status_code == 200
+            assert refund is not None
+            assert payment is not None
+            assert order is not None
+            assert refund.status == RefundStatus.PROCESSED.value
+            assert payment.status == PaymentStatus.REFUNDED.value
+            assert order.payment_status == PaymentStatus.REFUNDED.value
+            assert len(events) == 1
+            assert len(reversals) == 1
+    finally:
+        engine.dispose()
+
+
+def test_refund_speed_change_event_is_persisted_and_ignored(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    configure_webhook_secret(client)
+    refund_id = f"rfnd_{uuid4().hex}"
+    response = post_signed_webhook(
+        client,
+        refund_webhook_body(
+            "refund.speed_changed",
+            payment_id=f"pay_refund_{uuid4().hex}",
+            refund_id=refund_id,
+        ),
+        event_id=f"evt_{uuid4().hex}",
+    )
+
+    event_record = db_session.scalar(select(RazorpayWebhookEvent))
+    assert response.status_code == 200
+    assert event_record is not None
+    assert event_record.outcome == RazorpayWebhookOutcome.IGNORED.value
+    assert event_record.provider_refund_id == refund_id
+    assert db_session.scalars(select(Refund)).all() == []

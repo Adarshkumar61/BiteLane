@@ -78,6 +78,13 @@ class PaymentStatus(str, Enum):
     LATE_CAPTURED = "late_captured"
 
 
+class RefundStatus(str, Enum):
+    PENDING = "pending"
+    PROCESSED = "processed"
+    FAILED = "failed"
+    RECONCILIATION_REQUIRED = "reconciliation_required"
+
+
 class PaymentProvider(str, Enum):
     RAZORPAY = "razorpay"
 
@@ -362,6 +369,7 @@ class Order(TimestampMixin, Base):
     commission_entries: Mapped[list[CommissionLedger]] = relationship(
         back_populates="order",
     )
+    refunds: Mapped[list[Refund]] = relationship(back_populates="order")
     pickup_verification: Mapped[Optional[PickupVerification]] = relationship(
         back_populates="order",
         uselist=False,
@@ -480,6 +488,106 @@ class Payment(TimestampMixin, Base):
         back_populates="payment",
         uselist=False,
     )
+    refund: Mapped[Optional[Refund]] = relationship(
+        back_populates="payment",
+        uselist=False,
+    )
+
+
+class Refund(TimestampMixin, Base):
+    __tablename__ = "refunds"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'processed', 'failed', "
+            "'reconciliation_required')",
+            name="ck_refunds_status",
+        ),
+        CheckConstraint("amount > 0", name="ck_refunds_amount_positive"),
+        CheckConstraint("currency = 'INR'", name="ck_refunds_currency_inr"),
+        CheckConstraint(
+            "provider_status IS NULL OR provider_status IN "
+            "('created', 'pending', 'processed', 'failed')",
+            name="ck_refunds_provider_status",
+        ),
+        CheckConstraint(
+            "length(reason) > 0 AND length(reason) <= 500",
+            name="ck_refunds_reason_length",
+        ),
+        CheckConstraint(
+            "length(provider_idempotency_key) > 0 "
+            "AND length(provider_idempotency_key) <= 128",
+            name="ck_refunds_idempotency_key_length",
+        ),
+        CheckConstraint(
+            "provider_refund_id IS NULL OR "
+            "(length(provider_refund_id) > 0 AND length(provider_refund_id) <= 128)",
+            name="ck_refunds_provider_refund_id_length",
+        ),
+        CheckConstraint(
+            "provider_error_code IS NULL OR length(provider_error_code) <= 64",
+            name="ck_refunds_provider_error_code_length",
+        ),
+        UniqueConstraint("payment_id", name="uq_refunds_payment_id"),
+        UniqueConstraint("provider_refund_id", name="uq_refunds_provider_refund_id"),
+        UniqueConstraint(
+            "provider_idempotency_key",
+            name="uq_refunds_provider_idempotency_key",
+        ),
+        Index("ix_refunds_order_id", "order_id"),
+        Index("ix_refunds_status", "status"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    payment_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "payments.id",
+            name="fk_refunds_payment_id_payments",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    order_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "orders.id",
+            name="fk_refunds_order_id_orders",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    provider_refund_id: Mapped[Optional[str]] = mapped_column(String(128))
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        nullable=False,
+        default="INR",
+        server_default="INR",
+    )
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=RefundStatus.PENDING.value,
+        server_default=RefundStatus.PENDING.value,
+    )
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    initiated_by: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "profiles.id",
+            name="fk_refunds_initiated_by_profiles",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    provider_idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    provider_status: Mapped[Optional[str]] = mapped_column(String(32))
+    provider_error_code: Mapped[Optional[str]] = mapped_column(String(64))
+    processed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+    order: Mapped[Order] = relationship(back_populates="refunds")
+    payment: Mapped[Payment] = relationship(back_populates="refund")
+    admin: Mapped[Profile] = relationship()
 
 
 class RazorpayWebhookEvent(Base):
@@ -507,6 +615,27 @@ class RazorpayWebhookEvent(Base):
             name="ck_razorpay_webhook_events_currency_length",
         ),
         CheckConstraint(
+            "provider_refund_amount_paise IS NULL "
+            "OR provider_refund_amount_paise >= 0",
+            name="ck_razorpay_webhook_events_refund_amount_nonnegative",
+        ),
+        CheckConstraint(
+            "provider_refund_currency IS NULL "
+            "OR length(provider_refund_currency) = 3",
+            name="ck_razorpay_webhook_events_refund_currency_length",
+        ),
+        CheckConstraint(
+            "provider_refund_id IS NULL OR "
+            "(length(provider_refund_id) > 0 AND length(provider_refund_id) <= 128)",
+            name="ck_razorpay_webhook_events_refund_id_length",
+        ),
+        CheckConstraint(
+            "provider_refund_status IS NULL OR "
+            "(length(provider_refund_status) > 0 "
+            "AND length(provider_refund_status) <= 32)",
+            name="ck_razorpay_webhook_events_refund_status_length",
+        ),
+        CheckConstraint(
             "outcome IN ('processed', 'ignored', 'reconciliation_required')",
             name="ck_razorpay_webhook_events_outcome",
         ),
@@ -517,6 +646,10 @@ class RazorpayWebhookEvent(Base):
         Index(
             "ix_razorpay_webhook_events_provider_order_id",
             "provider_order_id",
+        ),
+        Index(
+            "ix_razorpay_webhook_events_provider_refund_id",
+            "provider_refund_id",
         ),
         Index("ix_razorpay_webhook_events_received_at", "received_at"),
     )
@@ -529,6 +662,10 @@ class RazorpayWebhookEvent(Base):
     provider_order_id: Mapped[Optional[str]] = mapped_column(String(128))
     provider_amount_paise: Mapped[Optional[int]] = mapped_column(BigInteger)
     provider_currency: Mapped[Optional[str]] = mapped_column(String(3))
+    provider_refund_id: Mapped[Optional[str]] = mapped_column(String(128))
+    provider_refund_amount_paise: Mapped[Optional[int]] = mapped_column(BigInteger)
+    provider_refund_currency: Mapped[Optional[str]] = mapped_column(String(3))
+    provider_refund_status: Mapped[Optional[str]] = mapped_column(String(32))
     outcome: Mapped[str] = mapped_column(String(32), nullable=False)
     received_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -543,7 +680,18 @@ class CommissionLedger(Base):
     __tablename__ = "commission_ledger"
     __table_args__ = (
         CheckConstraint("amount >= 0", name="ck_commission_ledger_amount_nonnegative"),
+        CheckConstraint(
+            "entry_type IN ('commission', 'commission_reversal')",
+            name="ck_commission_ledger_entry_type",
+        ),
+        CheckConstraint(
+            "(entry_type = 'commission' AND refund_id IS NULL) OR "
+            "(entry_type = 'commission_reversal' AND refund_id IS NOT NULL "
+            "AND payment_id IS NULL)",
+            name="ck_commission_ledger_refund_linkage",
+        ),
         UniqueConstraint("payment_id", name="uq_commission_ledger_payment_id"),
+        UniqueConstraint("refund_id", name="uq_commission_ledger_refund_id"),
         Index("ix_commission_ledger_order_id", "order_id"),
         Index("ix_commission_ledger_restaurant_created_at", "restaurant_id", "created_at"),
     )
@@ -563,6 +711,14 @@ class CommissionLedger(Base):
         Uuid(as_uuid=True),
         ForeignKey("payments.id", ondelete="RESTRICT"),
     )
+    refund_id: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "refunds.id",
+            name="fk_commission_ledger_refund_id_refunds",
+            ondelete="RESTRICT",
+        ),
+    )
     entry_type: Mapped[str] = mapped_column(String(32), nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(String)
@@ -575,6 +731,7 @@ class CommissionLedger(Base):
     payment: Mapped[Optional[Payment]] = relationship(
         back_populates="commission_entry",
     )
+    refund: Mapped[Optional[Refund]] = relationship()
 
 
 class PickupVerification(Base):

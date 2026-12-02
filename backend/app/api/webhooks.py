@@ -22,9 +22,12 @@ from app.models import (
     OrderStatusHistory,
     Payment,
     PaymentStatus,
+    Refund,
+    RefundStatus,
     RazorpayWebhookEvent,
     RazorpayWebhookOutcome,
 )
+from app.services.refunds import amount_to_paise, finalize_processed_refund
 
 
 router = APIRouter(tags=["webhooks"])
@@ -32,6 +35,7 @@ router = APIRouter(tags=["webhooks"])
 _EVENT_ID_PATTERN = re.compile(r"evt_[A-Za-z0-9_]{1,124}\Z")
 _EVENT_TYPE_PATTERN = re.compile(r"[a-z][a-z0-9_.]{0,99}\Z")
 _PAYMENT_ID_PATTERN = re.compile(r"pay_[A-Za-z0-9_]{1,124}\Z")
+_REFUND_ID_PATTERN = re.compile(r"rfnd_[A-Za-z0-9_]{1,123}\Z")
 _PROVIDER_ORDER_ID_PATTERN = re.compile(r"order_[A-Za-z0-9_]{1,122}\Z")
 _SIGNATURE_PATTERN = re.compile(r"[a-fA-F0-9]{64}\Z")
 _ORDER_EXPIRY = timedelta(minutes=10)
@@ -40,6 +44,12 @@ _SUPPORTED_EVENTS = {
     "payment.authorized",
     "payment.captured",
     "payment.failed",
+}
+_SUPPORTED_REFUND_EVENTS = {
+    "refund.created",
+    "refund.processed",
+    "refund.failed",
+    "refund.speed_changed",
 }
 
 
@@ -50,6 +60,16 @@ class PaymentEventDetails:
     amount_paise: Optional[int]
     currency: Optional[str]
     payment_status: Optional[str]
+    structurally_valid: bool
+
+
+@dataclass(frozen=True)
+class RefundEventDetails:
+    refund_id: Optional[str]
+    payment_id: Optional[str]
+    amount_paise: Optional[int]
+    currency: Optional[str]
+    refund_status: Optional[str]
     structurally_valid: bool
 
 
@@ -117,6 +137,65 @@ def _payment_event_details(document: dict[str, object]) -> PaymentEventDetails:
             and amount_paise is not None
             and currency_is_valid
             and payment_status is not None
+        ),
+    )
+
+
+def _refund_event_details(document: dict[str, object]) -> RefundEventDetails:
+    payload = document.get("payload")
+    refund_wrapper = payload.get("refund") if isinstance(payload, dict) else None
+    entity = (
+        refund_wrapper.get("entity")
+        if isinstance(refund_wrapper, dict)
+        else None
+    )
+    if not isinstance(entity, dict):
+        return RefundEventDetails(None, None, None, None, None, False)
+
+    raw_refund_id = entity.get("id")
+    refund_id = (
+        raw_refund_id
+        if isinstance(raw_refund_id, str)
+        and _REFUND_ID_PATTERN.fullmatch(raw_refund_id)
+        else None
+    )
+    raw_payment_id = entity.get("payment_id")
+    payment_id = (
+        raw_payment_id
+        if isinstance(raw_payment_id, str)
+        and _PAYMENT_ID_PATTERN.fullmatch(raw_payment_id)
+        else None
+    )
+    raw_amount = entity.get("amount")
+    amount_paise = (
+        raw_amount
+        if type(raw_amount) is int and 0 < raw_amount <= 2**63 - 1
+        else None
+    )
+    raw_currency = entity.get("currency")
+    currency = (
+        raw_currency
+        if isinstance(raw_currency, str) and len(raw_currency) == 3
+        else None
+    )
+    raw_status = entity.get("status")
+    refund_status = (
+        raw_status
+        if isinstance(raw_status, str) and 0 < len(raw_status) <= 32
+        else None
+    )
+    return RefundEventDetails(
+        refund_id=refund_id,
+        payment_id=payment_id,
+        amount_paise=amount_paise,
+        currency=currency,
+        refund_status=refund_status,
+        structurally_valid=(
+            refund_id is not None
+            and payment_id is not None
+            and amount_paise is not None
+            and currency is not None
+            and refund_status is not None
         ),
     )
 
@@ -447,6 +526,181 @@ def _process_payment_event(
     return RazorpayWebhookOutcome.PROCESSED, None
 
 
+def _process_refund_event(
+    db: Session,
+    event: RazorpayWebhookEvent,
+    details: Optional[RefundEventDetails],
+    now: datetime,
+) -> tuple[RazorpayWebhookOutcome, Optional[str]]:
+    if event.event_type == "refund.speed_changed":
+        return RazorpayWebhookOutcome.IGNORED, None
+    if details is None or not details.structurally_valid:
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "invalid_refund_entity",
+        )
+
+    expected_status = {
+        "refund.created": {"created", "pending"},
+        "refund.processed": {"processed"},
+        "refund.failed": {"failed"},
+    }[event.event_type]
+    if details.refund_status not in expected_status:
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "refund_event_status_mismatch",
+        )
+    if details.currency != "INR":
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "provider_currency_mismatch",
+        )
+
+    payment_id = db.scalar(
+        select(Payment.id).where(
+            Payment.provider_payment_id == details.payment_id,
+            Payment.provider == "razorpay",
+        )
+    )
+    if payment_id is None:
+        payment_id = db.scalar(
+            select(Refund.payment_id).where(
+                Refund.provider_refund_id == details.refund_id
+            )
+        )
+    if payment_id is None:
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "refund_attempt_not_found",
+        )
+    order_id = db.scalar(
+        select(Payment.order_id).where(Payment.id == payment_id)
+    )
+    if order_id is None:
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "refund_attempt_not_found",
+        )
+
+    order = db.scalar(select(Order).where(Order.id == order_id).with_for_update())
+    if order is None:
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "order_not_found",
+        )
+    payment = db.scalar(
+        select(Payment).where(Payment.id == payment_id).with_for_update()
+    )
+    refund = db.scalar(
+        select(Refund)
+        .where(Refund.payment_id == payment_id)
+        .with_for_update()
+    )
+    if (
+        payment is None
+        or refund is None
+        or payment.order_id != order.id
+        or refund.order_id != order.id
+        or payment.provider_payment_id != details.payment_id
+    ):
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "refund_attempt_mismatch",
+        )
+
+    event.provider_payment_id = details.payment_id
+    event.provider_refund_id = details.refund_id
+    event.provider_refund_amount_paise = details.amount_paise
+    event.provider_refund_currency = details.currency
+    event.provider_refund_status = details.refund_status
+
+    expected_amount = amount_to_paise(refund.amount)
+    if (
+        expected_amount is None
+        or details.amount_paise != expected_amount
+        or refund.currency != details.currency
+    ):
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "provider_refund_amount_mismatch",
+        )
+    if (
+        refund.provider_refund_id is not None
+        and refund.provider_refund_id != details.refund_id
+    ):
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "provider_refund_id_mismatch",
+        )
+    conflicting_refund = db.scalar(
+        select(Refund.id).where(
+            Refund.provider_refund_id == details.refund_id,
+            Refund.id != refund.id,
+        )
+    )
+    if conflicting_refund is not None:
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "provider_refund_id_conflict",
+        )
+
+    if refund.status == RefundStatus.PROCESSED.value:
+        if event.event_type == "refund.processed":
+            return RazorpayWebhookOutcome.PROCESSED, None
+        return RazorpayWebhookOutcome.IGNORED, "refund_already_processed"
+    if refund.status == RefundStatus.RECONCILIATION_REQUIRED.value:
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "refund_requires_manual_reconciliation",
+        )
+    if (
+        refund.status == RefundStatus.FAILED.value
+        and event.event_type == "refund.created"
+    ):
+        return RazorpayWebhookOutcome.IGNORED, "refund_already_failed"
+    if (
+        order.order_status != OrderStatus.REJECTED.value
+        or payment.status
+        not in {PaymentStatus.SUCCESS.value, PaymentStatus.REFUNDED.value}
+        or order.payment_status
+        not in {PaymentStatus.SUCCESS.value, PaymentStatus.REFUNDED.value}
+    ):
+        refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
+        refund.provider_error_code = "refund_state_mismatch"
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            "refund_state_mismatch",
+        )
+
+    refund.provider_refund_id = details.refund_id
+    refund.provider_status = details.refund_status
+    if event.event_type == "refund.created":
+        return RazorpayWebhookOutcome.PROCESSED, None
+    if event.event_type == "refund.failed":
+        if refund.status == RefundStatus.FAILED.value:
+            return RazorpayWebhookOutcome.PROCESSED, None
+        refund.status = RefundStatus.FAILED.value
+        refund.provider_error_code = "provider_refund_failed"
+        return RazorpayWebhookOutcome.PROCESSED, None
+
+    completed, reason = finalize_processed_refund(
+        db,
+        refund,
+        payment,
+        order,
+        provider_refund_id=details.refund_id,
+        now=now,
+    )
+    if not completed:
+        refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
+        refund.provider_error_code = reason
+        return (
+            RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
+            reason,
+        )
+    return RazorpayWebhookOutcome.PROCESSED, None
+
+
 def _service_unavailable(db: Session) -> None:
     db.rollback()
     raise HTTPException(
@@ -523,19 +777,39 @@ async def receive_razorpay_webhook(
             detail="Webhook event type is invalid.",
         )
 
-    details = (
+    payment_details = (
         _payment_event_details(document)
         if event_type in _SUPPORTED_EVENTS
         else None
     )
+    refund_details = (
+        _refund_event_details(document)
+        if event_type in _SUPPORTED_REFUND_EVENTS
+        else None
+    )
+    details = payment_details or refund_details
     event = RazorpayWebhookEvent(
         event_id=event_id,
         event_type=event_type,
         payload_sha256=hashlib.sha256(raw_body).hexdigest(),
         provider_payment_id=details.payment_id if details else None,
-        provider_order_id=details.order_id if details else None,
-        provider_amount_paise=details.amount_paise if details else None,
-        provider_currency=details.currency if details else None,
+        provider_order_id=(
+            payment_details.order_id if payment_details else None
+        ),
+        provider_amount_paise=(
+            payment_details.amount_paise if payment_details else None
+        ),
+        provider_currency=payment_details.currency if payment_details else None,
+        provider_refund_id=refund_details.refund_id if refund_details else None,
+        provider_refund_amount_paise=(
+            refund_details.amount_paise if refund_details else None
+        ),
+        provider_refund_currency=(
+            refund_details.currency if refund_details else None
+        ),
+        provider_refund_status=(
+            refund_details.refund_status if refund_details else None
+        ),
         outcome=RazorpayWebhookOutcome.RECONCILIATION_REQUIRED.value,
     )
     db.add(event)
@@ -567,7 +841,23 @@ async def receive_razorpay_webhook(
         _service_unavailable(db)
 
     try:
-        outcome, reason = _process_payment_event(db, event, details, _utc_now())
+        now = _utc_now()
+        if event_type in _SUPPORTED_EVENTS:
+            outcome, reason = _process_payment_event(
+                db,
+                event,
+                payment_details,
+                now,
+            )
+        elif event_type in _SUPPORTED_REFUND_EVENTS:
+            outcome, reason = _process_refund_event(
+                db,
+                event,
+                refund_details,
+                now,
+            )
+        else:
+            outcome, reason = RazorpayWebhookOutcome.IGNORED, None
         _set_event_result(event, outcome, reason)
         db.commit()
     except SQLAlchemyError:

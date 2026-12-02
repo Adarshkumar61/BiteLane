@@ -1,6 +1,6 @@
 from collections.abc import Iterator
 from decimal import Decimal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import (
@@ -22,8 +22,12 @@ from app.models import (
     MenuItem,
     Order,
     OrderItem,
+    OrderStatus,
     Payment,
+    PaymentStatus,
     Profile,
+    Refund,
+    RefundStatus,
     Restaurant,
 )
 
@@ -37,6 +41,7 @@ EXPECTED_TABLES = {
     "orders",
     "order_items",
     "payments",
+    "refunds",
     "commission_ledger",
     "pickup_verifications",
     "order_status_history",
@@ -88,6 +93,7 @@ def test_money_columns_use_numeric_and_order_items_keep_snapshots() -> None:
         "orders": ("subtotal", "commission_amount", "restaurant_amount", "total_amount"),
         "order_items": ("unit_price", "line_total"),
         "payments": ("amount",),
+        "refunds": ("amount",),
         "commission_ledger": ("amount",),
     }.items():
         for column_name in column_names:
@@ -354,6 +360,95 @@ def test_database_rejects_negative_amounts_and_nonpositive_quantities(
             amount=Decimal("-0.01"),
         )
     )
+
+
+def _create_refund_parents(
+    db_session: Session,
+) -> tuple[UUID, Restaurant, Order, Payment]:
+    user_id = uuid4()
+    db_session.execute(
+        Base.metadata.tables["auth.users"].insert().values(id=user_id)
+    )
+    profile = Profile(id=user_id, role="admin")
+    restaurant = Restaurant(
+        name="Refund restaurant",
+        slug=f"refund-restaurant-{uuid4().hex}",
+    )
+    db_session.add_all([profile, restaurant])
+    db_session.flush()
+    order = Order(
+        customer_id=user_id,
+        restaurant_id=restaurant.id,
+        order_number=f"REFUND-{uuid4().hex}",
+        subtotal=Decimal("10.00"),
+        commission_amount=Decimal("0.50"),
+        restaurant_amount=Decimal("9.50"),
+        total_amount=Decimal("10.00"),
+        order_status=OrderStatus.REJECTED.value,
+        payment_status=PaymentStatus.SUCCESS.value,
+    )
+    db_session.add(order)
+    db_session.flush()
+    payment = Payment(
+        order_id=order.id,
+        provider_payment_id="pay_refund_model",
+        amount=Decimal("10.00"),
+        idempotency_key="refund-model-payment",
+        status=PaymentStatus.SUCCESS.value,
+    )
+    db_session.add(payment)
+    db_session.commit()
+    return user_id, restaurant, order, payment
+
+
+def test_refund_constraints_and_relationships(db_session: Session) -> None:
+    user_id, _restaurant, order, payment = _create_refund_parents(db_session)
+    refund = Refund(
+        payment_id=payment.id,
+        order_id=order.id,
+        amount=Decimal("10.00"),
+        reason="Rejected order",
+        initiated_by=user_id,
+        provider_idempotency_key="blref_model",
+        status=RefundStatus.PENDING.value,
+    )
+    db_session.add(refund)
+    db_session.commit()
+
+    assert payment.refund is not None
+    assert payment.refund.id == refund.id
+    assert refund.order.id == order.id
+    assert refund.admin.id == user_id
+
+
+def test_refund_rejects_negative_amount(db_session: Session) -> None:
+    user_id, _restaurant, order, payment = _create_refund_parents(db_session)
+    invalid_refund = Refund(
+        payment_id=payment.id,
+        order_id=order.id,
+        amount=Decimal("-0.01"),
+        reason="Negative refund",
+        initiated_by=user_id,
+        provider_idempotency_key="blref_negative",
+    )
+    db_session.add(invalid_refund)
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
+
+
+def test_commission_reversal_requires_refund_link(db_session: Session) -> None:
+    _user_id, restaurant, order, _payment = _create_refund_parents(db_session)
+    unlinked_reversal = CommissionLedger(
+        order_id=order.id,
+        restaurant_id=restaurant.id,
+        entry_type="commission_reversal",
+        amount=Decimal("0.50"),
+    )
+    db_session.add(unlinked_reversal)
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
 
 
 def test_deleting_menu_item_preserves_order_item_snapshot(db_session: Session) -> None:

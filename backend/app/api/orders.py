@@ -73,6 +73,15 @@ class OrderRestaurantResponse(BaseModel):
     slug: str
 
 
+class OrderRefundResponse(BaseModel):
+    status: str
+    amount: Decimal
+    currency: str
+    reason: str
+    created_at: datetime
+    processed_at: Optional[datetime]
+
+
 class OrderResponse(BaseModel):
     id: UUID
     order_number: str
@@ -87,6 +96,7 @@ class OrderResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     items: list[OrderItemSnapshotResponse]
+    refund: Optional[OrderRefundResponse]
 
 
 def _payload_hash(order_request: OrderCreate) -> str:
@@ -120,7 +130,11 @@ def _load_order(
 ) -> Optional[Order]:
     return db.scalar(
         select(Order)
-        .options(selectinload(Order.restaurant), selectinload(Order.items))
+        .options(
+            selectinload(Order.restaurant),
+            selectinload(Order.items),
+            selectinload(Order.refunds),
+        )
         .where(Order.id == order_id, Order.customer_id == customer_id)
     )
 
@@ -132,7 +146,11 @@ def _find_idempotent_order(
 ) -> Optional[Order]:
     return db.scalar(
         select(Order)
-        .options(selectinload(Order.restaurant), selectinload(Order.items))
+        .options(
+            selectinload(Order.restaurant),
+            selectinload(Order.items),
+            selectinload(Order.refunds),
+        )
         .where(
             Order.customer_id == customer_id,
             Order.idempotency_key == idempotency_key,
@@ -141,6 +159,7 @@ def _find_idempotent_order(
 
 
 def _order_response(order: Order) -> OrderResponse:
+    refund = next(iter(order.refunds), None)
     return OrderResponse(
         id=order.id,
         order_number=order.order_number,
@@ -173,6 +192,18 @@ def _order_response(order: Order) -> OrderResponse:
                 ),
             )
         ],
+        refund=(
+            OrderRefundResponse(
+                status=refund.status,
+                amount=refund.amount,
+                currency=refund.currency,
+                reason=refund.reason,
+                created_at=refund.created_at,
+                processed_at=refund.processed_at,
+            )
+            if refund is not None
+            else None
+        ),
     )
 
 
@@ -361,7 +392,11 @@ def list_my_orders(
 ) -> list[OrderResponse]:
     orders = db.scalars(
         select(Order)
-        .options(selectinload(Order.restaurant), selectinload(Order.items))
+        .options(
+            selectinload(Order.restaurant),
+            selectinload(Order.items),
+            selectinload(Order.refunds),
+        )
         .where(Order.customer_id == profile.id)
         .order_by(Order.created_at.desc(), Order.id)
     ).all()

@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import quote
@@ -21,6 +22,10 @@ class RazorpayResourceNotFound(Exception):
     """The requested provider resource does not exist."""
 
 
+class RazorpayRefundMismatch(RazorpayOutcomeUnknown):
+    """The provider returned refund details that do not match the request."""
+
+
 @dataclass(frozen=True)
 class RazorpayOrder:
     id: str
@@ -36,6 +41,20 @@ class RazorpayPayment:
     amount: int
     currency: str
     status: str
+
+
+@dataclass(frozen=True)
+class RazorpayRefund:
+    id: str
+    payment_id: str
+    amount: int
+    currency: str
+    status: str
+
+
+_REFUND_ID_PATTERN = re.compile(r"rfnd_[A-Za-z0-9_]{1,123}\Z")
+_PAYMENT_ID_PATTERN = re.compile(r"pay_[A-Za-z0-9_]{1,124}\Z")
+_REFUND_STATUSES = {"created", "pending", "processed", "failed"}
 
 
 class RazorpayClient:
@@ -138,19 +157,82 @@ class RazorpayClient:
             status=payment_status,
         )
 
+    def create_refund(
+        self,
+        *,
+        payment_id: str,
+        amount_paise: int,
+        idempotency_key: str,
+    ) -> RazorpayRefund:
+        if (
+            _PAYMENT_ID_PATTERN.fullmatch(payment_id) is None
+            or type(amount_paise) is not int
+            or amount_paise <= 0
+            or not idempotency_key
+            or len(idempotency_key) > 128
+        ):
+            raise ValueError("Invalid refund request.")
+        response = self._request(
+            "POST",
+            f"payments/{quote(payment_id, safe='')}/refund",
+            json={"amount": amount_paise, "currency": "INR"},
+            headers={"X-Refund-Idempotency-Key": idempotency_key},
+            creation_request=True,
+            conflict_is_unknown=True,
+        )
+        try:
+            data = response.json()
+        except ValueError as error:
+            raise RazorpayOutcomeUnknown from error
+        if not isinstance(data, dict):
+            raise RazorpayOutcomeUnknown
+
+        refund_id = data.get("id")
+        response_payment_id = data.get("payment_id")
+        amount = data.get("amount")
+        currency = data.get("currency")
+        refund_status = data.get("status")
+        if (
+            not isinstance(refund_id, str)
+            or _REFUND_ID_PATTERN.fullmatch(refund_id) is None
+            or response_payment_id != payment_id
+            or type(amount) is not int
+            or amount != amount_paise
+            or currency != "INR"
+            or not isinstance(refund_status, str)
+            or refund_status not in _REFUND_STATUSES
+        ):
+            raise RazorpayRefundMismatch
+        return RazorpayRefund(
+            id=refund_id,
+            payment_id=response_payment_id,
+            amount=amount,
+            currency=currency,
+            status=refund_status,
+        )
+
     def _request(
         self,
         method: str,
         path: str,
         *,
         json: Optional[dict[str, object]] = None,
+        headers: Optional[dict[str, str]] = None,
         creation_request: bool = False,
+        conflict_is_unknown: bool = False,
     ) -> httpx.Response:
         try:
-            response = self._client.request(method, path, json=json)
+            response = self._client.request(
+                method,
+                path,
+                json=json,
+                headers=headers,
+            )
         except (httpx.TimeoutException, httpx.NetworkError) as error:
             raise RazorpayOutcomeUnknown from error
 
+        if response.status_code == 409 and conflict_is_unknown:
+            raise RazorpayOutcomeUnknown
         if response.status_code == 404:
             raise RazorpayResourceNotFound
         if response.status_code in {408, 429} or response.status_code >= 500:
