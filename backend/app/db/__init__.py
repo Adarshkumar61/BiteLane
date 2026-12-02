@@ -1,1 +1,1 @@
-"""Database session and metadata. Business tables are not part of Phase 1."""
+"""Database engine, sessions, and ORM metadata."""

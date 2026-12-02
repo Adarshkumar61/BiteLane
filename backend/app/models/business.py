@@ -1,0 +1,492 @@
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from enum import Enum
+from typing import Optional
+from uuid import UUID, uuid4
+
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Table,
+    Uuid,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base, TimestampMixin
+
+
+# This reference lets SQLAlchemy and Alembic resolve the Supabase-owned FK.
+_supabase_auth_users = Table(
+    "users",
+    Base.metadata,
+    Column("id", Uuid(as_uuid=True), primary_key=True),
+    schema="auth",
+    info={"external": True},
+)
+
+
+class ProfileRole(str, Enum):
+    CUSTOMER = "customer"
+    ADMIN = "admin"
+
+
+class RestaurantStatus(str, Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    SUSPENDED = "suspended"
+
+
+class RestaurantMemberRole(str, Enum):
+    OWNER = "owner"
+    MANAGER = "manager"
+    STAFF = "staff"
+
+
+class OrderStatus(str, Enum):
+    PENDING_ACCEPTANCE = "pending_acceptance"
+    ACCEPTED = "accepted"
+    PREPARING = "preparing"
+    READY_FOR_PICKUP = "ready_for_pickup"
+    COMPLETED = "completed"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+
+
+class PaymentStatus(str, Enum):
+    PENDING = "pending"
+    SUCCESS = "success"
+    FAILED = "failed"
+    REFUNDED = "refunded"
+
+
+class PaymentProvider(str, Enum):
+    RAZORPAY = "razorpay"
+
+
+class Profile(TimestampMixin, Base):
+    __tablename__ = "profiles"
+    __table_args__ = (
+        CheckConstraint("role IN ('customer', 'admin')", name="ck_profiles_role"),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    full_name: Mapped[Optional[str]] = mapped_column(String(200))
+    phone: Mapped[Optional[str]] = mapped_column(String(32))
+    role: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=ProfileRole.CUSTOMER.value,
+        server_default=ProfileRole.CUSTOMER.value,
+    )
+
+    restaurant_memberships: Mapped[list[RestaurantMember]] = relationship(
+        back_populates="user",
+    )
+    customer_orders: Mapped[list[Order]] = relationship(
+        back_populates="customer",
+        foreign_keys="Order.customer_id",
+    )
+    changed_order_statuses: Mapped[list[OrderStatusHistory]] = relationship(
+        back_populates="changed_by_profile",
+        foreign_keys="OrderStatusHistory.changed_by",
+    )
+
+
+class Restaurant(TimestampMixin, Base):
+    __tablename__ = "restaurants"
+    __table_args__ = (
+        UniqueConstraint("slug", name="uq_restaurants_slug"),
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected', 'suspended')",
+            name="ck_restaurants_status",
+        ),
+        Index("ix_restaurants_status", "status"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    slug: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(String)
+    address: Mapped[Optional[str]] = mapped_column(String)
+    phone: Mapped[Optional[str]] = mapped_column(String(32))
+    logo_url: Mapped[Optional[str]] = mapped_column(String(2048))
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=RestaurantStatus.PENDING.value,
+        server_default=RestaurantStatus.PENDING.value,
+    )
+
+    memberships: Mapped[list[RestaurantMember]] = relationship(
+        back_populates="restaurant",
+    )
+    categories: Mapped[list[MenuCategory]] = relationship(back_populates="restaurant")
+    menu_items: Mapped[list[MenuItem]] = relationship(back_populates="restaurant")
+    orders: Mapped[list[Order]] = relationship(back_populates="restaurant")
+    commission_entries: Mapped[list[CommissionLedger]] = relationship(
+        back_populates="restaurant",
+    )
+
+
+class RestaurantMember(Base):
+    __tablename__ = "restaurant_members"
+    __table_args__ = (
+        UniqueConstraint(
+            "restaurant_id",
+            "user_id",
+            name="uq_restaurant_members_restaurant_user",
+        ),
+        CheckConstraint(
+            "role IN ('owner', 'manager', 'staff')",
+            name="ck_restaurant_members_role",
+        ),
+        Index("ix_restaurant_members_user_id", "user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    role: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=RestaurantMemberRole.STAFF.value,
+        server_default=RestaurantMemberRole.STAFF.value,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    restaurant: Mapped[Restaurant] = relationship(back_populates="memberships")
+    user: Mapped[Profile] = relationship(back_populates="restaurant_memberships")
+
+
+class MenuCategory(TimestampMixin, Base):
+    __tablename__ = "menu_categories"
+    __table_args__ = (
+        CheckConstraint(
+            "display_order >= 0",
+            name="ck_menu_categories_display_order_nonnegative",
+        ),
+        Index("ix_menu_categories_restaurant_order", "restaurant_id", "display_order"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    display_order: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
+
+    restaurant: Mapped[Restaurant] = relationship(back_populates="categories")
+    menu_items: Mapped[list[MenuItem]] = relationship(back_populates="category")
+
+
+class MenuItem(TimestampMixin, Base):
+    __tablename__ = "menu_items"
+    __table_args__ = (
+        CheckConstraint("price >= 0", name="ck_menu_items_price_nonnegative"),
+        Index("ix_menu_items_restaurant_available", "restaurant_id", "is_available"),
+        Index("ix_menu_items_category_id", "category_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    category_id: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("menu_categories.id", ondelete="SET NULL"),
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(String)
+    price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    image_url: Mapped[Optional[str]] = mapped_column(String(2048))
+    is_available: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="true",
+    )
+
+    restaurant: Mapped[Restaurant] = relationship(back_populates="menu_items")
+    category: Mapped[Optional[MenuCategory]] = relationship(back_populates="menu_items")
+    order_items: Mapped[list[OrderItem]] = relationship(back_populates="menu_item")
+
+
+class Order(TimestampMixin, Base):
+    __tablename__ = "orders"
+    __table_args__ = (
+        UniqueConstraint("order_number", name="uq_orders_order_number"),
+        CheckConstraint(
+            "subtotal >= 0 AND commission_amount >= 0 "
+            "AND restaurant_amount >= 0 AND total_amount >= 0",
+            name="ck_orders_amounts_nonnegative",
+        ),
+        CheckConstraint(
+            "order_status IN ('pending_acceptance', 'accepted', 'preparing', "
+            "'ready_for_pickup', 'completed', 'rejected', 'cancelled')",
+            name="ck_orders_order_status",
+        ),
+        CheckConstraint(
+            "payment_status IN ('pending', 'success', 'failed', 'refunded')",
+            name="ck_orders_payment_status",
+        ),
+        Index("ix_orders_customer_created_at", "customer_id", "created_at"),
+        Index(
+            "ix_orders_restaurant_status_created_at",
+            "restaurant_id",
+            "order_status",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    customer_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    order_number: Mapped[str] = mapped_column(String(64), nullable=False)
+    subtotal: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    commission_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    restaurant_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    total_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    order_status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=OrderStatus.PENDING_ACCEPTANCE.value,
+        server_default=OrderStatus.PENDING_ACCEPTANCE.value,
+    )
+    payment_status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=PaymentStatus.PENDING.value,
+        server_default=PaymentStatus.PENDING.value,
+    )
+    special_instructions: Mapped[Optional[str]] = mapped_column(String)
+
+    customer: Mapped[Profile] = relationship(
+        back_populates="customer_orders",
+        foreign_keys=[customer_id],
+    )
+    restaurant: Mapped[Restaurant] = relationship(back_populates="orders")
+    items: Mapped[list[OrderItem]] = relationship(back_populates="order")
+    payments: Mapped[list[Payment]] = relationship(back_populates="order")
+    commission_entries: Mapped[list[CommissionLedger]] = relationship(
+        back_populates="order",
+    )
+    pickup_verification: Mapped[Optional[PickupVerification]] = relationship(
+        back_populates="order",
+        uselist=False,
+    )
+    status_history: Mapped[list[OrderStatusHistory]] = relationship(
+        back_populates="order",
+    )
+
+
+class OrderItem(Base):
+    __tablename__ = "order_items"
+    __table_args__ = (
+        CheckConstraint("unit_price >= 0", name="ck_order_items_unit_price_nonnegative"),
+        CheckConstraint("line_total >= 0", name="ck_order_items_line_total_nonnegative"),
+        CheckConstraint("quantity > 0", name="ck_order_items_quantity_positive"),
+        Index("ix_order_items_menu_item_id", "menu_item_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    order_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    menu_item_id: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("menu_items.id", ondelete="SET NULL"),
+    )
+    item_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    line_total: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+
+    order: Mapped[Order] = relationship(back_populates="items")
+    menu_item: Mapped[Optional[MenuItem]] = relationship(back_populates="order_items")
+
+
+class Payment(TimestampMixin, Base):
+    __tablename__ = "payments"
+    __table_args__ = (
+        CheckConstraint("provider = 'razorpay'", name="ck_payments_provider"),
+        CheckConstraint(
+            "status IN ('pending', 'success', 'failed', 'refunded')",
+            name="ck_payments_status",
+        ),
+        CheckConstraint("amount >= 0", name="ck_payments_amount_nonnegative"),
+        CheckConstraint("currency = 'INR'", name="ck_payments_currency_inr"),
+        UniqueConstraint("provider_order_id", name="uq_payments_provider_order_id"),
+        UniqueConstraint("provider_payment_id", name="uq_payments_provider_payment_id"),
+        UniqueConstraint("idempotency_key", name="uq_payments_idempotency_key"),
+        Index("ix_payments_order_id", "order_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    order_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("orders.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    provider: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=PaymentProvider.RAZORPAY.value,
+        server_default=PaymentProvider.RAZORPAY.value,
+    )
+    provider_order_id: Mapped[Optional[str]] = mapped_column(String(128))
+    provider_payment_id: Mapped[Optional[str]] = mapped_column(String(128))
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        nullable=False,
+        default="INR",
+        server_default="INR",
+    )
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=PaymentStatus.PENDING.value,
+        server_default=PaymentStatus.PENDING.value,
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+
+    order: Mapped[Order] = relationship(back_populates="payments")
+
+
+class CommissionLedger(Base):
+    __tablename__ = "commission_ledger"
+    __table_args__ = (
+        CheckConstraint("amount >= 0", name="ck_commission_ledger_amount_nonnegative"),
+        Index("ix_commission_ledger_order_id", "order_id"),
+        Index("ix_commission_ledger_restaurant_created_at", "restaurant_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    order_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("orders.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    entry_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    order: Mapped[Order] = relationship(back_populates="commission_entries")
+    restaurant: Mapped[Restaurant] = relationship(back_populates="commission_entries")
+
+
+class PickupVerification(Base):
+    __tablename__ = "pickup_verifications"
+    __table_args__ = (
+        UniqueConstraint("order_id", name="uq_pickup_verifications_order_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    order_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("orders.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    code_hash: Mapped[str] = mapped_column(String(256), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    redeemed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    order: Mapped[Order] = relationship(back_populates="pickup_verification")
+
+
+class OrderStatusHistory(Base):
+    __tablename__ = "order_status_history"
+    __table_args__ = (
+        CheckConstraint(
+            "old_status IS NULL OR old_status IN ('pending_acceptance', 'accepted', "
+            "'preparing', 'ready_for_pickup', 'completed', 'rejected', 'cancelled')",
+            name="ck_order_status_history_old_status",
+        ),
+        CheckConstraint(
+            "new_status IN ('pending_acceptance', 'accepted', 'preparing', "
+            "'ready_for_pickup', 'completed', 'rejected', 'cancelled')",
+            name="ck_order_status_history_new_status",
+        ),
+        Index("ix_order_status_history_order_created_at", "order_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    order_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    old_status: Mapped[Optional[str]] = mapped_column(String(32))
+    new_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    changed_by: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="SET NULL"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    order: Mapped[Order] = relationship(back_populates="status_history")
+    changed_by_profile: Mapped[Optional[Profile]] = relationship(
+        back_populates="changed_order_statuses",
+        foreign_keys=[changed_by],
+    )

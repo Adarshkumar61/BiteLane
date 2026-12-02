@@ -2,6 +2,8 @@
 
 Approved technical architecture for implementation. Do not silently change the stack, database, authentication, payments, order workflow, roles, or business model.
 
+The current implementation phase is Phase 2A: the business schema and its initial Alembic migration are defined. The migration is not applied to Supabase until it has been reviewed and explicitly approved.
+
 ## System shape
 
 ```
@@ -57,7 +59,7 @@ backend/
     core/                # Settings, logging
     api/                 # HTTP routers (health in Phase 1)
     db/                  # Engine, session, declarative base
-    models/              # ORM models (empty in Phase 1)
+    models/              # SQLAlchemy business models
   alembic/               # Migrations
   tests/
 ```
@@ -100,18 +102,18 @@ Phase 1 starts without production credentials. The landing page and `GET /health
 - Supabase Storage holds uploaded assets in later phases.
 - Supabase Realtime may push live updates in later phases; PostgreSQL remains authoritative.
 
-Phase 1 does not create business tables.
+Profiles reference Supabase Auth's `auth.users(id)`; the application does not create a second credential store. FastAPI remains responsible for authorization and business rules. The schema provides relational constraints and is compatible with later Row Level Security policies, but RLS does not replace authorization in FastAPI or make a privileged database connection safe for direct client access.
 
 ## Payments
 
 Razorpay is the payment provider. Razorpay Route is the approved marketplace settlement approach, pending provider eligibility and account approval.
 
-The backend will own order payment, refund, commission, and settlement flows in later phases. The frontend will never process payments with secret keys and will never fake a successful charge.
+The Phase 2A schema includes payment records, commission ledger entries, and order status history. Payment processing, refunds, and settlement flows are not implemented yet. The frontend will never process payments with secret keys and will never fake a successful charge.
 
 ## Observability
 
 The API uses structured application logging configured at process start. `GET /health` is a liveness check and does not imply database connectivity.
 
-## What Phase 1 deliberately does not include
+## Phase 2A boundaries
 
-Auth flows, role dashboards, business schema, cart, checkout, orders, payments, commissions, settlements, and refunds.
+This phase defines database models and one migration for profiles, restaurants, memberships, menus, orders, payments, commissions, pickup verifications, and order status history. It does not implement authentication endpoints, authorization flows, frontend features, cart, checkout, payment processing, settlements, or refunds.

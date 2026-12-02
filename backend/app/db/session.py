@@ -32,7 +32,7 @@ def get_engine() -> Engine:
 
 
 def get_db() -> Generator[Session, None, None]:
-    """FastAPI dependency for a request-scoped session. Unused until business tables exist."""
+    """FastAPI dependency for a request-scoped database session."""
     if _SessionLocal is None:
         get_engine()
     assert _SessionLocal is not None

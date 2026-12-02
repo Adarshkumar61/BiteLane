@@ -69,7 +69,7 @@ pytest
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Leave it empty until Supabase PostgreSQL is provisioned. Alembic is configured but has no business migrations in Phase 1. Do not run migrations against production without approved schema.
+Leave it empty until Supabase PostgreSQL is provisioned. Phase 2A adds `0001_phase_2a_database_schema`, but it is intentionally unapplied pending schema review and explicit approval. Do not run migrations against Supabase yet.
 
 ```powershell
 cd backend
@@ -77,7 +77,7 @@ cd backend
 alembic current
 ```
 
-That command requires a real `DATABASE_URL`.
+That command requires a real `DATABASE_URL`. Run local backend tests without production credentials using `pytest`.
 
 ## CORS
 
@@ -91,6 +91,6 @@ http://localhost:5173,http://127.0.0.1:5173
 
 Do not put `SUPABASE_SERVICE_ROLE_KEY`, `RAZORPAY_KEY_SECRET`, or `RAZORPAY_WEBHOOK_SECRET` in any `VITE_` variable or frontend source file.
 
-## Phase 1 limits
+## Phase 2A limits
 
-Do not implement authentication, dashboards, business tables, cart, checkout, orders, or payments until the project owner approves the next phase.
+The initial business schema is implemented, but do not implement authentication endpoints, frontend features, payment processing, settlements, or refunds until the next phase is approved. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.

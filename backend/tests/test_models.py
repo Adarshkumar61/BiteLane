@@ -1,0 +1,261 @@
+from collections.abc import Iterator
+from decimal import Decimal
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import (
+    DateTime,
+    Numeric,
+    Uuid,
+    UniqueConstraint,
+    create_engine,
+    event,
+    inspect,
+)
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, configure_mappers
+
+from app.db.base import Base
+from app.models import (
+    CommissionLedger,
+    MenuItem,
+    Order,
+    OrderItem,
+    Payment,
+    Profile,
+    Restaurant,
+)
+
+
+EXPECTED_TABLES = {
+    "profiles",
+    "restaurants",
+    "restaurant_members",
+    "menu_categories",
+    "menu_items",
+    "orders",
+    "order_items",
+    "payments",
+    "commission_ledger",
+    "pickup_verifications",
+    "order_status_history",
+}
+
+
+@pytest.fixture
+def db_session() -> Iterator[Session]:
+    engine = create_engine("sqlite://")
+
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, _record) -> None:
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    connection = engine.connect().execution_options(schema_translate_map={"auth": None})
+    Base.metadata.create_all(connection)
+    session = Session(bind=connection)
+    try:
+        yield session
+    finally:
+        session.close()
+        connection.close()
+        engine.dispose()
+
+
+def test_all_phase_2a_tables_are_registered() -> None:
+    application_tables = {
+        table.name for table in Base.metadata.tables.values() if table.schema is None
+    }
+    assert application_tables == EXPECTED_TABLES
+
+
+def test_primary_keys_and_timestamps_use_uuid_and_timezone() -> None:
+    for table in Base.metadata.tables.values():
+        assert isinstance(table.c.id.type, Uuid)
+
+    for table in Base.metadata.tables.values():
+        for column in table.columns:
+            if isinstance(column.type, DateTime):
+                assert column.type.timezone is True
+
+
+def test_money_columns_use_numeric_and_order_items_keep_snapshots() -> None:
+    for table_name, column_names in {
+        "menu_items": ("price",),
+        "orders": ("subtotal", "commission_amount", "restaurant_amount", "total_amount"),
+        "order_items": ("unit_price", "line_total"),
+        "payments": ("amount",),
+        "commission_ledger": ("amount",),
+    }.items():
+        for column_name in column_names:
+            assert isinstance(Base.metadata.tables[table_name].c[column_name].type, Numeric)
+
+    item = OrderItem(
+        item_name="Snapshot name",
+        unit_price=Decimal("12.35"),
+        quantity=2,
+        line_total=Decimal("24.70"),
+    )
+    assert item.unit_price == Decimal("12.35")
+    assert item.line_total == Decimal("24.70")
+    assert Base.metadata.tables["order_items"].c.menu_item_id.nullable is True
+    menu_item_fk = next(
+        foreign_key
+        for foreign_key in Base.metadata.tables["order_items"].foreign_keys
+        if foreign_key.parent.name == "menu_item_id"
+    )
+    assert menu_item_fk.ondelete == "SET NULL"
+
+
+def test_schema_constraints_and_relationships_are_configured() -> None:
+    constraints = {
+        constraint.name: str(constraint.sqltext)
+        for table in Base.metadata.tables.values()
+        for constraint in table.constraints
+        if constraint.name and hasattr(constraint, "sqltext")
+    }
+    assert "price >= 0" in constraints["ck_menu_items_price_nonnegative"]
+    assert "quantity > 0" in constraints["ck_order_items_quantity_positive"]
+    assert "amount >= 0" in constraints["ck_payments_amount_nonnegative"]
+
+    configure_mappers()
+    assert "items" in inspect(Order).relationships
+    assert "restaurant" in inspect(MenuItem).relationships
+    assert "payments" in inspect(Order).relationships
+
+
+def test_supabase_profile_reference_and_uniqueness_constraints() -> None:
+    profile_fk = next(iter(Base.metadata.tables["profiles"].foreign_keys))
+    assert profile_fk.target_fullname == "auth.users.id"
+    assert profile_fk.ondelete == "CASCADE"
+
+    unique_constraints = {
+        constraint.name
+        for table in Base.metadata.tables.values()
+        for constraint in table.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+    assert "uq_restaurants_slug" in unique_constraints
+    assert "uq_restaurant_members_restaurant_user" in unique_constraints
+    assert "uq_orders_order_number" in unique_constraints
+    assert "uq_payments_idempotency_key" in unique_constraints
+
+
+def test_database_rejects_negative_amounts_and_nonpositive_quantities(
+    db_session: Session,
+) -> None:
+    user_id = uuid4()
+    auth_users = Base.metadata.tables["auth.users"]
+    db_session.execute(auth_users.insert().values(id=user_id))
+    profile = Profile(id=user_id)
+    restaurant = Restaurant(name="Test restaurant", slug="test-restaurant")
+    db_session.add_all([profile, restaurant])
+    db_session.commit()
+    profile_id = profile.id
+    restaurant_id = restaurant.id
+
+    order = Order(
+        customer_id=profile_id,
+        restaurant_id=restaurant_id,
+        order_number="TEST-001",
+        subtotal=Decimal("10.00"),
+        commission_amount=Decimal("1.00"),
+        restaurant_amount=Decimal("9.00"),
+        total_amount=Decimal("10.00"),
+    )
+    db_session.add(order)
+    db_session.commit()
+    order_id = order.id
+
+    def assert_rejected(record: Base) -> None:
+        db_session.add(record)
+        with pytest.raises(IntegrityError):
+            db_session.commit()
+        db_session.rollback()
+
+    assert_rejected(
+        MenuItem(
+            restaurant_id=restaurant.id,
+            name="Invalid price",
+            price=Decimal("-0.01"),
+        )
+    )
+    assert_rejected(
+        Order(
+            customer_id=profile_id,
+            restaurant_id=restaurant_id,
+            order_number="TEST-NEGATIVE",
+            subtotal=Decimal("-1.00"),
+            commission_amount=Decimal("0.00"),
+            restaurant_amount=Decimal("0.00"),
+            total_amount=Decimal("0.00"),
+        )
+    )
+    assert_rejected(
+        OrderItem(
+            order_id=order_id,
+            item_name="Invalid quantity",
+            unit_price=Decimal("5.00"),
+            quantity=0,
+            line_total=Decimal("0.00"),
+        )
+    )
+    assert_rejected(
+        Payment(
+            order_id=order_id,
+            amount=Decimal("-0.01"),
+            idempotency_key="negative-payment",
+        )
+    )
+    assert_rejected(
+        CommissionLedger(
+            order_id=order_id,
+            restaurant_id=restaurant_id,
+            entry_type="commission",
+            amount=Decimal("-0.01"),
+        )
+    )
+
+
+def test_deleting_menu_item_preserves_order_item_snapshot(db_session: Session) -> None:
+    user_id = uuid4()
+    db_session.execute(
+        Base.metadata.tables["auth.users"].insert().values(id=user_id)
+    )
+    profile = Profile(id=user_id)
+    restaurant = Restaurant(name="Test restaurant", slug="snapshot-restaurant")
+    db_session.add_all([profile, restaurant])
+    db_session.flush()
+    menu_item = MenuItem(
+        restaurant_id=restaurant.id,
+        name="Original name",
+        price=Decimal("12.35"),
+    )
+    order = Order(
+        customer=profile,
+        restaurant=restaurant,
+        order_number="TEST-002",
+        subtotal=Decimal("24.70"),
+        commission_amount=Decimal("2.47"),
+        restaurant_amount=Decimal("22.23"),
+        total_amount=Decimal("24.70"),
+    )
+    order_item = OrderItem(
+        order=order,
+        menu_item=menu_item,
+        item_name="Original name",
+        unit_price=Decimal("12.35"),
+        quantity=2,
+        line_total=Decimal("24.70"),
+    )
+    db_session.add(order_item)
+    db_session.commit()
+
+    db_session.delete(menu_item)
+    db_session.commit()
+    db_session.refresh(order_item)
+
+    assert order_item.menu_item_id is None
+    assert order_item.item_name == "Original name"
+    assert order_item.unit_price == Decimal("12.35")

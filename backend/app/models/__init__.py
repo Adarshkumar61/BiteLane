@@ -1,1 +1,41 @@
-"""ORM models. Phase 1 intentionally has no business tables."""
+"""ORM models used by the application and Alembic."""
+
+from app.models.business import (
+    CommissionLedger,
+    MenuCategory,
+    MenuItem,
+    Order,
+    OrderItem,
+    OrderStatus,
+    OrderStatusHistory,
+    Payment,
+    PaymentProvider,
+    PaymentStatus,
+    PickupVerification,
+    Profile,
+    ProfileRole,
+    Restaurant,
+    RestaurantMember,
+    RestaurantMemberRole,
+    RestaurantStatus,
+)
+
+__all__ = [
+    "CommissionLedger",
+    "MenuCategory",
+    "MenuItem",
+    "Order",
+    "OrderItem",
+    "OrderStatus",
+    "OrderStatusHistory",
+    "Payment",
+    "PaymentProvider",
+    "PaymentStatus",
+    "PickupVerification",
+    "Profile",
+    "ProfileRole",
+    "Restaurant",
+    "RestaurantMember",
+    "RestaurantMemberRole",
+    "RestaurantStatus",
+]
