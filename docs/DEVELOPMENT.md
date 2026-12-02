@@ -83,6 +83,34 @@ Phase 3A provides these FastAPI endpoints:
 
 The browser sends the current Supabase access token as a Bearer token. Configure `VITE_API_BASE_URL` to the FastAPI origin (local default: `http://localhost:8000`). Authorization is enforced by FastAPI using profiles and restaurant memberships; frontend route guards are not a security boundary. The application endpoint assigns pending status and owner membership on the server and commits them atomically. No endpoint allows clients to select an owner, role, or status.
 
+## Restaurant operations and menu management
+
+Phase 3B adds these authenticated FastAPI endpoints:
+
+- `GET /restaurants/mine` — list only the current user's restaurant memberships and roles, including non-approved applications.
+- `GET /restaurants/{restaurant_id}` and `PATCH /restaurants/{restaurant_id}` — read/update an approved restaurant profile.
+- `GET|POST /restaurants/{restaurant_id}/menu/categories`
+- `PATCH|DELETE /restaurants/{restaurant_id}/menu/categories/{category_id}`
+- `GET|POST /restaurants/{restaurant_id}/menu/items`
+- `PATCH|DELETE /restaurants/{restaurant_id}/menu/items/{item_id}`
+- `PATCH /restaurants/{restaurant_id}/menu/items/{item_id}/availability`
+
+Set `VITE_API_BASE_URL` to the local FastAPI origin when running the frontend. The existing API helper obtains the current Supabase access token from the SDK and sends it as a Bearer token; do not copy tokens into local storage or add service-role credentials to frontend configuration.
+
+Every operational request validates the authenticated profile's membership for the requested restaurant and requires approved status. Owner permissions include all allowed profile fields and full category/item management. Managers may edit description, address, and phone and fully manage categories/items, but may not change restaurant name or slug. Staff may view the profile and management menu and change item availability only. Customers and admins have no implicit access without explicit membership. Phase 3A application status remains accessible for owners of pending, rejected, or suspended restaurants.
+
+Category and item operations are scoped by restaurant ID and resource ID. Category IDs must belong to that restaurant. Deleting a category with menu items returns HTTP 409; use category deactivation or first reassign/uncategorize its items. Menu-item deletion preserves historical order snapshots. The existing schema supports these features, so Phase 3B creates no migration.
+
+Run the backend and frontend checks locally:
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m pytest
+cd ..\frontend
+npm run lint
+npm run build
+```
+
 ### Provisioning the first admin
 
 Create and verify the intended user through Supabase Auth. An authorized database operator must independently verify that user's Auth UUID and corresponding `public.profiles` row, then perform a controlled, auditable role update in the restricted Supabase SQL Editor. For example:
@@ -127,4 +155,4 @@ Do not put `SUPABASE_SERVICE_ROLE_KEY`, `RAZORPAY_KEY_SECRET`, or `RAZORPAY_WEBH
 
 ## Phase 3A limits
 
-Restaurant application submission, owner status viewing, and admin approval/rejection are implemented. Customer restaurant discovery, menu CRUD, restaurant dashboards, orders, cart, checkout, payments, settlements, refunds, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.
+Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, and menu management are implemented. Customer restaurant discovery, orders, cart, checkout, payments, settlements, refunds, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.

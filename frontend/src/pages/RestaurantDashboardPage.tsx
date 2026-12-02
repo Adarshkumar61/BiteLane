@@ -1,0 +1,74 @@
+import { Link } from 'react-router-dom'
+import { AppShell } from '@/components/layout/AppShell'
+import { buttonClassName } from '@/components/ui/Button'
+import { Container } from '@/components/ui/Container'
+import { useQuery } from '@tanstack/react-query'
+import { fetchMyRestaurants } from '@/lib/api'
+
+export function RestaurantDashboardPage() {
+  const restaurantsQuery = useQuery({
+    queryKey: ['restaurants', 'mine'],
+    queryFn: fetchMyRestaurants,
+  })
+
+  return (
+    <AppShell>
+      <Container className="max-w-4xl py-16">
+        <h1 className="font-display text-3xl font-semibold">Your restaurants</h1>
+        <p className="mt-2 text-ink-muted">
+          Select an approved restaurant to manage its profile and menu.
+        </p>
+        {restaurantsQuery.isPending ? (
+          <p className="mt-8 text-ink-muted" role="status">Loading restaurants…</p>
+        ) : restaurantsQuery.isError ? (
+          <p className="mt-8 text-sm text-red-700" role="alert">
+            {restaurantsQuery.error.message}
+          </p>
+        ) : restaurantsQuery.data.length === 0 ? (
+          <section className="mt-8 rounded-2xl border border-line bg-card p-6">
+            <p className="text-ink-muted">
+              You do not have a restaurant membership yet.
+            </p>
+            <Link
+              className={buttonClassName('primary', 'mt-5')}
+              to="/restaurants/apply"
+            >
+              Apply to register a restaurant
+            </Link>
+          </section>
+        ) : (
+          <ul className="mt-8 space-y-4">
+            {restaurantsQuery.data.map((restaurant) => (
+              <li
+                className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-line bg-card p-6"
+                key={restaurant.id}
+              >
+                <div>
+                  <h2 className="font-display text-xl font-semibold">{restaurant.name}</h2>
+                  <p className="mt-1 text-sm text-ink-muted">
+                    Role: <span className="capitalize">{restaurant.role}</span>
+                    {' · '}
+                    Status: <span className="capitalize">{restaurant.status}</span>
+                  </p>
+                  {restaurant.status !== 'approved' ? (
+                    <p className="mt-2 text-sm text-ink-muted">
+                      Restaurant operations are unavailable until approval.
+                    </p>
+                  ) : null}
+                </div>
+                {restaurant.status === 'approved' ? (
+                  <Link
+                    className={buttonClassName('primary')}
+                    to={`/restaurants/${encodeURIComponent(restaurant.id)}`}
+                  >
+                    Manage restaurant
+                  </Link>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Container>
+    </AppShell>
+  )
+}

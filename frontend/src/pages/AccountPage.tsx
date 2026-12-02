@@ -130,6 +130,14 @@ export function AccountPage() {
             Review restaurant applications
           </Link>
         ) : null}
+        {currentAccount?.profile ? (
+          <Link
+            className="mt-5 inline-block rounded-full border border-line px-4 py-2 text-sm font-semibold"
+            to="/restaurants"
+          >
+            Restaurant management
+          </Link>
+        ) : null}
         {error ? <p className="mt-4 text-sm text-red-700" role="alert">{error}</p> : null}
         <Button className="mt-6" disabled={submitting} onClick={() => void handleSignOut()}>
           {submitting ? 'Signing out…' : 'Sign out'}

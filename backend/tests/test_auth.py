@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable
 from uuid import UUID, uuid4
@@ -18,6 +19,8 @@ from app.api.admin_restaurant_applications import (
 )
 from app.api.auth import router as auth_router
 from app.api.restaurant_applications import router as restaurant_applications_router
+from app.api.restaurant_menu import router as restaurant_menu_router
+from app.api.restaurants import router as restaurants_router
 from app.auth import dependencies
 from app.auth.dependencies import (
     get_admin_profile,
@@ -29,6 +32,10 @@ from app.auth.dependencies import (
 from app.core.config import Settings
 from app.db.base import Base
 from app.models import (
+    MenuCategory,
+    MenuItem,
+    Order,
+    OrderItem,
     Profile,
     Restaurant,
     RestaurantMember,
@@ -142,6 +149,8 @@ def create_test_app() -> FastAPI:
 
     app = FastAPI()
     app.include_router(auth_router)
+    app.include_router(restaurants_router)
+    app.include_router(restaurant_menu_router)
     app.include_router(restaurant_applications_router)
     app.include_router(admin_restaurant_applications_router)
     app.include_router(test_router)
@@ -169,6 +178,28 @@ def add_profile(db_session: Session, user_id: UUID, role: str = "customer") -> P
     db_session.add(profile)
     db_session.commit()
     return profile
+
+
+def add_restaurant_member(
+    db_session: Session,
+    user_id: UUID,
+    *,
+    role: str = RestaurantMemberRole.OWNER.value,
+    restaurant_status: str = RestaurantStatus.APPROVED.value,
+) -> Restaurant:
+    restaurant = Restaurant(
+        name="Operations Cafe",
+        slug=f"operations-{uuid4().hex}",
+        status=restaurant_status,
+    )
+    membership = RestaurantMember(
+        restaurant=restaurant,
+        user_id=user_id,
+        role=role,
+    )
+    db_session.add_all([restaurant, membership])
+    db_session.commit()
+    return restaurant
 
 
 def bearer(token: str) -> dict[str, str]:
@@ -709,3 +740,672 @@ def test_admin_decision_for_missing_application_returns_not_found(
     )
 
     assert response.status_code == 404
+
+
+def test_restaurant_membership_listing_is_private_and_supports_multiple(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    another_user_id = uuid4()
+    add_profile(db_session, user_id)
+    add_profile(db_session, another_user_id)
+    first = add_restaurant_member(db_session, user_id)
+    second = add_restaurant_member(
+        db_session,
+        user_id,
+        role=RestaurantMemberRole.MANAGER.value,
+        restaurant_status=RestaurantStatus.PENDING.value,
+    )
+    add_restaurant_member(db_session, another_user_id)
+
+    response = client.get(
+        "/restaurants/mine",
+        headers=bearer(token_factory(user_id)),
+    )
+
+    assert response.status_code == 200
+    results = response.json()
+    assert {item["id"] for item in results} == {str(first.id), str(second.id)}
+    assert {item["role"] for item in results} == {"owner", "manager"}
+    assert {item["status"] for item in results} == {"approved", "pending"}
+
+
+def test_restaurant_management_requires_authentication(
+    client: TestClient,
+) -> None:
+    response = client.get("/restaurants/mine")
+
+    assert response.status_code == 401
+
+
+def test_customer_and_admin_without_membership_cannot_read_restaurant(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    customer_id = uuid4()
+    admin_id = uuid4()
+    add_profile(db_session, customer_id)
+    add_profile(db_session, admin_id, role="admin")
+    restaurant = add_restaurant_member(db_session, customer_id)
+    db_session.delete(
+        db_session.scalar(
+            select(RestaurantMember).where(
+                RestaurantMember.restaurant_id == restaurant.id,
+            )
+        )
+    )
+    db_session.commit()
+
+    for user_id in (customer_id, admin_id):
+        response = client.get(
+            f"/restaurants/{restaurant.id}",
+            headers=bearer(token_factory(user_id)),
+        )
+        assert response.status_code == 404
+
+
+def test_member_can_read_own_approved_restaurant_profile(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant = add_restaurant_member(db_session, user_id)
+
+    response = client.get(
+        f"/restaurants/{restaurant.id}",
+        headers=bearer(token_factory(user_id)),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(restaurant.id)
+    assert response.json()["status"] == RestaurantStatus.APPROVED.value
+
+
+def test_member_cannot_access_another_restaurants_resources(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    owner_id = uuid4()
+    another_owner_id = uuid4()
+    add_profile(db_session, owner_id)
+    add_profile(db_session, another_owner_id)
+    own_restaurant = add_restaurant_member(db_session, owner_id)
+    other_restaurant = add_restaurant_member(db_session, another_owner_id)
+    category = MenuCategory(restaurant_id=other_restaurant.id, name="Private")
+    item = MenuItem(
+        restaurant_id=other_restaurant.id,
+        name="Private item",
+        price=Decimal("5.00"),
+    )
+    db_session.add_all([category, item])
+    db_session.commit()
+
+    headers = bearer(token_factory(owner_id))
+    profile_response = client.get(
+        f"/restaurants/{other_restaurant.id}",
+        headers=headers,
+    )
+    category_response = client.patch(
+        f"/restaurants/{own_restaurant.id}/menu/categories/{category.id}",
+        headers=headers,
+        json={"name": "Changed"},
+    )
+    item_response = client.delete(
+        f"/restaurants/{own_restaurant.id}/menu/items/{item.id}",
+        headers=headers,
+    )
+
+    assert profile_response.status_code == 404
+    assert category_response.status_code == 404
+    assert item_response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "restaurant_status",
+    [
+        RestaurantStatus.PENDING.value,
+        RestaurantStatus.REJECTED.value,
+        RestaurantStatus.SUSPENDED.value,
+    ],
+)
+def test_non_approved_restaurants_are_blocked_but_owner_status_remains_visible(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    restaurant_status: str,
+) -> None:
+    owner_id = uuid4()
+    add_profile(db_session, owner_id)
+    restaurant = add_restaurant_member(
+        db_session,
+        owner_id,
+        restaurant_status=restaurant_status,
+    )
+    headers = bearer(token_factory(owner_id))
+
+    profile_response = client.get(
+        f"/restaurants/{restaurant.id}",
+        headers=headers,
+    )
+    menu_response = client.get(
+        f"/restaurants/{restaurant.id}/menu/items",
+        headers=headers,
+    )
+    application_response = client.get(
+        "/restaurant-applications/mine",
+        headers=headers,
+    )
+
+    assert profile_response.status_code == 403
+    assert menu_response.status_code == 403
+    assert application_response.status_code == 200
+    assert application_response.json()[0]["status"] == restaurant_status
+
+
+def test_owner_can_update_name_without_changing_slug(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    owner_id = uuid4()
+    add_profile(db_session, owner_id)
+    restaurant = add_restaurant_member(db_session, owner_id)
+    original_slug = restaurant.slug
+
+    response = client.patch(
+        f"/restaurants/{restaurant.id}",
+        headers=bearer(token_factory(owner_id)),
+        json={"name": "Renamed Cafe", "description": "Updated description"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["name"] == "Renamed Cafe"
+    assert response.json()["slug"] == original_slug
+
+
+def test_profile_and_category_inputs_reject_protected_or_invalid_fields(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    owner_id = uuid4()
+    add_profile(db_session, owner_id)
+    restaurant = add_restaurant_member(db_session, owner_id)
+    headers = bearer(token_factory(owner_id))
+
+    protected_profile = client.patch(
+        f"/restaurants/{restaurant.id}",
+        headers=headers,
+        json={"status": "suspended"},
+    )
+    empty_category = client.post(
+        f"/restaurants/{restaurant.id}/menu/categories",
+        headers=headers,
+        json={"name": " "},
+    )
+    negative_order = client.post(
+        f"/restaurants/{restaurant.id}/menu/categories",
+        headers=headers,
+        json={"name": "Invalid order", "display_order": -1},
+    )
+    assigned_restaurant = client.post(
+        f"/restaurants/{restaurant.id}/menu/categories",
+        headers=headers,
+        json={"name": "Mass assignment", "restaurant_id": str(uuid4())},
+    )
+
+    assert protected_profile.status_code == 422
+    assert empty_category.status_code == 422
+    assert negative_order.status_code == 422
+    assert assigned_restaurant.status_code == 422
+
+
+def test_manager_can_edit_permitted_profile_fields_but_not_name_or_slug(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    manager_id = uuid4()
+    add_profile(db_session, manager_id)
+    restaurant = add_restaurant_member(
+        db_session,
+        manager_id,
+        role=RestaurantMemberRole.MANAGER.value,
+    )
+    headers = bearer(token_factory(manager_id))
+
+    permitted_response = client.patch(
+        f"/restaurants/{restaurant.id}",
+        headers=headers,
+        json={"description": "Updated", "address": "New address", "phone": "123"},
+    )
+    name_response = client.patch(
+        f"/restaurants/{restaurant.id}",
+        headers=headers,
+        json={"name": "Not allowed"},
+    )
+    slug_response = client.patch(
+        f"/restaurants/{restaurant.id}",
+        headers=headers,
+        json={"slug": "not-allowed"},
+    )
+
+    assert permitted_response.status_code == 200
+    assert name_response.status_code == 403
+    assert slug_response.status_code == 422
+    assert restaurant.name == "Operations Cafe"
+
+
+def test_staff_cannot_edit_restaurant_profile(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    staff_id = uuid4()
+    add_profile(db_session, staff_id)
+    restaurant = add_restaurant_member(
+        db_session,
+        staff_id,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+
+    response = client.patch(
+        f"/restaurants/{restaurant.id}",
+        headers=bearer(token_factory(staff_id)),
+        json={"description": "Not allowed"},
+    )
+
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "role",
+    [RestaurantMemberRole.OWNER.value, RestaurantMemberRole.MANAGER.value],
+)
+def test_owner_and_manager_can_manage_categories_and_items(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    role: str,
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant = add_restaurant_member(db_session, user_id, role=role)
+    headers = bearer(token_factory(user_id))
+
+    category_response = client.post(
+        f"/restaurants/{restaurant.id}/menu/categories",
+        headers=headers,
+        json={"name": "Lunch", "display_order": 1},
+    )
+    assert category_response.status_code == 201
+    category_id = category_response.json()["id"]
+    category_update = client.patch(
+        f"/restaurants/{restaurant.id}/menu/categories/{category_id}",
+        headers=headers,
+        json={"name": "Lunch menu"},
+    )
+    item_response = client.post(
+        f"/restaurants/{restaurant.id}/menu/items",
+        headers=headers,
+        json={
+            "name": "Rice bowl",
+            "price": "12.50",
+            "category_id": category_id,
+        },
+    )
+    item_id = item_response.json()["id"]
+    item_update = client.patch(
+        f"/restaurants/{restaurant.id}/menu/items/{item_id}",
+        headers=headers,
+        json={"name": "Updated bowl"},
+    )
+    item_delete = client.delete(
+        f"/restaurants/{restaurant.id}/menu/items/{item_id}",
+        headers=headers,
+    )
+    category_delete = client.delete(
+        f"/restaurants/{restaurant.id}/menu/categories/{category_id}",
+        headers=headers,
+    )
+
+    assert item_response.status_code == 201
+    assert category_update.status_code == 200
+    assert item_update.status_code == 200
+    assert item_delete.status_code == 204
+    assert category_delete.status_code == 204
+
+
+def test_category_crud_deactivation_and_delete_conflict(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    owner_id = uuid4()
+    add_profile(db_session, owner_id)
+    restaurant = add_restaurant_member(db_session, owner_id)
+    headers = bearer(token_factory(owner_id))
+    base = f"/restaurants/{restaurant.id}/menu/categories"
+
+    create_response = client.post(
+        base,
+        headers=headers,
+        json={"name": "Breakfast"},
+    )
+    category_id = create_response.json()["id"]
+    update_response = client.patch(
+        f"{base}/{category_id}",
+        headers=headers,
+        json={"name": "Morning", "display_order": 2},
+    )
+    item_response = client.post(
+        f"/restaurants/{restaurant.id}/menu/items",
+        headers=headers,
+        json={"name": "Toast", "price": "3.00", "category_id": category_id},
+    )
+    inactive_response = client.patch(
+        f"{base}/{category_id}",
+        headers=headers,
+        json={"is_active": False},
+    )
+    listed_response = client.get(base, headers=headers)
+    delete_referenced_response = client.delete(
+        f"{base}/{category_id}",
+        headers=headers,
+    )
+    reactivated_response = client.patch(
+        f"{base}/{category_id}",
+        headers=headers,
+        json={"is_active": True},
+    )
+
+    assert create_response.status_code == 201
+    assert update_response.status_code == 200
+    assert update_response.json()["name"] == "Morning"
+    assert item_response.status_code == 201
+    assert inactive_response.status_code == 200
+    assert any(not item["is_active"] for item in listed_response.json())
+    assert delete_referenced_response.status_code == 409
+    assert reactivated_response.status_code == 200, reactivated_response.text
+    category_after_conflict = db_session.get(MenuCategory, UUID(category_id))
+    menu_item_after_conflict = db_session.get(
+        MenuItem,
+        UUID(item_response.json()["id"]),
+    )
+    assert category_after_conflict is not None
+    assert menu_item_after_conflict is not None
+    assert menu_item_after_conflict.category_id == UUID(category_id)
+
+    empty_category = client.post(
+        base,
+        headers=headers,
+        json={"name": "Empty"},
+    ).json()
+    empty_delete_response = client.delete(
+        f"{base}/{empty_category['id']}",
+        headers=headers,
+    )
+    assert empty_delete_response.status_code == 204
+
+
+def test_staff_can_list_categories_but_cannot_manage_them(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    staff_id = uuid4()
+    add_profile(db_session, staff_id)
+    restaurant = add_restaurant_member(
+        db_session,
+        staff_id,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+    category = MenuCategory(restaurant_id=restaurant.id, name="Meals")
+    db_session.add(category)
+    db_session.commit()
+    headers = bearer(token_factory(staff_id))
+    base = f"/restaurants/{restaurant.id}/menu/categories"
+
+    listing = client.get(base, headers=headers)
+    creating = client.post(base, headers=headers, json={"name": "No"})
+    updating = client.patch(
+        f"{base}/{category.id}",
+        headers=headers,
+        json={"name": "No"},
+    )
+    deleting = client.delete(f"{base}/{category.id}", headers=headers)
+
+    assert listing.status_code == 200
+    assert creating.status_code == 403
+    assert updating.status_code == 403
+    assert deleting.status_code == 403
+
+
+def test_menu_item_crud_nullable_category_and_order_snapshot(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    owner_id = uuid4()
+    add_profile(db_session, owner_id)
+    restaurant = add_restaurant_member(db_session, owner_id)
+    headers = bearer(token_factory(owner_id))
+    base = f"/restaurants/{restaurant.id}/menu/items"
+
+    create_response = client.post(
+        base,
+        headers=headers,
+        json={"name": "Soup", "price": "12.35", "category_id": None},
+    )
+    assert create_response.status_code == 201
+    item_id = create_response.json()["id"]
+    assert create_response.json()["price"] == "12.35"
+    assert create_response.json()["category_id"] is None
+
+    category = MenuCategory(restaurant_id=restaurant.id, name="Lunch")
+    db_session.add(category)
+    db_session.commit()
+    update_response = client.patch(
+        f"{base}/{item_id}",
+        headers=headers,
+        json={"name": "Soup of the day", "category_id": str(category.id)},
+    )
+    assert update_response.status_code == 200
+
+    order = Order(
+        customer_id=owner_id,
+        restaurant_id=restaurant.id,
+        order_number=f"SNAP-{uuid4().hex[:12]}",
+        subtotal=Decimal("12.35"),
+        commission_amount=Decimal("1.24"),
+        restaurant_amount=Decimal("11.11"),
+        total_amount=Decimal("12.35"),
+    )
+    db_session.add(order)
+    db_session.flush()
+    db_session.add(
+        OrderItem(
+            order_id=order.id,
+            menu_item_id=UUID(item_id),
+            item_name="Soup of the day",
+            unit_price=Decimal("12.35"),
+            quantity=1,
+            line_total=Decimal("12.35"),
+        )
+    )
+    db_session.commit()
+
+    delete_response = client.delete(f"{base}/{item_id}", headers=headers)
+    historical_item = db_session.scalar(
+        select(OrderItem).where(OrderItem.order_id == order.id)
+    )
+
+    assert delete_response.status_code == 204
+    assert historical_item is not None
+    assert historical_item.menu_item_id is None
+    assert historical_item.item_name == "Soup of the day"
+    assert historical_item.unit_price == Decimal("12.35")
+
+
+def test_item_category_must_belong_to_the_requested_restaurant(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    owner_id = uuid4()
+    other_owner_id = uuid4()
+    add_profile(db_session, owner_id)
+    add_profile(db_session, other_owner_id)
+    restaurant = add_restaurant_member(db_session, owner_id)
+    other_restaurant = add_restaurant_member(db_session, other_owner_id)
+    category = MenuCategory(restaurant_id=other_restaurant.id, name="Private")
+    db_session.add(category)
+    db_session.commit()
+
+    response = client.post(
+        f"/restaurants/{restaurant.id}/menu/items",
+        headers=bearer(token_factory(owner_id)),
+        json={
+            "name": "Invalid assignment",
+            "price": "5.00",
+            "category_id": str(category.id),
+        },
+    )
+
+    assert response.status_code == 404
+    assert db_session.scalar(select(MenuItem).where(MenuItem.restaurant_id == restaurant.id)) is None
+
+
+def test_menu_item_validation_rejects_bad_names_prices_and_protected_fields(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    owner_id = uuid4()
+    add_profile(db_session, owner_id)
+    restaurant = add_restaurant_member(db_session, owner_id)
+    headers = bearer(token_factory(owner_id))
+    url = f"/restaurants/{restaurant.id}/menu/items"
+
+    empty_name = client.post(url, headers=headers, json={"name": " ", "price": "1.00"})
+    negative_price = client.post(
+        url,
+        headers=headers,
+        json={"name": "Negative", "price": "-0.01"},
+    )
+    excess_precision = client.post(
+        url,
+        headers=headers,
+        json={"name": "Fraction", "price": "1.001"},
+    )
+    attempted_owner = client.post(
+        url,
+        headers=headers,
+        json={
+            "name": "Mass assignment",
+            "price": "1.00",
+            "restaurant_id": str(uuid4()),
+            "is_available": False,
+        },
+    )
+
+    assert empty_name.status_code == 422
+    assert negative_price.status_code == 422
+    assert excess_precision.status_code == 422
+    assert attempted_owner.status_code == 422
+
+
+def test_staff_can_list_items_and_change_availability_only(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    staff_id = uuid4()
+    add_profile(db_session, staff_id)
+    restaurant = add_restaurant_member(
+        db_session,
+        staff_id,
+        role=RestaurantMemberRole.STAFF.value,
+    )
+    item = MenuItem(
+        restaurant_id=restaurant.id,
+        name="Unavailable",
+        price=Decimal("2.50"),
+        is_available=False,
+    )
+    db_session.add(item)
+    db_session.commit()
+    headers = bearer(token_factory(staff_id))
+    base = f"/restaurants/{restaurant.id}/menu/items"
+
+    listing = client.get(base, headers=headers)
+    availability = client.patch(
+        f"{base}/{item.id}/availability",
+        headers=headers,
+        json={"is_available": True},
+    )
+    invalid_availability = client.patch(
+        f"{base}/{item.id}/availability",
+        headers=headers,
+        json={"is_available": False, "price": "99.00"},
+    )
+    creating = client.post(
+        base,
+        headers=headers,
+        json={"name": "No", "price": "1.00"},
+    )
+    editing = client.patch(
+        f"{base}/{item.id}",
+        headers=headers,
+        json={"name": "No"},
+    )
+    deleting = client.delete(f"{base}/{item.id}", headers=headers)
+
+    assert listing.status_code == 200
+    assert listing.json()[0]["is_available"] is False
+    assert availability.status_code == 200
+    assert availability.json()["is_available"] is True
+    assert invalid_availability.status_code == 422
+    assert creating.status_code == 403
+    assert editing.status_code == 403
+    assert deleting.status_code == 403
+
+
+def test_manager_cannot_assign_item_to_another_restaurants_category(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    manager_id = uuid4()
+    other_owner_id = uuid4()
+    add_profile(db_session, manager_id)
+    add_profile(db_session, other_owner_id)
+    restaurant = add_restaurant_member(
+        db_session,
+        manager_id,
+        role=RestaurantMemberRole.MANAGER.value,
+    )
+    other_restaurant = add_restaurant_member(db_session, other_owner_id)
+    item = MenuItem(
+        restaurant_id=restaurant.id,
+        name="Own item",
+        price=Decimal("4.00"),
+    )
+    category = MenuCategory(restaurant_id=other_restaurant.id, name="Other")
+    db_session.add_all([item, category])
+    db_session.commit()
+
+    response = client.patch(
+        f"/restaurants/{restaurant.id}/menu/items/{item.id}",
+        headers=bearer(token_factory(manager_id)),
+        json={"category_id": str(category.id)},
+    )
+
+    assert response.status_code == 404
+    assert item.category_id is None

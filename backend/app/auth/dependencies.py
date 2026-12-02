@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.db.session import get_db
-from app.models import Profile, RestaurantMember
+from app.models import Profile, Restaurant, RestaurantMember, RestaurantStatus
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _allowed_algorithms = ("ES256", "RS256")
@@ -162,5 +162,29 @@ def get_restaurant_owner_or_manager(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Restaurant owner or manager access required",
+        )
+    return membership
+
+
+def get_approved_restaurant_member(
+    membership: RestaurantMember = Depends(get_restaurant_member),
+    db: Session = Depends(get_db),
+) -> RestaurantMember:
+    restaurant = db.get(Restaurant, membership.restaurant_id)
+    if restaurant is None or restaurant.status != RestaurantStatus.APPROVED.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Restaurant operations are unavailable.",
+        )
+    return membership
+
+
+def get_approved_restaurant_owner_or_manager(
+    membership: RestaurantMember = Depends(get_approved_restaurant_member),
+) -> RestaurantMember:
+    if membership.role not in {"owner", "manager"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Restaurant owner or manager access required.",
         )
     return membership

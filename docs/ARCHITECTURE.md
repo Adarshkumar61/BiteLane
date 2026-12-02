@@ -2,7 +2,7 @@
 
 Approved technical architecture for implementation. Do not silently change the stack, database, authentication, payments, order workflow, roles, or business model.
 
-The current implementation phase is Phase 3A: restaurant applications and admin approval. The Phase 2A and 2B migrations define the existing schema; the project reports them applied to the development Supabase database. Phase 3A does not add or apply a migration. Live database state was not independently verified as part of this implementation.
+The current implementation phase is Phase 3B: restaurant operations and menu management. The Phase 2A and 2B migrations define the existing schema; the project reports them applied to the development Supabase database. Phase 3B does not add or apply a migration. Live database state was not independently verified as part of this implementation.
 
 ## System shape
 
@@ -145,6 +145,17 @@ The Phase 2A schema includes payment records, commission ledger entries, and ord
 
 The API uses structured application logging configured at process start. `GET /health` is a liveness check and does not imply database connectivity.
 
+## Restaurant operations and menu management
+
+- `GET /restaurants/mine` returns the authenticated profile's restaurant ID, name, status, and membership role. A selected restaurant ID is only a resource selector; each operation independently checks membership against the verified profile.
+- Operational profile and menu endpoints require a database-backed profile, a matching restaurant membership, and `approved` restaurant status. Pending, rejected, and suspended restaurant members can still use the Phase 3A application-status endpoint but cannot access operational data.
+- Owners can update restaurant name, description, address, and phone. Managers can update description, address, and phone but not name or slug. Staff cannot update the profile. The slug is stable if the owner changes the display name. Logo upload and logo URL updates are not implemented.
+- Owners and managers can fully manage categories and menu items. Staff can list the management menu and change availability only. Customers and admins receive no implicit management access; an admin must also have explicit restaurant membership.
+- `GET /restaurants/{restaurant_id}` and `PATCH /restaurants/{restaurant_id}` provide profile access and updates.
+- `GET|POST /restaurants/{restaurant_id}/menu/categories`, `PATCH|DELETE /restaurants/{restaurant_id}/menu/categories/{category_id}` provide category management. Inactive categories remain visible to members. Deleting a category with referenced items returns a conflict; deactivate it or reassign/uncategorize items first.
+- `GET|POST /restaurants/{restaurant_id}/menu/items`, `PATCH|DELETE /restaurants/{restaurant_id}/menu/items/{item_id}`, and `PATCH /restaurants/{restaurant_id}/menu/items/{item_id}/availability` provide menu management. Items use Decimal/Numeric prices and the database composite foreign key remains the final category ownership check. Deleting an item preserves order-item snapshots through the existing `SET NULL` relationship.
+- Restaurant roles are enforced by FastAPI dependencies and route-specific permission checks. Frontend permission checks only shape the interface and do not authorize API access. The current schema is sufficient; this phase adds no migration or RLS policy.
+
 ## Phase 3A boundaries
 
-This phase adds restaurant application submission and status viewing, an admin approval queue, and approve/reject actions. It does not implement customer restaurant discovery, menu CRUD, restaurant dashboards, orders, cart, checkout, payment processing, settlements, refunds, or delivery.
+Phase 3A added restaurant application submission and status viewing, an admin approval queue, and approve/reject actions. Phase 3B adds member-scoped restaurant operations and menu management. Customer restaurant discovery, orders, cart, checkout, payment processing, settlements, refunds, and delivery remain out of scope.

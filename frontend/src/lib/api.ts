@@ -2,8 +2,17 @@ import { env } from '@/lib/env'
 import { supabase } from '@/lib/supabase'
 import type {
   Profile,
+  MenuCategory,
+  MenuCategoryCreate,
+  MenuCategoryUpdate,
   RestaurantApplication,
   RestaurantApplicationInput,
+  RestaurantMembership,
+  RestaurantMenuItem,
+  RestaurantMenuItemCreate,
+  RestaurantMenuItemUpdate,
+  RestaurantProfile,
+  RestaurantProfileUpdate,
 } from '@/types'
 
 export type HealthResponse = {
@@ -33,9 +42,9 @@ function getErrorMessage(status: number): string {
     case 403:
       return 'You do not have permission to perform this action.'
     case 404:
-      return 'The requested application could not be found.'
+      return 'The requested restaurant or menu resource could not be found.'
     case 409:
-      return 'This application conflicts with an existing record. Check the details and try again.'
+      return 'This change conflicts with existing data. Check the details and try again.'
     case 422:
       return 'Some submitted details are invalid. Please review the form.'
     default:
@@ -72,6 +81,9 @@ async function authenticatedRequest<T>(
   if (!response.ok) {
     throw new ApiError(response.status, getErrorMessage(response.status))
   }
+  if (response.status === 204) {
+    return undefined as T
+  }
   return (await response.json()) as T
 }
 
@@ -105,6 +117,117 @@ export function decideRestaurantApplication(
   return authenticatedRequest<RestaurantApplication>(
     `/admin/restaurant-applications/${encodeURIComponent(restaurantId)}/${decision}`,
     { method: 'POST' },
+  )
+}
+
+export function fetchMyRestaurants(): Promise<RestaurantMembership[]> {
+  return authenticatedRequest<RestaurantMembership[]>('/restaurants/mine')
+}
+
+export function fetchRestaurant(
+  restaurantId: string,
+): Promise<RestaurantProfile> {
+  return authenticatedRequest<RestaurantProfile>(
+    `/restaurants/${encodeURIComponent(restaurantId)}`,
+  )
+}
+
+export function updateRestaurant(
+  restaurantId: string,
+  changes: RestaurantProfileUpdate,
+): Promise<RestaurantProfile> {
+  return authenticatedRequest<RestaurantProfile>(
+    `/restaurants/${encodeURIComponent(restaurantId)}`,
+    { method: 'PATCH', body: JSON.stringify(changes) },
+  )
+}
+
+export function fetchRestaurantCategories(
+  restaurantId: string,
+): Promise<MenuCategory[]> {
+  return authenticatedRequest<MenuCategory[]>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/categories`,
+  )
+}
+
+export function createRestaurantCategory(
+  restaurantId: string,
+  category: MenuCategoryCreate,
+): Promise<MenuCategory> {
+  return authenticatedRequest<MenuCategory>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/categories`,
+    { method: 'POST', body: JSON.stringify(category) },
+  )
+}
+
+export function updateRestaurantCategory(
+  restaurantId: string,
+  categoryId: string,
+  changes: MenuCategoryUpdate,
+): Promise<MenuCategory> {
+  return authenticatedRequest<MenuCategory>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/categories/${encodeURIComponent(categoryId)}`,
+    { method: 'PATCH', body: JSON.stringify(changes) },
+  )
+}
+
+export function deleteRestaurantCategory(
+  restaurantId: string,
+  categoryId: string,
+): Promise<void> {
+  return authenticatedRequest<void>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/categories/${encodeURIComponent(categoryId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function fetchRestaurantMenuItems(
+  restaurantId: string,
+): Promise<RestaurantMenuItem[]> {
+  return authenticatedRequest<RestaurantMenuItem[]>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/items`,
+  )
+}
+
+export function createRestaurantMenuItem(
+  restaurantId: string,
+  item: RestaurantMenuItemCreate,
+): Promise<RestaurantMenuItem> {
+  return authenticatedRequest<RestaurantMenuItem>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/items`,
+    { method: 'POST', body: JSON.stringify(item) },
+  )
+}
+
+export function updateRestaurantMenuItem(
+  restaurantId: string,
+  itemId: string,
+  changes: RestaurantMenuItemUpdate,
+): Promise<RestaurantMenuItem> {
+  return authenticatedRequest<RestaurantMenuItem>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/items/${encodeURIComponent(itemId)}`,
+    { method: 'PATCH', body: JSON.stringify(changes) },
+  )
+}
+
+export function deleteRestaurantMenuItem(
+  restaurantId: string,
+  itemId: string,
+): Promise<void> {
+  return authenticatedRequest<void>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/items/${encodeURIComponent(itemId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function updateRestaurantMenuItemAvailability(
+  restaurantId: string,
+  itemId: string,
+  isAvailable: boolean,
+): Promise<RestaurantMenuItem> {
+  return authenticatedRequest<RestaurantMenuItem>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/items/${encodeURIComponent(itemId)}/availability`,
+    { method: 'PATCH', body: JSON.stringify({ is_available: isAvailable }) },
   )
 }
 

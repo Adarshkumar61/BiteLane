@@ -7,6 +7,8 @@ import { LandingPage } from '@/pages/LandingPage'
 import { LoginPage } from '@/pages/LoginPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
 import { RestaurantApplicationPage } from '@/pages/RestaurantApplicationPage'
+import { RestaurantDashboardPage } from '@/pages/RestaurantDashboardPage'
+import { RestaurantManagementPage } from '@/pages/RestaurantManagementPage'
 import { SignupPage } from '@/pages/SignupPage'
 
 export function AppRouter() {
@@ -21,6 +23,22 @@ export function AppRouter() {
         element={
           <ProtectedRoute allowedRole="customer">
             <RestaurantApplicationPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/restaurants"
+        element={
+          <ProtectedRoute>
+            <RestaurantDashboardPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/restaurants/:restaurantId"
+        element={
+          <ProtectedRoute>
+            <RestaurantManagementPage />
           </ProtectedRoute>
         }
       />
