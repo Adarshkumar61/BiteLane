@@ -94,3 +94,31 @@ export type RestaurantMenuItemCreate = {
 }
 
 export type RestaurantMenuItemUpdate = Partial<RestaurantMenuItemCreate>
+
+export type PublicRestaurant = {
+  name: string
+  slug: string
+  description: string | null
+  address: string | null
+  logo_url: string | null
+}
+
+export type PublicMenuItem = {
+  id: string
+  name: string
+  description: string | null
+  price: string
+  image_url: string | null
+}
+
+export type PublicMenuCategory = {
+  name: string
+  display_order: number
+  items: PublicMenuItem[]
+}
+
+export type PublicRestaurantMenu = {
+  restaurant: PublicRestaurant
+  categories: PublicMenuCategory[]
+  uncategorized_items: PublicMenuItem[]
+}

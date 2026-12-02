@@ -18,6 +18,7 @@ from app.api.admin_restaurant_applications import (
     router as admin_restaurant_applications_router,
 )
 from app.api.auth import router as auth_router
+from app.api.public_restaurants import router as public_restaurants_router
 from app.api.restaurant_applications import router as restaurant_applications_router
 from app.api.restaurant_menu import router as restaurant_menu_router
 from app.api.restaurants import router as restaurants_router
@@ -149,6 +150,7 @@ def create_test_app() -> FastAPI:
 
     app = FastAPI()
     app.include_router(auth_router)
+    app.include_router(public_restaurants_router)
     app.include_router(restaurants_router)
     app.include_router(restaurant_menu_router)
     app.include_router(restaurant_applications_router)
@@ -1409,3 +1411,320 @@ def test_manager_cannot_assign_item_to_another_restaurants_category(
 
     assert response.status_code == 404
     assert item.category_id is None
+
+
+def test_public_restaurant_listing_is_anonymous_approved_only_and_allowlisted(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    approved_later = Restaurant(
+        name="zeta Cafe",
+        slug="zeta-cafe",
+        description="Zeta",
+        address="South campus",
+        phone="555-1111",
+        logo_url="https://images.example/zeta.png",
+        status=RestaurantStatus.APPROVED.value,
+    )
+    approved_first = Restaurant(
+        name="Alpha Cafe",
+        slug="alpha-cafe",
+        description="Alpha",
+        address="North campus",
+        phone="555-2222",
+        status=RestaurantStatus.APPROVED.value,
+    )
+    db_session.add_all(
+        [
+            approved_later,
+            approved_first,
+            Restaurant(
+                name="Pending Cafe",
+                slug="pending-cafe",
+                status=RestaurantStatus.PENDING.value,
+            ),
+            Restaurant(
+                name="Rejected Cafe",
+                slug="rejected-cafe",
+                status=RestaurantStatus.REJECTED.value,
+            ),
+            Restaurant(
+                name="Suspended Cafe",
+                slug="suspended-cafe",
+                status=RestaurantStatus.SUSPENDED.value,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    response = client.get("/public/restaurants")
+
+    assert response.status_code == 200
+    results = response.json()
+    assert [restaurant["slug"] for restaurant in results] == [
+        "alpha-cafe",
+        "zeta-cafe",
+    ]
+    assert set(results[0]) == {
+        "name",
+        "slug",
+        "description",
+        "address",
+        "logo_url",
+    }
+    assert results[1]["logo_url"] == "https://images.example/zeta.png"
+    assert "phone" not in results[0]
+    assert "status" not in results[0]
+    assert "id" not in results[0]
+
+
+def test_public_restaurant_listing_returns_empty_array(
+    client: TestClient,
+) -> None:
+    response = client.get("/public/restaurants")
+
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+@pytest.mark.parametrize(
+    "restaurant_status",
+    [
+        RestaurantStatus.PENDING.value,
+        RestaurantStatus.REJECTED.value,
+        RestaurantStatus.SUSPENDED.value,
+    ],
+)
+def test_public_detail_hides_non_approved_restaurants(
+    client: TestClient,
+    db_session: Session,
+    restaurant_status: str,
+) -> None:
+    restaurant = Restaurant(
+        name="Hidden Cafe",
+        slug=f"hidden-{restaurant_status}",
+        status=restaurant_status,
+    )
+    db_session.add(restaurant)
+    db_session.commit()
+
+    response = client.get(f"/public/restaurants/{restaurant.slug}")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Restaurant not found."
+
+
+def test_public_detail_returns_visible_menu_without_private_fields(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    restaurant = Restaurant(
+        name="Campus Cafe",
+        slug="campus-cafe",
+        description="Fresh food and drinks",
+        address="University Campus",
+        phone="555-3333",
+        logo_url="https://images.example/cafe.png",
+        status=RestaurantStatus.APPROVED.value,
+    )
+    other_restaurant = Restaurant(
+        name="Other Cafe",
+        slug="other-cafe",
+        status=RestaurantStatus.APPROVED.value,
+    )
+    db_session.add_all([restaurant, other_restaurant])
+    db_session.flush()
+    beverages = MenuCategory(
+        restaurant_id=restaurant.id,
+        name="Beverages",
+        display_order=1,
+        is_active=True,
+    )
+    inactive_category = MenuCategory(
+        restaurant_id=restaurant.id,
+        name="Hidden",
+        display_order=2,
+        is_active=False,
+    )
+    other_category = MenuCategory(
+        restaurant_id=other_restaurant.id,
+        name="Other menu",
+        is_active=True,
+    )
+    db_session.add_all([beverages, inactive_category, other_category])
+    db_session.flush()
+    db_session.add_all(
+        [
+            MenuItem(
+                restaurant_id=restaurant.id,
+                category_id=beverages.id,
+                name="Cold Coffee",
+                description="Chilled coffee",
+                price=Decimal("80.00"),
+                is_available=True,
+            ),
+            MenuItem(
+                restaurant_id=restaurant.id,
+                category_id=beverages.id,
+                name="Hidden unavailable",
+                price=Decimal("1.00"),
+                is_available=False,
+            ),
+            MenuItem(
+                restaurant_id=restaurant.id,
+                category_id=inactive_category.id,
+                name="Inactive category item",
+                price=Decimal("2.00"),
+                is_available=True,
+            ),
+            MenuItem(
+                restaurant_id=restaurant.id,
+                name="Uncategorized special",
+                price=Decimal("9.50"),
+                is_available=True,
+            ),
+            MenuItem(
+                restaurant_id=restaurant.id,
+                name="Unavailable uncategorized",
+                price=Decimal("9.50"),
+                is_available=False,
+            ),
+            MenuItem(
+                restaurant_id=other_restaurant.id,
+                category_id=other_category.id,
+                name="Other restaurant item",
+                price=Decimal("99.00"),
+                is_available=True,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    response = client.get("/public/restaurants/campus-cafe")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert set(result) == {"restaurant", "categories", "uncategorized_items"}
+    assert set(result["restaurant"]) == {
+        "name",
+        "slug",
+        "description",
+        "address",
+        "logo_url",
+    }
+    assert result["restaurant"]["name"] == "Campus Cafe"
+    assert result["categories"] == [
+        {
+            "name": "Beverages",
+            "display_order": 1,
+            "items": [
+                {
+                    "id": str(
+                        db_session.scalar(
+                            select(MenuItem.id).where(MenuItem.name == "Cold Coffee")
+                        )
+                    ),
+                    "name": "Cold Coffee",
+                    "description": "Chilled coffee",
+                    "price": "80.00",
+                    "image_url": None,
+                }
+            ],
+        }
+    ]
+    assert result["uncategorized_items"][0]["name"] == "Uncategorized special"
+    assert result["uncategorized_items"][0]["price"] == "9.50"
+    all_names = [
+        item["name"]
+        for category in result["categories"]
+        for item in category["items"]
+    ] + [item["name"] for item in result["uncategorized_items"]]
+    assert all_names == ["Cold Coffee", "Uncategorized special"]
+    assert not any(
+        key in result["restaurant"]
+        for key in ("phone", "status", "id", "owner_id")
+    )
+
+
+def test_public_detail_supports_restaurants_without_categories(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    restaurant = Restaurant(
+        name="Simple Cafe",
+        slug="simple-cafe",
+        status=RestaurantStatus.APPROVED.value,
+    )
+    db_session.add(restaurant)
+    db_session.flush()
+    db_session.add(
+        MenuItem(
+            restaurant_id=restaurant.id,
+            name="Daily special",
+            price=Decimal("7.00"),
+            is_available=True,
+        )
+    )
+    db_session.commit()
+
+    response = client.get("/public/restaurants/simple-cafe")
+
+    assert response.status_code == 200
+    assert response.json()["categories"] == []
+    assert [item["name"] for item in response.json()["uncategorized_items"]] == [
+        "Daily special"
+    ]
+
+
+def test_public_detail_empty_menu_returns_empty_collections(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    restaurant = Restaurant(
+        name="Empty Menu Cafe",
+        slug="empty-menu-cafe",
+        status=RestaurantStatus.APPROVED.value,
+    )
+    db_session.add(restaurant)
+    db_session.commit()
+
+    response = client.get("/public/restaurants/empty-menu-cafe")
+
+    assert response.status_code == 200
+    assert response.json()["categories"] == []
+    assert response.json()["uncategorized_items"] == []
+
+
+def test_public_detail_unknown_slug_returns_not_found(
+    client: TestClient,
+) -> None:
+    response = client.get("/public/restaurants/not-a-real-place")
+
+    assert response.status_code == 404
+
+
+def test_public_routes_need_no_auth_but_management_routes_remain_protected(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    restaurant = Restaurant(
+        name="Anonymous Cafe",
+        slug="anonymous-cafe",
+        status=RestaurantStatus.APPROVED.value,
+    )
+    db_session.add(restaurant)
+    db_session.commit()
+
+    listing = client.get("/public/restaurants")
+    detail = client.get("/public/restaurants/anonymous-cafe")
+    membership_list = client.get("/restaurants/mine")
+    management_profile = client.get(f"/restaurants/{restaurant.id}")
+    management_categories = client.get(
+        f"/restaurants/{restaurant.id}/menu/categories"
+    )
+
+    assert listing.status_code == 200
+    assert detail.status_code == 200
+    assert membership_list.status_code == 401
+    assert management_profile.status_code == 401
+    assert management_categories.status_code == 401

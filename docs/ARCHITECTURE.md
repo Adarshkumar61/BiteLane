@@ -2,7 +2,7 @@
 
 Approved technical architecture for implementation. Do not silently change the stack, database, authentication, payments, order workflow, roles, or business model.
 
-The current implementation phase is Phase 3B: restaurant operations and menu management. The Phase 2A and 2B migrations define the existing schema; the project reports them applied to the development Supabase database. Phase 3B does not add or apply a migration. Live database state was not independently verified as part of this implementation.
+The current implementation phase is Phase 3C: public restaurant discovery and menu browsing. The Phase 2A and 2B migrations define the existing schema; the project reports them applied to the development Supabase database. Phase 3C does not add or apply a migration. Live database state was not independently verified as part of this implementation.
 
 ## System shape
 
@@ -156,6 +156,16 @@ The API uses structured application logging configured at process start. `GET /h
 - `GET|POST /restaurants/{restaurant_id}/menu/items`, `PATCH|DELETE /restaurants/{restaurant_id}/menu/items/{item_id}`, and `PATCH /restaurants/{restaurant_id}/menu/items/{item_id}/availability` provide menu management. Items use Decimal/Numeric prices and the database composite foreign key remains the final category ownership check. Deleting an item preserves order-item snapshots through the existing `SET NULL` relationship.
 - Restaurant roles are enforced by FastAPI dependencies and route-specific permission checks. Frontend permission checks only shape the interface and do not authorize API access. The current schema is sufficient; this phase adds no migration or RLS policy.
 
-## Phase 3A boundaries
+## Public restaurant discovery and menu browsing
+
+- `GET /public/restaurants` is anonymous and returns only approved restaurants, ordered case-insensitively with deterministic name and slug tie-breakers. Its allowlisted response omits IDs, phone numbers, status, timestamps, memberships, and moderation data.
+- `GET /public/restaurants/{slug}` is anonymous and returns 404 for unknown or non-approved restaurants. It returns only active categories and available menu items. Unavailable items and items assigned to inactive categories are omitted; available items with no category are listed separately.
+- Public endpoints query PostgreSQL through FastAPI and have no dependency on Supabase Auth or restaurant membership. Public response schemas are separate from management schemas, and menu prices remain Decimal values.
+- `/` provides public approved-restaurant discovery and `/r/{slug}` provides read-only public menu browsing. These routes do not expose management controls. Restaurant management remains behind the authenticated `/restaurants` routes and backend membership/status/role checks.
+- Customer discovery uses the existing schema and introduces no migration, RLS policy, search infrastructure, cart, ordering, or payment behavior.
+
+## Phase 3A and 3B boundaries
 
 Phase 3A added restaurant application submission and status viewing, an admin approval queue, and approve/reject actions. Phase 3B adds member-scoped restaurant operations and menu management. Customer restaurant discovery, orders, cart, checkout, payment processing, settlements, refunds, and delivery remain out of scope.
+
+Phase 3C adds public restaurant discovery and menu browsing only. Cart, orders, checkout, payments, settlements, refunds, and delivery remain out of scope.

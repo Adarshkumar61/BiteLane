@@ -9,12 +9,14 @@ import { NotFoundPage } from '@/pages/NotFoundPage'
 import { RestaurantApplicationPage } from '@/pages/RestaurantApplicationPage'
 import { RestaurantDashboardPage } from '@/pages/RestaurantDashboardPage'
 import { RestaurantManagementPage } from '@/pages/RestaurantManagementPage'
+import { PublicRestaurantPage } from '@/pages/PublicRestaurantPage'
 import { SignupPage } from '@/pages/SignupPage'
 
 export function AppRouter() {
   return (
     <Routes>
       <Route path="/" element={<LandingPage />} />
+      <Route path="/r/:slug" element={<PublicRestaurantPage />} />
       <Route path="/login" element={<LoginPage />} />
       <Route path="/signup" element={<SignupPage />} />
       <Route path="/auth/callback" element={<AuthCallbackPage />} />

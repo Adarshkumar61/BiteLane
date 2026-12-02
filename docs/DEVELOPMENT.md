@@ -101,6 +101,19 @@ Every operational request validates the authenticated profile's membership for t
 
 Category and item operations are scoped by restaurant ID and resource ID. Category IDs must belong to that restaurant. Deleting a category with menu items returns HTTP 409; use category deactivation or first reassign/uncategorize its items. Menu-item deletion preserves historical order snapshots. The existing schema supports these features, so Phase 3B creates no migration.
 
+## Public restaurant discovery and menus
+
+The customer browsing endpoints do not require a Supabase session or an `Authorization` header:
+
+- `GET /public/restaurants` — approved restaurant cards only.
+- `GET /public/restaurants/{slug}` — approved restaurant details and its public menu.
+
+The API filters restaurant status in SQL. Detail responses include active categories and only available items. Items in inactive categories are omitted, and available uncategorized items are returned separately. Public responses intentionally omit phone numbers, IDs for restaurants/categories, membership data, moderation details, and internal timestamps. Menu prices remain decimal strings in the JSON representation.
+
+The frontend homepage (`/`) loads the public restaurant list; `/r/{slug}` is a read-only menu page. These routes use anonymous public API functions. Protected restaurant-management endpoints continue to use the authenticated API helper and remain membership-, status-, and role-checked by FastAPI. No customer discovery or menu call is made directly to Supabase.
+
+No schema or migration change is required. The browsing phase does not include cart, orders, checkout, payment processing, or delivery.
+
 Run the backend and frontend checks locally:
 
 ```powershell
@@ -153,6 +166,6 @@ http://localhost:5173,http://127.0.0.1:5173
 
 Do not put `SUPABASE_SERVICE_ROLE_KEY`, `RAZORPAY_KEY_SECRET`, or `RAZORPAY_WEBHOOK_SECRET` in any `VITE_` variable or frontend source file.
 
-## Phase 3A limits
+## Phase 3C limits
 
-Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, and menu management are implemented. Customer restaurant discovery, orders, cart, checkout, payments, settlements, refunds, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.
+Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, and anonymous approved-restaurant browsing are implemented. Cart, orders, checkout, payments, settlements, refunds, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.

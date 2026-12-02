@@ -6,9 +6,13 @@ import {
   Users,
   UtensilsCrossed,
 } from 'lucide-react'
+import { useEffect } from 'react'
+import { Link, useLocation } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
 import { AppShell } from '@/components/layout/AppShell'
-import { buttonClassName } from '@/components/ui/Button'
+import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
+import { fetchPublicRestaurants } from '@/lib/api'
 
 const steps = [
   {
@@ -43,13 +47,22 @@ const roles = [
   },
 ]
 
-const previewPlaces = [
-  { name: 'Campus kitchens', detail: 'Independent restaurants on the same marketplace' },
-  { name: 'Shared catalog', detail: 'Menus and availability owned by each restaurant' },
-  { name: 'One checkout later', detail: 'Cart, payments, and settlements are not live yet' },
-]
-
 export function LandingPage() {
+  const location = useLocation()
+  const restaurantsQuery = useQuery({
+    queryKey: ['public-restaurants'],
+    queryFn: fetchPublicRestaurants,
+    retry: false,
+    refetchOnWindowFocus: false,
+    staleTime: 60_000,
+  })
+
+  useEffect(() => {
+    if (location.hash && restaurantsQuery.isFetched) {
+      document.getElementById(location.hash.slice(1))?.scrollIntoView()
+    }
+  }, [location.hash, restaurantsQuery.isFetched])
+
   return (
     <AppShell>
       <section className="relative overflow-hidden border-b border-line">
@@ -61,16 +74,15 @@ export function LandingPage() {
               Campus food marketplace
             </p>
             <h1 className="font-display text-4xl leading-[1.1] font-semibold tracking-tight text-ink sm:text-6xl">
-              Food from campus restaurants, on one lane.
+              Discover food from campus restaurants.
             </h1>
             <p className="mt-6 max-w-xl text-lg leading-relaxed text-ink-muted">
-              BiteLane is the marketplace between campus customers and the kitchens
-              that feed them. One product. Three roles. Real payments when ordering
-              ships — not a demo checkout.
+              Browse approved campus kitchens and explore their menus. You can discover
+              what is available without signing in.
             </p>
             <div className="mt-8 flex flex-wrap gap-3">
-              <a href="#how-it-works" className={buttonClassName('primary')}>
-                See how it works
+              <a href="#restaurants" className={buttonClassName('primary')}>
+                Browse restaurants
               </a>
               <a href="#roles" className={buttonClassName('ghost')}>
                 View roles
@@ -80,27 +92,83 @@ export function LandingPage() {
 
           <div className="rounded-3xl border border-line bg-card p-6 shadow-[0_24px_80px_-40px_rgba(28,25,23,0.55)]">
             <p className="text-xs font-semibold tracking-[0.2em] text-ink-muted uppercase">
-              Product preview
+              Browse before signing in
             </p>
-            <ul className="mt-5 space-y-4">
-              {previewPlaces.map((place) => (
+            <ClipboardList className="mt-5 text-chili" size={30} aria-hidden />
+            <p className="mt-4 font-display text-2xl font-semibold">
+              Menus from approved kitchens
+            </p>
+            <p className="mt-5 text-sm text-ink-muted">
+              Restaurant information and available menu items come from the BiteLane API.
+              Ordering is not available in this phase.
+            </p>
+          </div>
+        </Container>
+      </section>
+
+      <section id="restaurants" className="scroll-mt-24 border-b border-line py-16 lg:py-20">
+        <Container>
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <p className="text-xs font-semibold tracking-[0.18em] text-chili uppercase">
+                Campus food
+              </p>
+              <h2 className="mt-3 font-display text-3xl font-semibold tracking-tight">
+                Restaurants to explore
+              </h2>
+            </div>
+            <p className="max-w-md text-sm text-ink-muted">
+              Browse participating restaurants and see their currently available menu.
+            </p>
+          </div>
+
+          {restaurantsQuery.isPending ? (
+            <p className="mt-8 text-ink-muted" role="status">
+              Loading restaurants…
+            </p>
+          ) : restaurantsQuery.isError ? (
+            <div className="mt-8 rounded-2xl border border-line bg-card p-6">
+              <p className="text-sm text-red-700" role="alert">
+                {restaurantsQuery.error.message || 'Restaurants could not be loaded.'}
+              </p>
+              <Button
+                className="mt-4"
+                disabled={restaurantsQuery.isFetching}
+                onClick={() => void restaurantsQuery.refetch()}
+              >
+                {restaurantsQuery.isFetching ? 'Retrying…' : 'Retry'}
+              </Button>
+            </div>
+          ) : restaurantsQuery.data.length === 0 ? (
+            <p className="mt-8 rounded-2xl border border-line bg-card p-6 text-ink-muted">
+              No approved restaurants are available yet. Please check back soon.
+            </p>
+          ) : (
+            <ul className="mt-8 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+              {restaurantsQuery.data.map((restaurant) => (
                 <li
-                  key={place.name}
-                  className="flex items-start justify-between gap-4 rounded-2xl border border-line bg-paper px-4 py-4"
+                  className="flex flex-col rounded-2xl border border-line bg-card p-6"
+                  key={restaurant.slug}
                 >
-                  <div>
-                    <p className="font-semibold text-ink">{place.name}</p>
-                    <p className="mt-1 text-sm text-ink-muted">{place.detail}</p>
-                  </div>
-                  <ClipboardList className="mt-0.5 shrink-0 text-chili" size={18} aria-hidden />
+                  <h3 className="font-display text-xl font-semibold">{restaurant.name}</h3>
+                  {restaurant.description ? (
+                    <p className="mt-2 flex-1 text-sm leading-relaxed text-ink-muted">
+                      {restaurant.description}
+                    </p>
+                  ) : <div className="flex-1" />}
+                  {restaurant.address ? (
+                    <p className="mt-4 text-sm text-ink-muted">{restaurant.address}</p>
+                  ) : null}
+                  <Link
+                    className={buttonClassName('primary', 'mt-5 self-start')}
+                    to={`/r/${encodeURIComponent(restaurant.slug)}`}
+                  >
+                    View menu
+                  </Link>
                 </li>
               ))}
             </ul>
-            <p className="mt-5 text-sm text-ink-muted">
-              Ordering, dashboards, and Razorpay checkout are not available in this
-              phase. This page is the public surface of the live application shell.
-            </p>
-          </div>
+          )}
         </Container>
       </section>
 
@@ -141,7 +209,7 @@ export function LandingPage() {
         </Container>
       </section>
 
-      <section id="restaurants" className="scroll-mt-24 py-16 lg:py-20">
+      <section id="for-restaurants" className="scroll-mt-24 py-16 lg:py-20">
         <Container className="grid gap-10 lg:grid-cols-[0.9fr_1.1fr] lg:items-center">
           <div>
             <p className="text-xs font-semibold tracking-[0.18em] text-chili uppercase">For kitchens</p>

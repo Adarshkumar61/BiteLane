@@ -13,6 +13,8 @@ import type {
   RestaurantMenuItemUpdate,
   RestaurantProfile,
   RestaurantProfileUpdate,
+  PublicRestaurant,
+  PublicRestaurantMenu,
 } from '@/types'
 
 export type HealthResponse = {
@@ -87,8 +89,32 @@ async function authenticatedRequest<T>(
   return (await response.json()) as T
 }
 
+async function publicRequest<T>(path: string): Promise<T> {
+  if (!env.apiBaseUrl) {
+    throw new Error('VITE_API_BASE_URL is not configured.')
+  }
+
+  const response = await fetch(
+    `${env.apiBaseUrl.replace(/\/$/, '')}${path}`,
+  )
+  if (!response.ok) {
+    throw new ApiError(response.status, getErrorMessage(response.status))
+  }
+  return (await response.json()) as T
+}
+
 export function fetchCurrentProfile(): Promise<Profile> {
   return authenticatedRequest<Profile>('/auth/me')
+}
+
+export function fetchPublicRestaurants(): Promise<PublicRestaurant[]> {
+  return publicRequest<PublicRestaurant[]>('/public/restaurants')
+}
+
+export function fetchPublicRestaurant(slug: string): Promise<PublicRestaurantMenu> {
+  return publicRequest<PublicRestaurantMenu>(
+    `/public/restaurants/${encodeURIComponent(slug)}`,
+  )
 }
 
 export function createRestaurantApplication(

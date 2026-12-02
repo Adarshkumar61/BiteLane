@@ -28,7 +28,7 @@ export function SiteHeader() {
 
         <nav className="hidden items-center gap-8 text-sm font-medium text-ink-muted md:flex" aria-label="Primary">
           {links.map((link) => (
-            <a key={link.href} href={link.href} className="hover:text-ink">
+            <a key={link.href} href={`/${link.href}`} className="hover:text-ink">
               {link.label}
             </a>
           ))}
@@ -70,7 +70,7 @@ export function SiteHeader() {
             {links.map((link) => (
               <a
                 key={link.href}
-                href={link.href}
+                href={`/${link.href}`}
                 className="py-1 text-ink"
                 onClick={() => setMobileNavOpen(false)}
               >
