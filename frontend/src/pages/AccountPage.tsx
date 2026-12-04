@@ -4,6 +4,7 @@ import { useAuth } from '@/auth/AuthContext'
 import { AppShell } from '@/components/layout/AppShell'
 import { Button } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
+import { PhoneOtpForm } from '@/components/auth/PhoneOtpForm'
 import { fetchCurrentProfile, fetchMyRestaurantApplications } from '@/lib/api'
 import type { Profile, RestaurantApplication } from '@/types'
 
@@ -19,6 +20,7 @@ export function AccountPage() {
   const [accountData, setAccountData] = useState<AccountData | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [phoneLinked, setPhoneLinked] = useState(false)
   const navigate = useNavigate()
   const userId = session?.user.id
 
@@ -87,6 +89,33 @@ export function AccountPage() {
         <p className="mt-3 text-ink-muted">
           Signed in as {session?.user.email ?? 'your account'}.
         </p>
+        <section className="mt-8 rounded-2xl border border-line bg-card p-5">
+          <h2 className="font-display text-xl font-semibold">Mobile number</h2>
+          {session?.user.phone && session.user.phone_confirmed_at ? (
+            <p className="mt-3 text-sm text-sage" role="status">
+              Verified: {session.user.phone}
+            </p>
+          ) : (
+            <>
+              <p className="mt-3 text-sm text-ink-muted">
+                Keep this account and its order history. Verify a mobile number here
+                to add phone sign-in; we will not create or merge another account.
+              </p>
+              {phoneLinked ? (
+                <p className="mt-4 text-sm text-sage" role="status">
+                  Your mobile number has been verified and linked to this account.
+                </p>
+              ) : (
+                <div className="mt-5">
+                  <PhoneOtpForm
+                    mode="link"
+                    onVerified={() => setPhoneLinked(true)}
+                  />
+                </div>
+              )}
+            </>
+          )}
+        </section>
         {!currentAccount ? (
           <p className="mt-6 text-ink-muted" role="status">
             Loading your account…

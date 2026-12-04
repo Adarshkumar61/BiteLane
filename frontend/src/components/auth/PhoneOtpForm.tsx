@@ -1,0 +1,333 @@
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type FormEvent,
+} from 'react'
+import { useAuth, type PhoneAuthMode } from '@/auth/AuthContext'
+import { Button, buttonClassName } from '@/components/ui/Button'
+
+type PhoneOtpFormProps = {
+  mode: PhoneAuthMode
+  fullName?: string
+  email?: string
+  onVerified: () => void
+}
+
+const OTP_LENGTH = 6
+const RESEND_COOLDOWN_SECONDS = 30
+
+function getPhoneAuthError(error: unknown): string {
+  const message = error instanceof Error ? error.message : ''
+  const normalized = message.toLowerCase()
+
+  if (normalized.includes('expired')) {
+    return 'That code has expired. Request a new code and try again.'
+  }
+  if (normalized.includes('invalid') || normalized.includes('token')) {
+    return 'That code is not valid. Check it and try again, or request a new code.'
+  }
+  if (
+    normalized.includes('rate limit') ||
+    normalized.includes('too many') ||
+    normalized.includes('429')
+  ) {
+    return 'Too many attempts. Please wait a little before trying again.'
+  }
+  if (
+    normalized.includes('fetch') ||
+    normalized.includes('network') ||
+    normalized.includes('internet')
+  ) {
+    return 'We could not reach the authentication service. Check your connection and try again.'
+  }
+  if (
+    normalized.includes('already registered') ||
+    normalized.includes('already exists') ||
+    normalized.includes('already been registered') ||
+    normalized.includes('already associated')
+  ) {
+    return 'This number may already belong to an account. Sign in with that account first, then verify the number from your account page.'
+  }
+  return message || 'We could not complete phone verification. Please try again.'
+}
+
+function getNationalNumber(value: string): string {
+  const digits = value.replace(/\D/g, '')
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return digits.slice(2)
+  }
+  return digits.slice(0, 10)
+}
+
+export function PhoneOtpForm({
+  mode,
+  fullName,
+  email,
+  onVerified,
+}: PhoneOtpFormProps) {
+  const { requestPhoneOtp, verifyPhoneOtp, isConfigured } = useAuth()
+  const [nationalNumber, setNationalNumber] = useState('')
+  const [otp, setOtp] = useState<string[]>(Array(OTP_LENGTH).fill(''))
+  const [stage, setStage] = useState<'phone' | 'code'>('phone')
+  const [error, setError] = useState<string | null>(null)
+  const [sending, setSending] = useState(false)
+  const [verifying, setVerifying] = useState(false)
+  const [resendAvailableAt, setResendAvailableAt] = useState(0)
+  const [now, setNow] = useState(0)
+  const inputRefs = useRef<Array<HTMLInputElement | null>>([])
+  const phone = `+91${nationalNumber}`
+  const secondsUntilResend = Math.max(
+    0,
+    Math.ceil((resendAvailableAt - now) / 1000),
+  )
+
+  useEffect(() => {
+    if (stage !== 'code') {
+      return
+    }
+
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [stage])
+
+  useEffect(() => {
+    if (
+      stage !== 'code' ||
+      !('OTPCredential' in window) ||
+      !navigator.credentials
+    ) {
+      return
+    }
+
+    const controller = new AbortController()
+    const options = {
+      otp: { transport: ['sms'] },
+      signal: controller.signal,
+    } as CredentialRequestOptions & { otp: { transport: string[] } }
+
+    void navigator.credentials
+      .get(options)
+      .then((credential) => {
+        if (
+          credential &&
+          'code' in credential &&
+          typeof credential.code === 'string'
+        ) {
+          const digits = credential.code.replace(/\D/g, '').slice(0, OTP_LENGTH)
+          setOtp(Array.from({ length: OTP_LENGTH }, (_, index) => digits[index] ?? ''))
+        }
+      })
+      .catch(() => {
+        // WebOTP is optional; the six manual code fields remain available.
+      })
+
+    return () => controller.abort()
+  }, [stage])
+
+  async function requestCode() {
+    if (sending || nationalNumber.length !== 10) {
+      return
+    }
+
+    setError(null)
+    setSending(true)
+    try {
+      await requestPhoneOtp(
+        phone,
+        mode,
+        mode === 'sign-up'
+          ? { fullName: fullName ?? '', email }
+          : undefined,
+      )
+      setOtp(Array(OTP_LENGTH).fill(''))
+      setStage('code')
+      setNow(Date.now())
+      setResendAvailableAt(Date.now() + RESEND_COOLDOWN_SECONDS * 1000)
+    } catch (caught: unknown) {
+      setError(getPhoneAuthError(caught))
+    } finally {
+      setSending(false)
+    }
+  }
+
+  async function sendCode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    await requestCode()
+  }
+
+  async function verifyCode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (verifying || otp.join('').length !== OTP_LENGTH) {
+      return
+    }
+
+    setError(null)
+    setVerifying(true)
+    try {
+      await verifyPhoneOtp(phone, otp.join(''), mode)
+      onVerified()
+    } catch (caught: unknown) {
+      setError(getPhoneAuthError(caught))
+    } finally {
+      setVerifying(false)
+    }
+  }
+
+  function updateOtp(index: number, value: string) {
+    const digits = value.replace(/\D/g, '')
+    if (!digits) {
+      setOtp((current) => current.map((digit, position) => (
+        position === index ? '' : digit
+      )))
+      return
+    }
+
+    const enteredDigits = digits.slice(0, OTP_LENGTH - index)
+    setOtp((current) => {
+      const next = [...current]
+      enteredDigits.split('').forEach((digit, offset) => {
+        next[index + offset] = digit
+      })
+      return next
+    })
+    inputRefs.current[Math.min(index + enteredDigits.length, OTP_LENGTH - 1)]?.focus()
+  }
+
+  function pasteOtp(event: ClipboardEvent<HTMLInputElement>) {
+    event.preventDefault()
+    const digits = event.clipboardData
+      .getData('text')
+      .replace(/\D/g, '')
+      .slice(0, OTP_LENGTH)
+    if (digits) {
+      setOtp(Array.from({ length: OTP_LENGTH }, (_, index) => digits[index] ?? ''))
+      inputRefs.current[Math.min(digits.length, OTP_LENGTH - 1)]?.focus()
+    }
+  }
+
+  function useAnotherNumber() {
+    setStage('phone')
+    setNationalNumber('')
+    setOtp(Array(OTP_LENGTH).fill(''))
+    setError(null)
+    setResendAvailableAt(0)
+  }
+
+  return (
+    <div className="space-y-5">
+      {stage === 'phone' ? (
+        <form className="space-y-5" onSubmit={(event) => void sendCode(event)}>
+          <label className="block text-sm font-medium" htmlFor="mobile-number">
+            Mobile number
+            <span className="mt-2 flex rounded-xl border border-line bg-card focus-within:outline focus-within:outline-2 focus-within:outline-chili">
+              <span className="flex items-center border-r border-line px-4 text-ink-muted">
+                +91
+              </span>
+              <input
+                id="mobile-number"
+                className="min-w-0 flex-1 rounded-r-xl bg-transparent px-4 py-3 outline-none"
+                type="tel"
+                name="tel"
+                inputMode="tel"
+                autoComplete="tel-national"
+                placeholder="98765 43210"
+                pattern="[6-9][0-9]{9}"
+                minLength={10}
+                maxLength={10}
+                required
+                value={nationalNumber}
+                onChange={(event) =>
+                  setNationalNumber(getNationalNumber(event.target.value))
+                }
+              />
+            </span>
+          </label>
+          <p className="-mt-3 text-sm text-ink-muted">
+            We will send a six-digit verification code by SMS.
+          </p>
+          {error ? <p className="text-sm text-red-700" role="alert">{error}</p> : null}
+          {!isConfigured ? (
+            <p className="text-sm text-red-700" role="alert">
+              Configure Supabase Auth to enable phone verification.
+            </p>
+          ) : null}
+          <Button
+            className="w-full sm:w-auto"
+            type="submit"
+            disabled={sending || !isConfigured || nationalNumber.length !== 10}
+          >
+            {sending ? 'Sending code…' : 'Send OTP'}
+          </Button>
+        </form>
+      ) : (
+        <form className="space-y-5" onSubmit={(event) => void verifyCode(event)}>
+          <p className="text-sm text-ink-muted">
+            Enter the six-digit code sent to <strong>+91 {nationalNumber}</strong>.
+          </p>
+          <div
+            className="flex justify-between gap-2"
+            role="group"
+            aria-label="Six-digit verification code"
+          >
+            {Array.from({ length: OTP_LENGTH }, (_, index) => (
+              <input
+                key={index}
+                ref={(element) => {
+                  inputRefs.current[index] = element
+                }}
+                aria-label={`Digit ${index + 1} of ${OTP_LENGTH}`}
+                className="h-12 w-11 rounded-xl border border-line bg-card text-center text-xl font-semibold focus:border-chili focus:outline-none focus:ring-2 focus:ring-chili/30 sm:h-14 sm:w-12"
+                type="text"
+                inputMode="numeric"
+                autoComplete={index === 0 ? 'one-time-code' : 'off'}
+                pattern="[0-9]*"
+                maxLength={OTP_LENGTH}
+                value={otp[index]}
+                onChange={(event) => updateOtp(index, event.target.value)}
+                onPaste={pasteOtp}
+                onKeyDown={(event) => {
+                  if (event.key === 'Backspace' && !otp[index] && index > 0) {
+                    setOtp((current) => current.map((digit, position) => (
+                      position === index - 1 ? '' : digit
+                    )))
+                    inputRefs.current[index - 1]?.focus()
+                  }
+                }}
+              />
+            ))}
+          </div>
+          <p className="text-sm text-ink-muted">
+            Codes expire according to the authentication provider settings. If yours
+            expires, request another code.
+          </p>
+          {error ? <p className="text-sm text-red-700" role="alert">{error}</p> : null}
+          <div className="flex flex-wrap items-center gap-3">
+            <Button type="submit" disabled={verifying || otp.join('').length !== OTP_LENGTH}>
+              {verifying ? 'Verifying…' : 'Verify and continue'}
+            </Button>
+            <Button
+              variant="ghost"
+              disabled={sending || secondsUntilResend > 0}
+              onClick={() => void requestCode()}
+            >
+              {sending
+                ? 'Sending…'
+                : secondsUntilResend > 0
+                  ? `Resend in ${secondsUntilResend}s`
+                  : 'Resend code'}
+            </Button>
+          </div>
+          <button
+            className={buttonClassName('ghost', 'px-3 py-1')}
+            type="button"
+            onClick={useAnotherNumber}
+          >
+            Use another number
+          </button>
+        </form>
+      )}
+    </div>
+  )
+}

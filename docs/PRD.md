@@ -33,6 +33,10 @@ Privileged business operations for every role run through the FastAPI backend. T
 ## Authentication
 
 - Supabase Auth manages identity.
+- Customer signup and sign-in use a verified mobile number and six-digit SMS OTP, with India (+91) as the default.
+- Email is optional profile information and is not required as the customer login identifier.
+- Existing email/password accounts remain usable; customers verify/link a phone only after signing into that existing account.
+- Phone verification is derived from Supabase Auth, never from client-supplied profile metadata.
 - FastAPI is the business-logic authority for account-gated and other privileged business operations.
 - PostgreSQL is the source of truth for business data.
 

@@ -5,7 +5,10 @@ export type RestaurantStatus = 'pending' | 'approved' | 'rejected' | 'suspended'
 export type Profile = {
   id: string
   full_name: string | null
+  email: string | null
   phone: string | null
+  verified_phone: string | null
+  phone_verified_at: string | null
   role: UserRole
 }
 

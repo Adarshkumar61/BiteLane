@@ -107,7 +107,10 @@ class Profile(TimestampMixin, Base):
         primary_key=True,
     )
     full_name: Mapped[Optional[str]] = mapped_column(String(200))
+    email: Mapped[Optional[str]] = mapped_column(String(320))
     phone: Mapped[Optional[str]] = mapped_column(String(32))
+    verified_phone: Mapped[Optional[str]] = mapped_column(String(32))
+    phone_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     role: Mapped[str] = mapped_column(
         String(16),
         nullable=False,

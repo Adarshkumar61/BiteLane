@@ -39,6 +39,14 @@ npm run dev
 
 `VITE_API_BASE_URL` defaults in `.env.example` to `http://localhost:8000`. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` (or the legacy public `VITE_SUPABASE_ANON_KEY`) for signup/login. Only a public publishable/anon key belongs in frontend variables; never use the service-role key.
 
+### Phone authentication setup
+
+The customer signup and primary login use Supabase Phone Auth. In the Supabase Dashboard, enable the Phone provider, configure an SMS provider and sender, set the OTP length to six digits, and choose an OTP expiry and provider rate limits. Configure allowed SMS destinations/provider restrictions as appropriate for the deployment. For WebOTP, the SMS template must include the origin-bound `@your-domain #<OTP>` suffix for the deployed site; manual entry remains available if autofill is unsupported. SMS delivery may incur provider charges; browser tests do not send real SMS.
+
+Existing email/password users can still use the email sign-in option. They should sign into the existing account and verify a phone from the account page; this attaches the number to the same Auth UUID and preserves profile/order ownership. Phone signup does not merge accounts by email. The database trigger blocks a verified number if its normalized key already appears on another profile's verified or legacy phone field; it never merges profiles.
+
+Migration `0007_verified_phone_auth` adds optional profile email, a server-maintained `verified_phone`/`phone_verified_at` pair, then syncs verified phones from Supabase Auth. Review and apply it through the separately approved Alembic deployment process; it has not been applied to a Supabase project as part of this phase. Existing `profiles.phone` strings are not deleted, and no unique constraint is applied to uninspected legacy phone values.
+
 ## Backend
 
 ```powershell
@@ -59,6 +67,15 @@ Tests:
 cd backend
 .\.venv\Scripts\Activate.ps1
 pytest
+```
+
+Frontend checks:
+
+```powershell
+cd frontend
+npm test
+npm run lint
+npm run build
 ```
 
 ## Database

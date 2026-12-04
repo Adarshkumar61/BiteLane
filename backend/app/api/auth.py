@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
@@ -15,7 +16,10 @@ class ProfileResponse(BaseModel):
 
     id: UUID
     full_name: Optional[str]
+    email: Optional[str]
     phone: Optional[str]
+    verified_phone: Optional[str]
+    phone_verified_at: Optional[datetime]
     role: str
 
 

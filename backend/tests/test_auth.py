@@ -287,7 +287,10 @@ def test_valid_access_token_returns_database_profile(
     assert response.json() == {
         "id": str(user_id),
         "full_name": None,
+        "email": None,
         "phone": None,
+        "verified_phone": None,
+        "phone_verified_at": None,
         "role": "customer",
     }
 

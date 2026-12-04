@@ -7,8 +7,24 @@ export type AuthContextValue = {
   isConfigured: boolean
   initializationError: string | null
   signIn: (email: string, password: string) => Promise<void>
-  signUp: (email: string, password: string, fullName: string) => Promise<boolean>
+  requestPhoneOtp: (
+    phone: string,
+    mode: PhoneAuthMode,
+    profile?: PhoneProfileData,
+  ) => Promise<void>
+  verifyPhoneOtp: (
+    phone: string,
+    token: string,
+    mode: PhoneAuthMode,
+  ) => Promise<void>
   signOut: () => Promise<void>
+}
+
+export type PhoneAuthMode = 'sign-in' | 'sign-up' | 'link'
+
+export type PhoneProfileData = {
+  fullName: string
+  email?: string
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null)
