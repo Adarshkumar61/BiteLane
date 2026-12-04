@@ -19,8 +19,24 @@ if settings.database_url:
 target_metadata = Base.metadata
 
 
-def include_object(obj, _name, object_type, _reflected, _compare_to) -> bool:
-    return not (object_type == "table" and obj.info.get("external", False))
+def include_object(obj, name, object_type, _reflected, _compare_to) -> bool:
+    if object_type == "table" and obj.info.get("external", False):
+        return False
+    # uq_profiles_verified_phone_key is a PostgreSQL functional partial unique
+    # index created by migration 0007_verified_phone_auth using
+    # public.phone_number_key(text). Excluding it here keeps it out of
+    # SQLAlchemy metadata (preserving Base.metadata.create_all() in SQLite and
+    # isolated Postgres tests); its definition and uniqueness are verified by
+    # tests/integration/test_migration_0007_postgres.py.
+    if (
+        object_type == "index"
+        and name == "uq_profiles_verified_phone_key"
+        and getattr(obj, "table", None) is not None
+        and obj.table.name == "profiles"
+        and obj.table.schema in (None, "public")
+    ):
+        return False
+    return True
 
 
 def run_migrations_offline() -> None:

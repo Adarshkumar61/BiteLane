@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useAuth } from '@/auth/AuthContext'
 import { AppShell } from '@/components/layout/AppShell'
@@ -12,17 +12,38 @@ type AccountData = {
   userId: string
   profile: Profile | null
   applications: RestaurantApplication[]
+  profileError: string | null
+  applicationsError: string | null
+}
+
+type LinkState = {
+  userId: string
+  linked: boolean
   error: string | null
 }
 
 export function AccountPage() {
   const { session, signOut } = useAuth()
   const [accountData, setAccountData] = useState<AccountData | null>(null)
+  const [linkState, setLinkState] = useState<LinkState | null>(null)
+  const [refreshingPhone, setRefreshingPhone] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
-  const [phoneLinked, setPhoneLinked] = useState(false)
   const navigate = useNavigate()
   const userId = session?.user.id
+  const isMountedRef = useRef(true)
+  const latestUserIdRef = useRef<string | undefined>(userId)
+
+  useEffect(() => {
+    latestUserIdRef.current = userId
+  }, [userId])
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     if (!userId) {
@@ -32,31 +53,61 @@ export function AccountPage() {
     const currentUserId = userId
     let active = true
     async function loadAccount() {
+      let currentProfile: Profile
       try {
-        const currentProfile = await fetchCurrentProfile()
-        const currentApplications =
-          currentProfile.role === 'customer'
-            ? await fetchMyRestaurantApplications()
-            : []
-        if (active) {
-          setAccountData({
-            userId: currentUserId,
-            profile: currentProfile,
-            applications: currentApplications,
-            error: null,
-          })
-        }
+        currentProfile = await fetchCurrentProfile()
       } catch (caught: unknown) {
         if (active) {
           setAccountData({
             userId: currentUserId,
             profile: null,
             applications: [],
-            error:
+            profileError:
               caught instanceof Error
                 ? caught.message
-                : 'Could not load your restaurant applications.',
+                : 'Could not load your account.',
+            applicationsError: null,
           })
+        }
+        return
+      }
+
+      if (active) {
+        setAccountData({
+          userId: currentUserId,
+          profile: currentProfile,
+          applications: [],
+          profileError: null,
+          applicationsError: null,
+        })
+      }
+
+      if (currentProfile.role !== 'customer') {
+        return
+      }
+
+      try {
+        const currentApplications = await fetchMyRestaurantApplications()
+        if (active) {
+          setAccountData((current) =>
+            current && current.userId === currentUserId
+              ? { ...current, applications: currentApplications, applicationsError: null }
+              : current,
+          )
+        }
+      } catch (caught: unknown) {
+        if (active) {
+          setAccountData((current) =>
+            current && current.userId === currentUserId
+              ? {
+                  ...current,
+                  applicationsError:
+                    caught instanceof Error
+                      ? caught.message
+                      : 'Could not load your restaurant applications.',
+                }
+              : current,
+          )
         }
       }
     }
@@ -66,6 +117,96 @@ export function AccountPage() {
       active = false
     }
   }, [userId])
+
+  async function handlePhoneVerified() {
+    if (!userId) {
+      return
+    }
+
+    const targetUserId = userId
+    setRefreshingPhone(true)
+    setLinkState({ userId: targetUserId, linked: false, error: null })
+    let refreshedProfile: Profile
+    try {
+      refreshedProfile = await fetchCurrentProfile()
+    } catch (caught: unknown) {
+      if (!isMountedRef.current || latestUserIdRef.current !== targetUserId) {
+        return
+      }
+      setLinkState({
+        userId: targetUserId,
+        linked: false,
+        error:
+          caught instanceof Error
+            ? caught.message
+            : 'Could not confirm your updated mobile number from the server. Please refresh and check again.',
+      })
+      setRefreshingPhone(false)
+      return
+    }
+
+    if (!isMountedRef.current || latestUserIdRef.current !== targetUserId) {
+      return
+    }
+
+    setAccountData((current) =>
+      current && current.userId === targetUserId
+        ? { ...current, profile: refreshedProfile, profileError: null }
+        : {
+            userId: targetUserId,
+            profile: refreshedProfile,
+            applications: [],
+            profileError: null,
+            applicationsError: null,
+          },
+    )
+    if (refreshedProfile.verified_phone && refreshedProfile.phone_verified_at) {
+      setLinkState({ userId: targetUserId, linked: true, error: null })
+    } else {
+      setLinkState({
+        userId: targetUserId,
+        linked: false,
+        error:
+          'Your code was verified, but your profile does not confirm a verified mobile number yet. Refresh and check again.',
+      })
+    }
+    setRefreshingPhone(false)
+
+    if (refreshedProfile.role !== 'customer') {
+      return
+    }
+
+    try {
+      const refreshedApplications = await fetchMyRestaurantApplications()
+      if (!isMountedRef.current || latestUserIdRef.current !== targetUserId) {
+        return
+      }
+      setAccountData((current) =>
+        current && current.userId === targetUserId
+          ? {
+              ...current,
+              applications: refreshedApplications,
+              applicationsError: null,
+            }
+          : current,
+      )
+    } catch (caught: unknown) {
+      if (!isMountedRef.current || latestUserIdRef.current !== targetUserId) {
+        return
+      }
+      setAccountData((current) =>
+        current && current.userId === targetUserId
+          ? {
+              ...current,
+              applicationsError:
+                caught instanceof Error
+                  ? caught.message
+                  : 'Could not load your restaurant applications.',
+            }
+          : current,
+      )
+    }
+  }
 
   async function handleSignOut() {
     setError(null)
@@ -81,38 +222,70 @@ export function AccountPage() {
   }
 
   const currentAccount = accountData?.userId === userId ? accountData : null
+  const currentLinkState = linkState?.userId === userId ? linkState : null
+  const verifiedPhone =
+    currentAccount?.profile?.verified_phone &&
+    currentAccount.profile.phone_verified_at
+      ? currentAccount.profile.verified_phone
+      : null
+  const accountIdentifier =
+    currentAccount?.profile?.email ||
+    session?.user.email ||
+    verifiedPhone ||
+    session?.user.phone ||
+    'your account'
 
   return (
     <AppShell>
       <Container className="max-w-xl py-16">
         <h1 className="font-display text-3xl font-semibold">Account</h1>
         <p className="mt-3 text-ink-muted">
-          Signed in as {session?.user.email ?? 'your account'}.
+          Signed in as {accountIdentifier}.
         </p>
         <section className="mt-8 rounded-2xl border border-line bg-card p-5">
           <h2 className="font-display text-xl font-semibold">Mobile number</h2>
-          {session?.user.phone && session.user.phone_confirmed_at ? (
-            <p className="mt-3 text-sm text-sage" role="status">
-              Verified: {session.user.phone}
+          {!currentAccount ? (
+            <p className="mt-3 text-sm text-ink-muted" role="status">
+              Checking mobile verification status…
             </p>
+          ) : currentAccount.profileError ? (
+            <p className="mt-3 text-sm text-red-700" role="alert">
+              Could not verify mobile number status until your profile loads.
+            </p>
+          ) : verifiedPhone ? (
+            <>
+              <p className="mt-3 text-sm text-sage" role="status">
+                Verified: {verifiedPhone}
+              </p>
+              {currentLinkState?.linked ? (
+                <p className="mt-2 text-sm text-sage" role="status">
+                  Your mobile number has been verified and linked to this account.
+                </p>
+              ) : null}
+            </>
           ) : (
             <>
               <p className="mt-3 text-sm text-ink-muted">
                 Keep this account and its order history. Verify a mobile number here
                 to add phone sign-in; we will not create or merge another account.
               </p>
-              {phoneLinked ? (
-                <p className="mt-4 text-sm text-sage" role="status">
-                  Your mobile number has been verified and linked to this account.
+              {refreshingPhone ? (
+                <p className="mt-4 text-sm text-ink-muted" role="status">
+                  Confirming linked mobile number…
                 </p>
               ) : (
                 <div className="mt-5">
                   <PhoneOtpForm
                     mode="link"
-                    onVerified={() => setPhoneLinked(true)}
+                    onVerified={() => void handlePhoneVerified()}
                   />
                 </div>
               )}
+              {currentLinkState?.error ? (
+                <p className="mt-3 text-sm text-red-700" role="alert">
+                  {currentLinkState.error}
+                </p>
+              ) : null}
             </>
           )}
         </section>
@@ -120,8 +293,10 @@ export function AccountPage() {
           <p className="mt-6 text-ink-muted" role="status">
             Loading your account…
           </p>
-        ) : currentAccount.error ? (
-          <p className="mt-6 text-sm text-red-700" role="alert">{currentAccount.error}</p>
+        ) : currentAccount.profileError ? (
+          <p className="mt-6 text-sm text-red-700" role="alert">
+            {currentAccount.profileError}
+          </p>
         ) : currentAccount.profile?.role === 'customer' ? (
           <section className="mt-10">
             <div className="flex flex-wrap items-center justify-between gap-4">
@@ -133,7 +308,11 @@ export function AccountPage() {
                 Apply to register a restaurant
               </Link>
             </div>
-            {currentAccount.applications.length === 0 ? (
+            {currentAccount.applicationsError ? (
+              <p className="mt-4 text-sm text-red-700" role="alert">
+                {currentAccount.applicationsError}
+              </p>
+            ) : currentAccount.applications.length === 0 ? (
               <p className="mt-4 text-ink-muted">You have no restaurant applications.</p>
             ) : (
               <ul className="mt-5 space-y-3">

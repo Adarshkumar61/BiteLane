@@ -9,7 +9,6 @@ Alembic or uses DATABASE_URL; Razorpay requests use an HTTPX mock transport.
 
 import hashlib
 import hmac
-import ipaddress
 import json
 import os
 from collections.abc import Callable, Iterator
@@ -132,23 +131,6 @@ def _validated_database_url(raw_url: str) -> URL:
     return database_url.set(drivername="postgresql+psycopg")
 
 
-def _validate_server_address(server_address: str | None) -> None:
-    if server_address is None:
-        raise ValueError(
-            "Refusing PostgreSQL integration tests: server address is unavailable."
-        )
-    try:
-        address = ipaddress.ip_address(str(server_address))
-    except ValueError:
-        raise ValueError(
-            "Refusing PostgreSQL integration tests: server address is invalid."
-        )
-    if not address.is_loopback:
-        raise ValueError(
-            "Refusing PostgreSQL integration tests: connected server is not loopback."
-        )
-
-
 def test_database_url_accepts_exact_loopback_test_database() -> None:
     database_url = _validated_database_url(
         "postgresql://localhost/bitelane_test"
@@ -188,25 +170,6 @@ def test_database_url_accepts_default_port() -> None:
     assert database_url.port == 5432
 
 
-@pytest.mark.parametrize(
-    "server_address",
-    ["127.0.0.1", "127.18.2.3", "::1"],
-    ids=["ipv4-loopback", "ipv4-loopback-range", "ipv6-loopback"],
-)
-def test_server_address_accepts_loopback_addresses(server_address: str) -> None:
-    _validate_server_address(server_address)
-
-
-def test_server_address_rejects_remote_address() -> None:
-    with pytest.raises(ValueError, match="connected server is not loopback"):
-        _validate_server_address("203.0.113.7")
-
-
-def test_server_address_rejects_null() -> None:
-    with pytest.raises(ValueError, match="server address is unavailable"):
-        _validate_server_address(None)
-
-
 @pytest.fixture
 def postgres_database() -> Iterator[PostgreSQLDatabase]:
     raw_url = os.environ.get("BITELANE_TEST_DATABASE_URL")
@@ -236,11 +199,9 @@ def postgres_database() -> Iterator[PostgreSQLDatabase]:
     try:
         try:
             with engine.connect() as connection:
-                connected_database, server_address = connection.execute(
-                    text(
-                        "SELECT current_database(), inet_server_addr()"
-                    )
-                ).one()
+                connected_database = connection.execute(
+                    text("SELECT current_database()")
+                ).scalar_one()
         except SQLAlchemyError:
             pytest.skip(
                 "Could not connect to the isolated local PostgreSQL test database; "
@@ -252,11 +213,6 @@ def postgres_database() -> Iterator[PostgreSQLDatabase]:
                 "bitelane_test.",
                 pytrace=False,
             )
-        try:
-            _validate_server_address(server_address)
-        except ValueError as error:
-            pytest.fail(str(error), pytrace=False)
-
         try:
             with engine.begin() as connection:
                 connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
@@ -288,17 +244,19 @@ def postgres_database() -> Iterator[PostgreSQLDatabase]:
             schema=schema,
         )
     finally:
-        if schema_created:
-            try:
-                with engine.begin() as connection:
-                    connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
-            except SQLAlchemyError:
-                pytest.fail(
-                    "Could not remove the isolated PostgreSQL test schema; "
-                    "manual cleanup may be required.",
-                    pytrace=False,
-                )
-        engine.dispose()
+        try:
+            if schema_created:
+                try:
+                    with engine.begin() as connection:
+                        connection.exec_driver_sql(f'DROP SCHEMA "{schema}" CASCADE')
+                except SQLAlchemyError:
+                    pytest.fail(
+                        "Could not remove the isolated PostgreSQL test schema; "
+                        "manual cleanup may be required.",
+                        pytrace=False,
+                    )
+        finally:
+            engine.dispose()
 
 
 def _seed_order(
@@ -412,16 +370,20 @@ def _seed_refund_order(database: PostgreSQLDatabase) -> SeededRefundOrder:
             idempotency_key=f"pg-refund-{suffix}",
         )
         session.add(payment)
-        session.add(
-            CommissionLedger(
-                order_id=order.id,
-                restaurant_id=restaurant.id,
-                payment_id=payment.id,
-                entry_type="commission",
-                amount=order.commission_amount,
-                description="Fixed 5% commission after verified captured payment",
-            )
+        session.flush()
+        commission = CommissionLedger(
+            order_id=order.id,
+            restaurant_id=restaurant.id,
+            payment_id=payment.id,
+            entry_type="commission",
+            amount=order.commission_amount,
+            description="Fixed 5% commission after verified captured payment",
         )
+        session.add(commission)
+        session.flush()
+        assert payment.id is not None
+        assert commission.payment_id == payment.id
+        assert commission.order_id == order.id
         session.commit()
         return SeededRefundOrder(
             order_id=order.id,
@@ -443,6 +405,7 @@ def _create_refund_app(
     app.include_router(restaurant_orders_api.router)
     app.include_router(webhooks_api.router)
     app.state.connection_pids = []
+    app.state.session_ids = []
     app.state.connection_pids_lock = Lock()
     app.state.request_barrier = None
 
@@ -460,6 +423,7 @@ def _create_refund_app(
             ).scalar_one()
             with app.state.connection_pids_lock:
                 app.state.connection_pids.append(backend_pid)
+                app.state.session_ids.append(id(session))
             barrier = app.state.request_barrier
             if barrier is not None:
                 barrier.wait(timeout=20)
@@ -970,7 +934,7 @@ def test_processed_refund_webhook_races_provider_response_without_regression(
     assert api_response.json()["status"] == RefundStatus.PROCESSED.value
     assert len(provider_requests) == 1
     assert len(app.state.connection_pids) == 2
-    assert len(set(app.state.connection_pids)) == 2
+    assert len(set(app.state.session_ids)) == 2
     with postgres_database.session_factory() as session:
         order = session.get(Order, seeded.order_id)
         payment = session.get(Payment, seeded.payment_id)

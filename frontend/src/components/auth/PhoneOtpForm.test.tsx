@@ -168,4 +168,42 @@ describe('PhoneOtpForm', () => {
     )
     expect(onVerified).toHaveBeenCalledOnce()
   })
+
+  it('masks GoTrue database wrapper errors without disclosing ownership or claiming availability', async () => {
+    verifyPhoneOtp.mockRejectedValueOnce(new Error('Database error updating user'))
+    render(<PhoneOtpForm mode="link" onVerified={vi.fn()} />)
+
+    await enterPhoneAndRequestCode()
+    fireEvent.change(screen.getByLabelText('Digit 1 of 6'), {
+      target: { value: '123456' },
+    })
+    await userEvent.click(screen.getByRole('button', { name: 'Verify and continue' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('We could not verify and link this mobile number right now.')
+    expect(alert.textContent?.toLowerCase()).not.toContain('database error')
+    expect(alert.textContent?.toLowerCase()).not.toContain('available')
+  })
+
+  it('handles explicit duplicate-phone constraint errors safely in signup mode', async () => {
+    requestPhoneOtp.mockRejectedValueOnce(
+      new Error('duplicate key value violates unique constraint "uq_profiles_verified_phone_key"'),
+    )
+    render(
+      <PhoneOtpForm
+        mode="sign-up"
+        fullName="Asha Rao"
+        onVerified={vi.fn()}
+      />,
+    )
+
+    fireEvent.change(screen.getByLabelText(/Mobile number/), {
+      target: { value: '9876543210' },
+    })
+    await userEvent.click(screen.getByRole('button', { name: 'Send OTP' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('This number may already belong to an account.')
+    expect(alert.textContent).not.toContain('uq_profiles_verified_phone_key')
+  })
 })

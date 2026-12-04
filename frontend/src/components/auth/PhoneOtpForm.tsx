@@ -18,8 +18,23 @@ type PhoneOtpFormProps = {
 const OTP_LENGTH = 6
 const RESEND_COOLDOWN_SECONDS = 30
 
-function getPhoneAuthError(error: unknown): string {
-  const message = error instanceof Error ? error.message : ''
+function extractErrorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message
+  }
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'message' in error &&
+    typeof error.message === 'string'
+  ) {
+    return error.message
+  }
+  return ''
+}
+
+function getPhoneAuthError(error: unknown, mode: PhoneAuthMode): string {
+  const message = extractErrorMessage(error)
   const normalized = message.toLowerCase()
 
   if (normalized.includes('expired')) {
@@ -46,9 +61,26 @@ function getPhoneAuthError(error: unknown): string {
     normalized.includes('already registered') ||
     normalized.includes('already exists') ||
     normalized.includes('already been registered') ||
-    normalized.includes('already associated')
+    normalized.includes('already associated') ||
+    normalized.includes('duplicate key') ||
+    normalized.includes('unique constraint') ||
+    normalized.includes('23505') ||
+    normalized.includes('uq_profiles_verified_phone_key')
   ) {
-    return 'This number may already belong to an account. Sign in with that account first, then verify the number from your account page.'
+    return mode === 'link'
+      ? 'This mobile number could not be linked because it may already be associated with another account.'
+      : 'This number may already belong to an account. Sign in with that account first, then verify the number from your account page.'
+  }
+  if (
+    normalized.includes('database error') ||
+    normalized.includes('unexpected_failure') ||
+    normalized.includes('sqlstate') ||
+    normalized.includes('postgres') ||
+    normalized.includes('constraint')
+  ) {
+    return mode === 'link'
+      ? 'We could not verify and link this mobile number right now. If it belongs to another account, it cannot be linked here.'
+      : 'We could not complete phone verification for this number right now. If you already have an account, sign in to it first, or try again.'
   }
   return message || 'We could not complete phone verification. Please try again.'
 }
@@ -146,7 +178,7 @@ export function PhoneOtpForm({
       setNow(Date.now())
       setResendAvailableAt(Date.now() + RESEND_COOLDOWN_SECONDS * 1000)
     } catch (caught: unknown) {
-      setError(getPhoneAuthError(caught))
+      setError(getPhoneAuthError(caught, mode))
     } finally {
       setSending(false)
     }
@@ -169,7 +201,7 @@ export function PhoneOtpForm({
       await verifyPhoneOtp(phone, otp.join(''), mode)
       onVerified()
     } catch (caught: unknown) {
-      setError(getPhoneAuthError(caught))
+      setError(getPhoneAuthError(caught, mode))
     } finally {
       setVerifying(false)
     }
