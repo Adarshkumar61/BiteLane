@@ -285,6 +285,27 @@ def upgrade() -> None:
     )
     op.execute(
         """
+        CREATE OR REPLACE FUNCTION public.handle_auth_user_email_updated()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        SECURITY DEFINER
+        SET search_path = ''
+        AS $function$
+        BEGIN
+            IF NULLIF(NEW.email, '') IS NOT NULL THEN
+                UPDATE public.profiles
+                SET email = NEW.email,
+                    updated_at = now()
+                WHERE id = NEW.id
+                  AND email IS DISTINCT FROM NEW.email;
+            END IF;
+            RETURN NEW;
+        END;
+        $function$;
+        """
+    )
+    op.execute(
+        """
         DROP TRIGGER IF EXISTS on_auth_user_phone_updated ON auth.users;
         CREATE TRIGGER on_auth_user_phone_updated
         AFTER UPDATE OF phone, phone_confirmed_at ON auth.users
@@ -298,7 +319,7 @@ def upgrade() -> None:
         CREATE TRIGGER on_auth_user_email_updated
         AFTER UPDATE OF email ON auth.users
         FOR EACH ROW
-        EXECUTE FUNCTION public.handle_new_user();
+        EXECUTE FUNCTION public.handle_auth_user_email_updated();
         """
     )
 
@@ -329,6 +350,9 @@ def downgrade() -> None:
 
     op.execute(
         "DROP TRIGGER IF EXISTS on_auth_user_email_updated ON auth.users;"
+    )
+    op.execute(
+        "DROP FUNCTION IF EXISTS public.handle_auth_user_email_updated();"
     )
     op.execute(
         "DROP TRIGGER IF EXISTS on_auth_user_phone_updated ON auth.users;"

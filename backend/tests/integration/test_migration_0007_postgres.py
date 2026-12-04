@@ -1314,3 +1314,69 @@ def test_international_phone_without_plus_collides_with_e164_representation(
                 ),
                 {"id": second_id},
             )
+
+
+def test_email_only_update_does_not_reverify_unconfirmed_changed_phone(
+    postgres_migration_schema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, schema = postgres_migration_schema
+    unconfirmed_change_id, verified_user_id = uuid4(), uuid4()
+    initial_confirmed_at = "2026-12-01T10:00:00+00:00"
+
+    with engine.begin() as connection:
+        _apply_migration(connection, schema, monkeypatch)
+        _insert_auth_user(
+            connection,
+            schema,
+            unconfirmed_change_id,
+            phone="+919876543210",
+            phone_confirmed_at=initial_confirmed_at,
+            email="first@example.test",
+        )
+        _insert_auth_user(
+            connection,
+            schema,
+            verified_user_id,
+            phone="+919876500001",
+            phone_confirmed_at=initial_confirmed_at,
+            email="verified-initial@example.test",
+        )
+
+        # Change phone A -> B without updating phone_confirmed_at: verified fields must clear.
+        connection.execute(
+            text(
+                f'UPDATE "{schema}".auth_users '
+                "SET phone = '+919123456789' WHERE id = :id"
+            ),
+            {"id": unconfirmed_change_id},
+        )
+        after_phone_change = _read_profile(connection, schema, unconfirmed_change_id)
+        assert after_phone_change.verified_phone is None
+        assert after_phone_change.phone_verified_at is None
+
+        # Now change only email: phone B must remain unverified and phone A must not return.
+        connection.execute(
+            text(
+                f'UPDATE "{schema}".auth_users '
+                "SET email = 'second@example.test' WHERE id = :id"
+            ),
+            {"id": unconfirmed_change_id},
+        )
+        after_email_change = _read_profile(connection, schema, unconfirmed_change_id)
+        assert after_email_change.email == "second@example.test"
+        assert after_email_change.verified_phone is None
+        assert after_email_change.phone_verified_at is None
+
+        # Normal email update on an already-verified phone keeps it verified.
+        connection.execute(
+            text(
+                f'UPDATE "{schema}".auth_users '
+                "SET email = 'verified-updated@example.test' WHERE id = :id"
+            ),
+            {"id": verified_user_id},
+        )
+        verified_profile = _read_profile(connection, schema, verified_user_id)
+        assert verified_profile.email == "verified-updated@example.test"
+        assert verified_profile.verified_phone == "+919876500001"
+        assert verified_profile.phone_verified_at is not None

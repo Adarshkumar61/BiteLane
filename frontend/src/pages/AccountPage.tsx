@@ -18,6 +18,7 @@ type AccountData = {
 
 type LinkState = {
   userId: string
+  refreshing: boolean
   linked: boolean
   error: string | null
 }
@@ -26,13 +27,13 @@ export function AccountPage() {
   const { session, signOut } = useAuth()
   const [accountData, setAccountData] = useState<AccountData | null>(null)
   const [linkState, setLinkState] = useState<LinkState | null>(null)
-  const [refreshingPhone, setRefreshingPhone] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const navigate = useNavigate()
   const userId = session?.user.id
   const isMountedRef = useRef(true)
   const latestUserIdRef = useRef<string | undefined>(userId)
+  const linkRequestSeqRef = useRef(0)
 
   useEffect(() => {
     latestUserIdRef.current = userId
@@ -124,28 +125,41 @@ export function AccountPage() {
     }
 
     const targetUserId = userId
-    setRefreshingPhone(true)
-    setLinkState({ userId: targetUserId, linked: false, error: null })
+    const requestSeq = ++linkRequestSeqRef.current
+    setLinkState({
+      userId: targetUserId,
+      refreshing: true,
+      linked: false,
+      error: null,
+    })
     let refreshedProfile: Profile
     try {
       refreshedProfile = await fetchCurrentProfile()
     } catch (caught: unknown) {
-      if (!isMountedRef.current || latestUserIdRef.current !== targetUserId) {
+      if (
+        !isMountedRef.current ||
+        latestUserIdRef.current !== targetUserId ||
+        linkRequestSeqRef.current !== requestSeq
+      ) {
         return
       }
       setLinkState({
         userId: targetUserId,
+        refreshing: false,
         linked: false,
         error:
           caught instanceof Error
             ? caught.message
             : 'Could not confirm your updated mobile number from the server. Please refresh and check again.',
       })
-      setRefreshingPhone(false)
       return
     }
 
-    if (!isMountedRef.current || latestUserIdRef.current !== targetUserId) {
+    if (
+      !isMountedRef.current ||
+      latestUserIdRef.current !== targetUserId ||
+      linkRequestSeqRef.current !== requestSeq
+    ) {
       return
     }
 
@@ -161,16 +175,21 @@ export function AccountPage() {
           },
     )
     if (refreshedProfile.verified_phone && refreshedProfile.phone_verified_at) {
-      setLinkState({ userId: targetUserId, linked: true, error: null })
+      setLinkState({
+        userId: targetUserId,
+        refreshing: false,
+        linked: true,
+        error: null,
+      })
     } else {
       setLinkState({
         userId: targetUserId,
+        refreshing: false,
         linked: false,
         error:
           'Your code was verified, but your profile does not confirm a verified mobile number yet. Refresh and check again.',
       })
     }
-    setRefreshingPhone(false)
 
     if (refreshedProfile.role !== 'customer') {
       return
@@ -178,7 +197,11 @@ export function AccountPage() {
 
     try {
       const refreshedApplications = await fetchMyRestaurantApplications()
-      if (!isMountedRef.current || latestUserIdRef.current !== targetUserId) {
+      if (
+        !isMountedRef.current ||
+        latestUserIdRef.current !== targetUserId ||
+        linkRequestSeqRef.current !== requestSeq
+      ) {
         return
       }
       setAccountData((current) =>
@@ -191,7 +214,11 @@ export function AccountPage() {
           : current,
       )
     } catch (caught: unknown) {
-      if (!isMountedRef.current || latestUserIdRef.current !== targetUserId) {
+      if (
+        !isMountedRef.current ||
+        latestUserIdRef.current !== targetUserId ||
+        linkRequestSeqRef.current !== requestSeq
+      ) {
         return
       }
       setAccountData((current) =>
@@ -223,6 +250,7 @@ export function AccountPage() {
 
   const currentAccount = accountData?.userId === userId ? accountData : null
   const currentLinkState = linkState?.userId === userId ? linkState : null
+  const refreshingPhone = currentLinkState?.refreshing ?? false
   const verifiedPhone =
     currentAccount?.profile?.verified_phone &&
     currentAccount.profile.phone_verified_at
@@ -276,6 +304,7 @@ export function AccountPage() {
               ) : (
                 <div className="mt-5">
                   <PhoneOtpForm
+                    key={userId}
                     mode="link"
                     onVerified={() => void handlePhoneVerified()}
                   />

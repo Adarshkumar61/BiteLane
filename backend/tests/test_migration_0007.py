@@ -90,6 +90,7 @@ def test_phone_migration_defines_normalized_database_uniqueness_and_auth_sync() 
     assert "NEW.phone_confirmed_at IS NOT NULL" in migration_source
     assert "AFTER UPDATE OF phone, phone_confirmed_at ON auth.users" in migration_source
     assert "AFTER UPDATE OF email ON auth.users" in migration_source
+    assert "CREATE OR REPLACE FUNCTION public.handle_auth_user_email_updated()" in migration_source
     assert "raw_user_meta_data ->> 'phone_verified'" not in migration_source
     assert "ON CONFLICT (id) DO NOTHING" in migration_source
 
@@ -178,6 +179,7 @@ def test_postgresql_downgrade_locks_auth_and_profile_tables_before_guard(
     ]
     assert actions[2:] == [
         "execute:DROP TRIGGER IF EXISTS on_auth_user_email_updated ON auth.users;",
+        "execute:DROP FUNCTION IF EXISTS public.handle_auth_user_email_updated();",
         "execute:DROP TRIGGER IF EXISTS on_auth_user_phone_updated ON auth.users;",
         "execute:CREATE OR REPLACE FUNCTION public.handle_new_user()",
         "drop_index",

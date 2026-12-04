@@ -196,4 +196,81 @@ describe('AccountPage phone verification status', () => {
     expect(alert).toHaveTextContent('Applications service unavailable')
     expect(alert).not.toHaveTextContent('mobile number')
   })
+
+  it('scopes phone-link refresh state to the active account across account switches', async () => {
+    let resolveAccountARefresh!: (profile: Profile) => void
+    const accountARefreshPromise = new Promise<Profile>((resolve) => {
+      resolveAccountARefresh = resolve
+    })
+
+    const accountBSession: Session = {
+      ...emailSession,
+      user: {
+        ...emailSession.user,
+        id: 'legacy-user-2',
+        email: 'second@example.test',
+      },
+    }
+    const accountBProfile: Profile = {
+      id: 'legacy-user-2',
+      full_name: 'Second User',
+      email: 'second@example.test',
+      phone: null,
+      verified_phone: null,
+      phone_verified_at: null,
+      role: 'customer',
+    }
+
+    vi.mocked(fetchCurrentProfile)
+      .mockResolvedValueOnce(unlinkedProfile)
+      .mockReturnValueOnce(accountARefreshPromise)
+      .mockResolvedValueOnce(accountBProfile)
+
+    const authValue = (session: Session): AuthContextValue => ({
+      session,
+      loading: false,
+      isConfigured: true,
+      initializationError: null,
+      signIn: vi.fn(),
+      requestPhoneOtp: vi.fn().mockResolvedValue(undefined),
+      verifyPhoneOtp: vi.fn().mockResolvedValue(undefined),
+      signOut: vi.fn().mockResolvedValue(undefined),
+    })
+
+    const queryClient = new QueryClient()
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={authValue(emailSession)}>
+          <MemoryRouter>
+            <AccountPage />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    await completeLinkOtp()
+    expect(await screen.findByText('Confirming linked mobile number…')).toBeInTheDocument()
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider value={authValue(accountBSession)}>
+          <MemoryRouter>
+            <AccountPage />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('Signed in as second@example.test.')).toBeInTheDocument()
+    expect(screen.queryByText('Confirming linked mobile number…')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Send OTP' })).toBeEnabled()
+
+    resolveAccountARefresh(linkedProfile)
+    await waitFor(() => {
+      expect(screen.getByText('Signed in as second@example.test.')).toBeInTheDocument()
+    })
+    expect(screen.queryByText('Confirming linked mobile number…')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Verified:/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Send OTP' })).toBeEnabled()
+  })
 })
