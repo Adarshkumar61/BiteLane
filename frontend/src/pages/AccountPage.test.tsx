@@ -263,7 +263,7 @@ describe('AccountPage phone verification status', () => {
 
     expect(await screen.findByText('Signed in as second@example.test.')).toBeInTheDocument()
     expect(screen.queryByText('Confirming linked mobile number…')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Send OTP' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Send OTP' })).toBeInTheDocument()
 
     resolveAccountARefresh(linkedProfile)
     await waitFor(() => {
@@ -271,6 +271,9 @@ describe('AccountPage phone verification status', () => {
     })
     expect(screen.queryByText('Confirming linked mobile number…')).not.toBeInTheDocument()
     expect(screen.queryByText(/Verified:/)).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText(/Mobile number/), {
+      target: { value: '9123456789' },
+    })
     expect(screen.getByRole('button', { name: 'Send OTP' })).toBeEnabled()
   })
 })

@@ -206,4 +206,117 @@ describe('PhoneOtpForm', () => {
     expect(alert).toHaveTextContent('This number may already belong to an account.')
     expect(alert.textContent).not.toContain('uq_profiles_verified_phone_key')
   })
+
+  it('enforces strict Indian mobile normalization without truncating oversized or unsupported inputs', async () => {
+    render(<PhoneOtpForm mode="sign-in" onVerified={vi.fn()} />)
+
+    const phoneInput = screen.getByLabelText(/Mobile number/)
+    const sendButton = screen.getByRole('button', { name: 'Send OTP' })
+    expect(sendButton).toBeDisabled()
+
+    fireEvent.change(phoneInput, { target: { value: '98765' } })
+    expect(sendButton).toBeDisabled()
+
+    for (const invalidValue of [
+      '9876543210123',
+      '98765432101',
+      '+447911123456',
+      '447911123456',
+      '+09876543210',
+      '5123456789',
+      '05123456789',
+      '+915123456789',
+    ]) {
+      fireEvent.change(phoneInput, { target: { value: invalidValue } })
+      expect(sendButton).toBeDisabled()
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Enter a valid 10-digit Indian mobile number (with optional +91 or 0 prefix) starting with 6, 7, 8, or 9.',
+      )
+    }
+
+    for (const validValue of ['09876543210', '919876543210', '+91 98765 43210']) {
+      fireEvent.change(phoneInput, { target: { value: validValue } })
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(sendButton).toBeEnabled()
+    }
+
+    await userEvent.click(sendButton)
+    expect(requestPhoneOtp).toHaveBeenCalledWith('+919876543210', 'sign-in', undefined)
+
+    const verifyButton = screen.getByRole('button', { name: 'Verify and continue' })
+    expect(verifyButton).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('Digit 1 of 6'), {
+      target: { value: '123' },
+    })
+    expect(verifyButton).toBeDisabled()
+    expect(verifyPhoneOtp).not.toHaveBeenCalled()
+  })
+
+  it('respects provider wait duration on 45s rate limit and falls back safely to 30s default', async () => {
+    vi.useFakeTimers()
+    let resolveVerify!: () => void
+    verifyPhoneOtp.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        resolveVerify = resolve
+      }),
+    )
+
+    render(<PhoneOtpForm mode="sign-in" onVerified={vi.fn()} />)
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText(/Mobile number/), {
+        target: { value: '9876543210' },
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }))
+    })
+
+    act(() => vi.advanceTimersByTime(30_000))
+    requestPhoneOtp.mockRejectedValueOnce(
+      new Error('For security purposes, you can only request this after 45 seconds.'),
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Resend code' }))
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('Too many attempts.')
+    expect(screen.getByRole('button', { name: 'Resend in 45s' })).toBeDisabled()
+
+    act(() => vi.advanceTimersByTime(30_000))
+    expect(screen.getByRole('button', { name: 'Resend in 15s' })).toBeDisabled()
+    act(() => vi.advanceTimersByTime(15_000))
+    expect(screen.getByRole('button', { name: 'Resend code' })).toBeEnabled()
+
+    requestPhoneOtp.mockRejectedValueOnce(new Error('Too many requests (429)'))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Resend code' }))
+    })
+    expect(screen.getByRole('button', { name: 'Resend in 30s' })).toBeDisabled()
+
+    act(() => vi.advanceTimersByTime(30_000))
+    requestPhoneOtp.mockRejectedValueOnce(new Error('Rate limit: retry after -5 seconds'))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Resend code' }))
+    })
+    expect(screen.getByRole('button', { name: 'Resend in 30s' })).toBeDisabled()
+
+    act(() => vi.advanceTimersByTime(30_000))
+    requestPhoneOtp.mockRejectedValueOnce(
+      new Error('Rate limit: please wait 30 minutes before trying again.'),
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Resend code' }))
+    })
+    expect(screen.getByRole('button', { name: 'Resend in 600s' })).toBeDisabled()
+
+    fireEvent.change(screen.getByLabelText('Digit 1 of 6'), {
+      target: { value: '123456' },
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Verify and continue' }))
+    })
+    expect(screen.getByRole('button', { name: 'Verifying…' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Use another number' })).toBeDisabled()
+
+    await act(async () => {
+      resolveVerify()
+    })
+  })
 })

@@ -158,7 +158,7 @@ describe('authentication session and legacy access', () => {
     expect(screen.queryByText('Private account')).not.toBeInTheDocument()
   })
 
-  it('keeps the existing email/password sign-in available', async () => {
+  it('keeps the existing email/password sign-in available as a secondary option', async () => {
     const user = userEvent.setup()
     render(
       <QueryClientProvider client={new QueryClient()}>
@@ -170,8 +170,11 @@ describe('authentication session and legacy access', () => {
       </QueryClientProvider>,
     )
 
+    expect(screen.getByText('+91')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Send OTP' })).toBeInTheDocument()
+
     await user.click(
-      screen.getByRole('button', { name: 'Sign in with email and password' }),
+      screen.getByRole('button', { name: 'Continue with email' }),
     )
     fireEvent.change(screen.getByLabelText('Email'), {
       target: { value: 'legacy@example.test' },

@@ -12,11 +12,28 @@ type PhoneOtpFormProps = {
   mode: PhoneAuthMode
   fullName?: string
   email?: string
+  beforeRequestOtp?: () => string | null
   onVerified: () => void
 }
 
 const OTP_LENGTH = 6
-const RESEND_COOLDOWN_SECONDS = 30
+const DEFAULT_RESEND_COOLDOWN_SECONDS = 30
+const MAX_RESEND_COOLDOWN_SECONDS = 600
+
+function getRateLimitCooldownSeconds(message: string): number {
+  const minuteMatch =
+    /(?:^|[^0-9-])(\d+)\s*(?:minutes?|mins?|m)(?=$|[^a-z0-9])/i.exec(message)
+  const secondMatch =
+    /(?:^|[^0-9-])(\d+)\s*(?:seconds?|secs?|s)(?=$|[^a-z0-9])/i.exec(message)
+  const minutes = minuteMatch ? Number(minuteMatch[1]) : 0
+  const seconds = secondMatch ? Number(secondMatch[1]) : 0
+  const totalSeconds = minutes * 60 + seconds
+
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) {
+    return DEFAULT_RESEND_COOLDOWN_SECONDS
+  }
+  return Math.min(totalSeconds, MAX_RESEND_COOLDOWN_SECONDS)
+}
 
 function extractErrorMessage(error: unknown): string {
   if (error instanceof Error) {
@@ -33,6 +50,16 @@ function extractErrorMessage(error: unknown): string {
   return ''
 }
 
+function isRateLimitErrorMessage(normalized: string): boolean {
+  return (
+    normalized.includes('rate limit') ||
+    normalized.includes('too many') ||
+    normalized.includes('429') ||
+    normalized.includes('security purposes') ||
+    normalized.includes('only request this after')
+  )
+}
+
 function getPhoneAuthError(error: unknown, mode: PhoneAuthMode): string {
   const message = extractErrorMessage(error)
   const normalized = message.toLowerCase()
@@ -43,11 +70,7 @@ function getPhoneAuthError(error: unknown, mode: PhoneAuthMode): string {
   if (normalized.includes('invalid') || normalized.includes('token')) {
     return 'That code is not valid. Check it and try again, or request a new code.'
   }
-  if (
-    normalized.includes('rate limit') ||
-    normalized.includes('too many') ||
-    normalized.includes('429')
-  ) {
+  if (isRateLimitErrorMessage(normalized)) {
     return 'Too many attempts. Please wait a little before trying again.'
   }
   if (
@@ -85,22 +108,42 @@ function getPhoneAuthError(error: unknown, mode: PhoneAuthMode): string {
   return message || 'We could not complete phone verification. Please try again.'
 }
 
-function getNationalNumber(value: string): string {
-  const digits = value.replace(/\D/g, '')
-  if (digits.length === 12 && digits.startsWith('91')) {
-    return digits.slice(2)
+const INDIAN_MOBILE_PATTERN = /^[6-9][0-9]{9}$/
+
+function normalizeIndianMobile(value: string): string | null {
+  const trimmed = value.trim()
+  if (!trimmed || !/^\+?[0-9()\s-]+$/.test(trimmed)) {
+    return null
   }
-  return digits.slice(0, 10)
+
+  const hasPlus = trimmed.startsWith('+')
+  const digits = trimmed.replace(/\D/g, '')
+
+  let national: string | null = null
+  if (hasPlus) {
+    if (digits.length === 12 && digits.startsWith('91')) {
+      national = digits.slice(2)
+    }
+  } else if (digits.length === 10) {
+    national = digits
+  } else if (digits.length === 11 && digits.startsWith('0')) {
+    national = digits.slice(1)
+  } else if (digits.length === 12 && digits.startsWith('91')) {
+    national = digits.slice(2)
+  }
+
+  return national && INDIAN_MOBILE_PATTERN.test(national) ? national : null
 }
 
 export function PhoneOtpForm({
   mode,
   fullName,
   email,
+  beforeRequestOtp,
   onVerified,
 }: PhoneOtpFormProps) {
   const { requestPhoneOtp, verifyPhoneOtp, isConfigured } = useAuth()
-  const [nationalNumber, setNationalNumber] = useState('')
+  const [phoneInput, setPhoneInput] = useState('')
   const [otp, setOtp] = useState<string[]>(Array(OTP_LENGTH).fill(''))
   const [stage, setStage] = useState<'phone' | 'code'>('phone')
   const [error, setError] = useState<string | null>(null)
@@ -109,7 +152,14 @@ export function PhoneOtpForm({
   const [resendAvailableAt, setResendAvailableAt] = useState(0)
   const [now, setNow] = useState(0)
   const inputRefs = useRef<Array<HTMLInputElement | null>>([])
-  const phone = `+91${nationalNumber}`
+  const normalizedNationalNumber = normalizeIndianMobile(phoneInput)
+  const phone = normalizedNationalNumber ? `+91${normalizedNationalNumber}` : ''
+  const trimmedPhoneInput = phoneInput.trim()
+  const enteredDigitsCount = trimmedPhoneInput.replace(/\D/g, '').length
+  const hasInvalidPhoneInput =
+    Boolean(trimmedPhoneInput) &&
+    normalizedNationalNumber === null &&
+    (enteredDigitsCount >= 10 || !/^\+?[0-9()\s-]+$/.test(trimmedPhoneInput))
   const secondsUntilResend = Math.max(
     0,
     Math.ceil((resendAvailableAt - now) / 1000),
@@ -120,6 +170,7 @@ export function PhoneOtpForm({
       return
     }
 
+    inputRefs.current[0]?.focus()
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [stage])
@@ -159,7 +210,18 @@ export function PhoneOtpForm({
   }, [stage])
 
   async function requestCode() {
-    if (sending || nationalNumber.length !== 10) {
+    if (sending || verifying || !normalizedNationalNumber) {
+      if (hasInvalidPhoneInput) {
+        setError(
+          'Enter a valid 10-digit Indian mobile number (with optional +91 or 0 prefix) starting with 6, 7, 8, or 9.',
+        )
+      }
+      return
+    }
+
+    const preflightError = beforeRequestOtp?.()
+    if (preflightError) {
+      setError(preflightError)
       return
     }
 
@@ -175,9 +237,18 @@ export function PhoneOtpForm({
       )
       setOtp(Array(OTP_LENGTH).fill(''))
       setStage('code')
-      setNow(Date.now())
-      setResendAvailableAt(Date.now() + RESEND_COOLDOWN_SECONDS * 1000)
+      const issuedAt = Date.now()
+      setNow(issuedAt)
+      setResendAvailableAt(issuedAt + DEFAULT_RESEND_COOLDOWN_SECONDS * 1000)
     } catch (caught: unknown) {
+      const message = extractErrorMessage(caught)
+      const normalized = message.toLowerCase()
+      if (stage === 'code' && isRateLimitErrorMessage(normalized)) {
+        const throttledAt = Date.now()
+        const cooldownSeconds = getRateLimitCooldownSeconds(message)
+        setNow(throttledAt)
+        setResendAvailableAt(throttledAt + cooldownSeconds * 1000)
+      }
       setError(getPhoneAuthError(caught, mode))
     } finally {
       setSending(false)
@@ -241,7 +312,7 @@ export function PhoneOtpForm({
 
   function useAnotherNumber() {
     setStage('phone')
-    setNationalNumber('')
+    setPhoneInput('')
     setOtp(Array(OTP_LENGTH).fill(''))
     setError(null)
     setResendAvailableAt(0)
@@ -250,7 +321,7 @@ export function PhoneOtpForm({
   return (
     <div className="space-y-5">
       {stage === 'phone' ? (
-        <form className="space-y-5" onSubmit={(event) => void sendCode(event)}>
+        <form className="space-y-5" onSubmit={(event) => void sendCode(event)} noValidate>
           <label className="block text-sm font-medium" htmlFor="mobile-number">
             Mobile number
             <span className="mt-2 flex rounded-xl border border-line bg-card focus-within:outline focus-within:outline-2 focus-within:outline-chili">
@@ -265,21 +336,31 @@ export function PhoneOtpForm({
                 inputMode="tel"
                 autoComplete="tel-national"
                 placeholder="98765 43210"
-                pattern="[6-9][0-9]{9}"
-                minLength={10}
-                maxLength={10}
                 required
-                value={nationalNumber}
-                onChange={(event) =>
-                  setNationalNumber(getNationalNumber(event.target.value))
-                }
+                aria-invalid={hasInvalidPhoneInput}
+                value={phoneInput}
+                onChange={(event) => {
+                  setPhoneInput(event.target.value)
+                  if (error) {
+                    setError(null)
+                  }
+                }}
               />
             </span>
           </label>
           <p className="-mt-3 text-sm text-ink-muted">
-            We will send a six-digit verification code by SMS.
+            Enter your 10-digit Indian mobile number. We will send a six-digit verification code by SMS.
           </p>
-          {error ? <p className="text-sm text-red-700" role="alert">{error}</p> : null}
+          {hasInvalidPhoneInput ? (
+            <p className="text-sm text-red-700" role="alert">
+              Enter a valid 10-digit Indian mobile number (with optional +91 or 0 prefix) starting with 6, 7, 8, or 9.
+            </p>
+          ) : null}
+          {error && !hasInvalidPhoneInput ? (
+            <p className="text-sm text-red-700" role="alert">
+              {error}
+            </p>
+          ) : null}
           {!isConfigured ? (
             <p className="text-sm text-red-700" role="alert">
               Configure Supabase Auth to enable phone verification.
@@ -288,15 +369,15 @@ export function PhoneOtpForm({
           <Button
             className="w-full sm:w-auto"
             type="submit"
-            disabled={sending || !isConfigured || nationalNumber.length !== 10}
+            disabled={sending || !isConfigured || !normalizedNationalNumber}
           >
             {sending ? 'Sending code…' : 'Send OTP'}
           </Button>
         </form>
       ) : (
         <form className="space-y-5" onSubmit={(event) => void verifyCode(event)}>
-          <p className="text-sm text-ink-muted">
-            Enter the six-digit code sent to <strong>+91 {nationalNumber}</strong>.
+          <p className="text-sm text-ink-muted" role="status">
+            Enter the six-digit code sent to <strong>+91 {normalizedNationalNumber}</strong>.
           </p>
           <div
             className="flex justify-between gap-2"
@@ -341,7 +422,7 @@ export function PhoneOtpForm({
             </Button>
             <Button
               variant="ghost"
-              disabled={sending || secondsUntilResend > 0}
+              disabled={sending || verifying || secondsUntilResend > 0}
               onClick={() => void requestCode()}
             >
               {sending
@@ -354,6 +435,7 @@ export function PhoneOtpForm({
           <button
             className={buttonClassName('ghost', 'px-3 py-1')}
             type="button"
+            disabled={sending || verifying}
             onClick={useAnotherNumber}
           >
             Use another number
