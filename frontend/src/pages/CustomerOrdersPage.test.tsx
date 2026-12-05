@@ -1,0 +1,283 @@
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Session } from '@supabase/supabase-js'
+import { AuthContext, type AuthContextValue } from '@/auth/AuthContext'
+import { CustomerOrdersPage } from '@/pages/CustomerOrdersPage'
+import { fetchMyOrderPickupCode, fetchMyOrders, fetchOrder } from '@/lib/api'
+import type { CustomerOrder } from '@/types'
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return {
+    ...actual,
+    fetchMyOrders: vi.fn(),
+    fetchOrder: vi.fn(),
+    fetchMyOrderPickupCode: vi.fn(),
+  }
+})
+
+const customerSession: Session = {
+  access_token: 'test-access-token',
+  refresh_token: 'test-refresh-token',
+  expires_in: 3600,
+  expires_at: 1_900_000_000,
+  token_type: 'bearer',
+  user: {
+    id: 'customer-1',
+    app_metadata: {},
+    user_metadata: { full_name: 'Asha Rao' },
+    aud: 'authenticated',
+    created_at: '2026-01-01T00:00:00.000Z',
+    phone: '+919876543210',
+    phone_confirmed_at: '2026-12-01T10:00:00.000Z',
+  },
+}
+
+function makeOrder(overrides: Partial<CustomerOrder> = {}): CustomerOrder {
+  return {
+    id: 'order-1',
+    order_number: 'BL-101',
+    restaurant: {
+      name: 'Campus Cafe',
+      slug: 'campus-cafe',
+    },
+    subtotal: '120.00',
+    commission_amount: '6.00',
+    restaurant_amount: '114.00',
+    total_amount: '120.00',
+    order_status: 'preparing',
+    payment_status: 'success',
+    order_location_type: 'campus',
+    customer_location: 'Hostel H1, Room 204',
+    special_instructions: 'No onions',
+    created_at: '2026-12-05T10:00:00.000Z',
+    updated_at: '2026-12-05T10:05:00.000Z',
+    items: [
+      {
+        menu_item_id: 'item-1',
+        item_name: 'Veg Bowl',
+        unit_price: '60.00',
+        quantity: 2,
+        line_total: '120.00',
+      },
+    ],
+    refund: null,
+    pickup_code: null,
+    pickup_code_expires_at: null,
+    pickup_code_redeemed_at: null,
+    ...overrides,
+  }
+}
+
+function renderCustomerOrdersPage(initialPath = '/orders') {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const authValue: AuthContextValue = {
+    session: customerSession,
+    loading: false,
+    isConfigured: true,
+    initializationError: null,
+    requestPhoneOtp: vi.fn(),
+    verifyPhoneOtp: vi.fn(),
+    signOut: vi.fn(),
+  }
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <AuthContext.Provider value={authValue}>
+        <MemoryRouter initialEntries={[initialPath]}>
+          <Routes>
+            <Route path="/orders" element={<CustomerOrdersPage />} />
+            <Route path="/orders/:orderId" element={<CustomerOrdersPage />} />
+          </Routes>
+        </MemoryRouter>
+      </AuthContext.Provider>
+    </QueryClientProvider>,
+  )
+}
+
+describe('CustomerOrdersPage tracking and pickup code experience', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+  })
+
+  afterEach(() => {
+    cleanup()
+  })
+
+  it('shows accessible reduced-motion skeleton loading then empty state when no orders exist', async () => {
+    vi.mocked(fetchMyOrders).mockResolvedValue([])
+    renderCustomerOrdersPage()
+
+    const status = screen.getByRole('status')
+    expect(status).toHaveAttribute('aria-busy', 'true')
+    expect(status).toHaveTextContent('Loading your orders…')
+    expect(status.querySelector('.motion-reduce\\:animate-none')).not.toBeNull()
+    expect(
+      await screen.findByText('You have not placed any orders yet.'),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Browse restaurants' })).toHaveAttribute(
+      'href',
+      '/#restaurants',
+    )
+  })
+
+  it('shows error state and retries loading customer orders', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchMyOrders)
+      .mockRejectedValueOnce(new Error('Network offline'))
+      .mockResolvedValueOnce([])
+
+    renderCustomerOrdersPage()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Network offline')
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+
+    expect(
+      await screen.findByText('You have not placed any orders yet.'),
+    ).toBeInTheDocument()
+  })
+
+  it('renders order details, CAMPUS/OUTSIDE location, and retrieves active 4-digit pickup code on ready_for_pickup', async () => {
+    const user = userEvent.setup()
+    const preparingOrder = makeOrder()
+    const readyOrder = makeOrder({
+      id: 'order-2',
+      order_number: 'BL-102',
+      order_status: 'ready_for_pickup',
+      order_location_type: 'outside',
+      customer_location: 'Opposite East Gate',
+      pickup_code: null,
+      pickup_code_expires_at: '2026-12-20T10:00:00.000Z',
+    })
+
+    vi.mocked(fetchMyOrders).mockResolvedValue([preparingOrder, readyOrder])
+    vi.mocked(fetchOrder).mockImplementation(async (orderId) =>
+      orderId === 'order-2' ? readyOrder : preparingOrder,
+    )
+    vi.mocked(fetchMyOrderPickupCode).mockResolvedValue({
+      order_id: 'order-2',
+      order_number: 'BL-102',
+      order_status: 'ready_for_pickup',
+      pickup_code: '4821',
+      expires_at: '2099-12-20T10:00:00.000Z',
+      redeemed_at: null,
+    })
+
+    renderCustomerOrdersPage()
+
+    expect(
+      await screen.findByText(/Your four-digit pickup code will appear here/),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Campus pickup')).toBeInTheDocument()
+    expect(screen.getByText('Hostel H1, Room 204')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /BL-102/i }))
+
+    expect(
+      await screen.findByLabelText('Four-digit pickup code'),
+    ).toHaveTextContent('4821')
+    expect(screen.getByText('Outside Campus pickup')).toBeInTheDocument()
+    expect(screen.getByText('Opposite East Gate')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Refresh code' }))
+    await waitFor(() => {
+      expect(fetchMyOrderPickupCode).toHaveBeenCalledWith(
+        'order-2',
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      )
+    })
+  })
+
+  it('aborts in-flight pickup code refresh when user switches orders', async () => {
+    const user = userEvent.setup()
+    const readyOrderOne = makeOrder({
+      id: 'order-1',
+      order_number: 'BL-101',
+      order_status: 'ready_for_pickup',
+      pickup_code: '1111',
+      pickup_code_expires_at: '2099-12-20T10:00:00.000Z',
+    })
+    const secondOrder = makeOrder({
+      id: 'order-2',
+      order_number: 'BL-102',
+      order_status: 'preparing',
+      pickup_code: null,
+    })
+
+    let capturedSignal: AbortSignal | undefined
+    vi.mocked(fetchMyOrders).mockResolvedValue([readyOrderOne, secondOrder])
+    vi.mocked(fetchOrder).mockImplementation(async (orderId) =>
+      orderId === 'order-2' ? secondOrder : readyOrderOne,
+    )
+    vi.mocked(fetchMyOrderPickupCode).mockImplementation(
+      (_orderId, options) =>
+        new Promise((_resolve, reject) => {
+          capturedSignal = options?.signal
+          options?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'))
+          })
+        }),
+    )
+
+    renderCustomerOrdersPage()
+
+    expect(
+      await screen.findByLabelText('Four-digit pickup code'),
+    ).toHaveTextContent('1111')
+
+    await user.click(screen.getByRole('button', { name: 'Refresh code' }))
+    expect(capturedSignal?.aborted).toBe(false)
+
+    await user.click(screen.getByRole('button', { name: /BL-102/i }))
+
+    await waitFor(() => {
+      expect(capturedSignal?.aborted).toBe(true)
+    })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('shows expired pickup code notice when active code window has passed', async () => {
+    const expiredReadyOrder = makeOrder({
+      order_status: 'ready_for_pickup',
+      pickup_code: null,
+      pickup_code_expires_at: '2020-01-01T10:00:00.000Z',
+    })
+    vi.mocked(fetchMyOrders).mockResolvedValue([expiredReadyOrder])
+    vi.mocked(fetchOrder).mockResolvedValue(expiredReadyOrder)
+    vi.mocked(fetchMyOrderPickupCode).mockResolvedValue({
+      order_id: 'order-1',
+      order_number: 'BL-101',
+      order_status: 'ready_for_pickup',
+      pickup_code: null,
+      expires_at: '2020-01-01T10:00:00.000Z',
+      redeemed_at: null,
+    })
+
+    renderCustomerOrdersPage()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /This pickup code expired on/,
+    )
+    expect(screen.queryByLabelText('Four-digit pickup code')).not.toBeInTheDocument()
+  })
+
+  it('shows completed banner with redemption time and hides pickup code when completed', async () => {
+    const completedOrder = makeOrder({
+      order_status: 'completed',
+      pickup_code: null,
+      pickup_code_redeemed_at: '2026-12-05T11:30:00.000Z',
+    })
+    vi.mocked(fetchMyOrders).mockResolvedValue([completedOrder])
+    vi.mocked(fetchOrder).mockResolvedValue(completedOrder)
+
+    renderCustomerOrdersPage('/orders/order-1')
+
+    expect(await screen.findByText('Order completed')).toBeInTheDocument()
+    expect(screen.getByText(/Pickup verified on/)).toBeInTheDocument()
+    expect(fetchMyOrderPickupCode).not.toHaveBeenCalled()
+  })
+})

@@ -197,6 +197,15 @@ export type OrderItemSnapshot = {
   line_total: string
 }
 
+export type CustomerOrderRefund = {
+  status: string
+  amount: string
+  currency: string
+  reason: string
+  created_at: string
+  processed_at: string | null
+}
+
 export type CustomerOrder = {
   id: string
   order_number: string
@@ -216,4 +225,42 @@ export type CustomerOrder = {
   created_at: string
   updated_at: string
   items: OrderItemSnapshot[]
+  refund?: CustomerOrderRefund | null
+  pickup_code?: string | null
+  pickup_code_expires_at?: string | null
+  pickup_code_redeemed_at?: string | null
+}
+
+export type CustomerPickupCode = {
+  order_id: string
+  order_number: string
+  order_status: OrderStatus
+  pickup_code: string | null
+  expires_at: string | null
+  redeemed_at: string | null
+}
+
+export type RestaurantOrderItem = {
+  item_name: string
+  unit_price: string
+  quantity: number
+  line_total: string
+}
+
+export type RestaurantOrder = {
+  id: string
+  order_number: string
+  restaurant_id: string
+  total_amount: string
+  order_status: OrderStatus
+  payment_status: PaymentStatus
+  order_location_type: OrderLocationType | null
+  customer_location: string | null
+  special_instructions: string | null
+  created_at: string
+  updated_at: string
+  pickup_expires_at: string | null
+  pickup_redeemed_at: string | null
+  pickup_locked_until: string | null
+  items: RestaurantOrderItem[]
 }

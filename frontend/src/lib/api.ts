@@ -17,8 +17,11 @@ import type {
   PublicRestaurantMenu,
   CustomerOrder,
   OrderCreateRequest,
+  OrderStatus,
+  CustomerPickupCode,
   PaymentAttempt,
   CheckoutVerification,
+  RestaurantOrder,
 } from '@/types'
 
 export type HealthResponse = {
@@ -43,19 +46,37 @@ export class ApiError extends Error {
 
 function getErrorMessage(status: number): string {
   switch (status) {
+    case 400:
+      return 'The request could not be processed. Check your input and try again.'
     case 401:
       return 'Please sign in again to continue.'
     case 403:
       return 'You do not have permission to perform this action.'
     case 404:
-      return 'The requested restaurant or menu resource could not be found.'
+      return 'The requested resource could not be found.'
     case 409:
       return 'This change conflicts with existing data. Check the details and try again.'
     case 422:
       return 'Some submitted details are invalid. Please review the form.'
+    case 429:
+      return 'Too many attempts. Please wait a little before trying again.'
     default:
       return 'The request could not be completed. Please try again.'
   }
+}
+
+async function readErrorMessage(response: Response): Promise<string> {
+  if (response.status >= 400 && response.status < 500) {
+    try {
+      const body = (await response.json()) as { detail?: unknown }
+      if (typeof body?.detail === 'string' && body.detail.trim()) {
+        return body.detail
+      }
+    } catch {
+      // Fall back to standard status message when body is not JSON.
+    }
+  }
+  return getErrorMessage(response.status)
 }
 
 async function authenticatedRequest<T>(
@@ -82,10 +103,10 @@ async function authenticatedRequest<T>(
 
   const response = await fetch(
     `${env.apiBaseUrl.replace(/\/$/, '')}${path}`,
-    { ...init, headers },
+    { cache: 'no-store', ...init, headers },
   )
   if (!response.ok) {
-    throw new ApiError(response.status, getErrorMessage(response.status))
+    throw new ApiError(response.status, await readErrorMessage(response))
   }
   if (response.status === 204) {
     return undefined as T
@@ -102,7 +123,7 @@ async function publicRequest<T>(path: string): Promise<T> {
     `${env.apiBaseUrl.replace(/\/$/, '')}${path}`,
   )
   if (!response.ok) {
-    throw new ApiError(response.status, getErrorMessage(response.status))
+    throw new ApiError(response.status, await readErrorMessage(response))
   }
   return (await response.json()) as T
 }
@@ -132,13 +153,40 @@ export function createOrder(
   })
 }
 
-export function fetchMyOrders(): Promise<CustomerOrder[]> {
-  return authenticatedRequest<CustomerOrder[]>('/orders/mine')
+export function fetchMyOrders(
+  options?: { limit?: number; offset?: number; signal?: AbortSignal },
+): Promise<CustomerOrder[]> {
+  const params = new URLSearchParams()
+  if (options?.limit !== undefined) {
+    params.set('limit', String(options.limit))
+  }
+  if (options?.offset !== undefined) {
+    params.set('offset', String(options.offset))
+  }
+  const query = params.toString()
+  return authenticatedRequest<CustomerOrder[]>(
+    query ? `/orders/mine?${query}` : '/orders/mine',
+    { signal: options?.signal },
+  )
 }
 
-export function fetchOrder(orderId: string): Promise<CustomerOrder> {
+export function fetchOrder(
+  orderId: string,
+  options?: { signal?: AbortSignal },
+): Promise<CustomerOrder> {
   return authenticatedRequest<CustomerOrder>(
     `/orders/${encodeURIComponent(orderId)}`,
+    { signal: options?.signal },
+  )
+}
+
+export function fetchMyOrderPickupCode(
+  orderId: string,
+  options?: { signal?: AbortSignal },
+): Promise<CustomerPickupCode> {
+  return authenticatedRequest<CustomerPickupCode>(
+    `/orders/${encodeURIComponent(orderId)}/pickup-code`,
+    { signal: options?.signal },
   )
 }
 
@@ -312,6 +360,97 @@ export function updateRestaurantMenuItemAvailability(
   return authenticatedRequest<RestaurantMenuItem>(
     `/restaurants/${encodeURIComponent(restaurantId)}/menu/items/${encodeURIComponent(itemId)}/availability`,
     { method: 'PATCH', body: JSON.stringify({ is_available: isAvailable }) },
+  )
+}
+
+export function fetchRestaurantOrders(
+  restaurantId: string,
+  options?: {
+    limit?: number
+    offset?: number
+    orderStatus?: OrderStatus
+    signal?: AbortSignal
+  },
+): Promise<RestaurantOrder[]> {
+  const params = new URLSearchParams()
+  if (options?.limit !== undefined) {
+    params.set('limit', String(options.limit))
+  }
+  if (options?.offset !== undefined) {
+    params.set('offset', String(options.offset))
+  }
+  if (options?.orderStatus !== undefined) {
+    params.set('order_status', options.orderStatus)
+  }
+  const query = params.toString()
+  return authenticatedRequest<RestaurantOrder[]>(
+    query
+      ? `/restaurants/${encodeURIComponent(restaurantId)}/orders?${query}`
+      : `/restaurants/${encodeURIComponent(restaurantId)}/orders`,
+    { signal: options?.signal },
+  )
+}
+
+export function fetchRestaurantOrder(
+  restaurantId: string,
+  orderId: string,
+  options?: { signal?: AbortSignal },
+): Promise<RestaurantOrder> {
+  return authenticatedRequest<RestaurantOrder>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/orders/${encodeURIComponent(orderId)}`,
+    { signal: options?.signal },
+  )
+}
+
+export function acceptRestaurantOrder(
+  restaurantId: string,
+  orderId: string,
+): Promise<RestaurantOrder> {
+  return authenticatedRequest<RestaurantOrder>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/orders/${encodeURIComponent(orderId)}/accept`,
+    { method: 'POST' },
+  )
+}
+
+export function prepareRestaurantOrder(
+  restaurantId: string,
+  orderId: string,
+): Promise<RestaurantOrder> {
+  return authenticatedRequest<RestaurantOrder>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/orders/${encodeURIComponent(orderId)}/preparing`,
+    { method: 'POST' },
+  )
+}
+
+export function readyRestaurantOrder(
+  restaurantId: string,
+  orderId: string,
+): Promise<RestaurantOrder> {
+  return authenticatedRequest<RestaurantOrder>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/orders/${encodeURIComponent(orderId)}/ready`,
+    { method: 'POST' },
+  )
+}
+
+export function rejectRestaurantOrder(
+  restaurantId: string,
+  orderId: string,
+  reason: string,
+): Promise<RestaurantOrder> {
+  return authenticatedRequest<RestaurantOrder>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/orders/${encodeURIComponent(orderId)}/reject`,
+    { method: 'POST', body: JSON.stringify({ reason }) },
+  )
+}
+
+export function verifyRestaurantOrderPickup(
+  restaurantId: string,
+  orderId: string,
+  pickupCode: string,
+): Promise<RestaurantOrder> {
+  return authenticatedRequest<RestaurantOrder>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/orders/${encodeURIComponent(orderId)}/verify-pickup`,
+    { method: 'POST', body: JSON.stringify({ pickup_code: pickupCode }) },
   )
 }
 

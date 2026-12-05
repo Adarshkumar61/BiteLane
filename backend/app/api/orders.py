@@ -1,18 +1,27 @@
 import hashlib
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from app.auth.dependencies import get_customer_profile
-from app.core.config import PLATFORM_COMMISSION_RATE
+from app.core.config import PLATFORM_COMMISSION_RATE, Settings, get_settings
 from app.db.session import get_db
 from app.models import (
     MenuCategory,
@@ -26,6 +35,15 @@ from app.models import (
     Profile,
     Restaurant,
     RestaurantStatus,
+)
+from app.services.pickup_verification import (
+    PickupCodeCryptoError,
+    as_utc,
+    decrypt_pickup_code,
+)
+from app.services.rate_limit import (
+    client_ip_from_request,
+    pickup_code_read_rate_limiter,
 )
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -112,6 +130,18 @@ class OrderResponse(BaseModel):
     updated_at: datetime
     items: list[OrderItemSnapshotResponse]
     refund: Optional[OrderRefundResponse]
+    pickup_code: Optional[str] = None
+    pickup_code_expires_at: Optional[datetime] = None
+    pickup_code_redeemed_at: Optional[datetime] = None
+
+
+class CustomerPickupCodeResponse(BaseModel):
+    order_id: UUID
+    order_number: str
+    order_status: str
+    pickup_code: Optional[str]
+    expires_at: Optional[datetime]
+    redeemed_at: Optional[datetime]
 
 
 def _payload_hash(order_request: OrderCreate) -> str:
@@ -151,9 +181,15 @@ def _load_order(
             selectinload(Order.restaurant),
             selectinload(Order.items),
             selectinload(Order.refunds),
+            selectinload(Order.pickup_verification),
         )
         .where(Order.id == order_id, Order.customer_id == customer_id)
     )
+
+
+def _set_no_store_headers(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
 
 
 def _find_idempotent_order(
@@ -167,6 +203,7 @@ def _find_idempotent_order(
             selectinload(Order.restaurant),
             selectinload(Order.items),
             selectinload(Order.refunds),
+            selectinload(Order.pickup_verification),
         )
         .where(
             Order.customer_id == customer_id,
@@ -175,8 +212,49 @@ def _find_idempotent_order(
     )
 
 
-def _order_response(order: Order) -> OrderResponse:
+def _extract_customer_pickup_details(
+    order: Order,
+    settings: Settings,
+    now: datetime,
+) -> tuple[Optional[str], Optional[datetime], Optional[datetime]]:
+    verification = order.pickup_verification
+    if verification is None:
+        return None, None, None
+
+    expires_at = as_utc(verification.expires_at)
+    redeemed_at = (
+        as_utc(verification.redeemed_at)
+        if verification.redeemed_at is not None
+        else None
+    )
+    is_active = (
+        order.order_status == OrderStatus.READY_FOR_PICKUP.value
+        and redeemed_at is None
+        and expires_at > now
+    )
+    if not is_active:
+        return None, verification.expires_at, verification.redeemed_at
+
+    try:
+        pickup_code = decrypt_pickup_code(
+            order.id,
+            verification.code_ciphertext,
+            settings,
+        )
+    except PickupCodeCryptoError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Pickup verification is temporarily unavailable.",
+        ) from error
+    return pickup_code, verification.expires_at, verification.redeemed_at
+
+
+def _order_response(order: Order, settings: Settings) -> OrderResponse:
     refund = next(iter(order.refunds), None)
+    now = datetime.now(timezone.utc)
+    pickup_code, pickup_code_expires_at, pickup_code_redeemed_at = (
+        _extract_customer_pickup_details(order, settings, now)
+    )
     return OrderResponse(
         id=order.id,
         order_number=order.order_number,
@@ -223,6 +301,9 @@ def _order_response(order: Order) -> OrderResponse:
             if refund is not None
             else None
         ),
+        pickup_code=pickup_code,
+        pickup_code_expires_at=pickup_code_expires_at,
+        pickup_code_redeemed_at=pickup_code_redeemed_at,
     )
 
 
@@ -230,6 +311,7 @@ def _return_existing_order(
     existing: Order,
     request_hash: str,
     response: Response,
+    settings: Settings,
 ) -> OrderResponse:
     if existing.idempotency_payload_hash != request_hash:
         raise HTTPException(
@@ -237,7 +319,7 @@ def _return_existing_order(
             detail=_IDEMPOTENCY_CONFLICT,
         )
     response.status_code = status.HTTP_200_OK
-    return _order_response(existing)
+    return _order_response(existing, settings)
 
 
 @router.post(
@@ -256,12 +338,14 @@ def create_order(
     ),
     profile: Profile = Depends(get_customer_profile),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> OrderResponse:
+    _set_no_store_headers(response)
     customer_id = profile.id
     request_hash = _payload_hash(order_request)
     existing = _find_idempotent_order(db, customer_id, idempotency_key)
     if existing is not None:
-        return _return_existing_order(existing, request_hash, response)
+        return _return_existing_order(existing, request_hash, response, settings)
 
     restaurant = db.scalar(
         select(Restaurant)
@@ -391,7 +475,7 @@ def create_order(
         db.rollback()
         existing = _find_idempotent_order(db, customer_id, idempotency_key)
         if existing is not None:
-            return _return_existing_order(existing, request_hash, response)
+            return _return_existing_order(existing, request_hash, response, settings)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="The order conflicts with existing data. Review your cart and retry.",
@@ -403,37 +487,85 @@ def create_order(
     created_order = _load_order(db, order.id, customer_id)
     if created_order is None:
         raise RuntimeError("The created order could not be loaded.")
-    return _order_response(created_order)
+    return _order_response(created_order, settings)
 
 
 @router.get("/mine", response_model=list[OrderResponse])
 def list_my_orders(
+    response: Response,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     profile: Profile = Depends(get_customer_profile),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> list[OrderResponse]:
+    _set_no_store_headers(response)
     orders = db.scalars(
         select(Order)
         .options(
             selectinload(Order.restaurant),
             selectinload(Order.items),
             selectinload(Order.refunds),
+            selectinload(Order.pickup_verification),
         )
         .where(Order.customer_id == profile.id)
         .order_by(Order.created_at.desc(), Order.id)
+        .limit(limit)
+        .offset(offset)
     ).all()
-    return [_order_response(order) for order in orders]
+    return [_order_response(order, settings) for order in orders]
 
 
 @router.get("/{order_id}", response_model=OrderResponse)
 def get_my_order(
     order_id: UUID,
+    response: Response,
     profile: Profile = Depends(get_customer_profile),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> OrderResponse:
+    _set_no_store_headers(response)
     order = _load_order(db, order_id, profile.id)
     if order is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Order not found.",
         )
-    return _order_response(order)
+    return _order_response(order, settings)
+
+
+@router.get("/{order_id}/pickup-code", response_model=CustomerPickupCodeResponse)
+def get_my_order_pickup_code(
+    order_id: UUID,
+    request: Request,
+    response: Response,
+    profile: Profile = Depends(get_customer_profile),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> CustomerPickupCodeResponse:
+    _set_no_store_headers(response)
+    pickup_code_read_rate_limiter.check(
+        f"pickup-code:{profile.id}:{client_ip_from_request(request)}",
+        max_requests=settings.pickup_code_read_rate_limit_max,
+        window_seconds=60,
+        detail="Too many pickup code requests. Please wait before trying again.",
+    )
+    order = _load_order(db, order_id, profile.id)
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found.",
+        )
+    pickup_code, expires_at, redeemed_at = _extract_customer_pickup_details(
+        order,
+        settings,
+        datetime.now(timezone.utc),
+    )
+    return CustomerPickupCodeResponse(
+        order_id=order.id,
+        order_number=order.order_number,
+        order_status=order.order_status,
+        pickup_code=pickup_code,
+        expires_at=expires_at,
+        redeemed_at=redeemed_at,
+    )

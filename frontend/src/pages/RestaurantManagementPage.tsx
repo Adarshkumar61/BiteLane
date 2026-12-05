@@ -2,7 +2,7 @@ import { useState, type FormEvent, type ReactNode } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AppShell } from '@/components/layout/AppShell'
-import { Button } from '@/components/ui/Button'
+import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import {
   createRestaurantCategory,
@@ -653,6 +653,14 @@ export function RestaurantManagementPage() {
             <p className="mt-2 text-sm text-ink-muted">
               Your role: <span className="capitalize">{membership.role}</span>
             </p>
+            <div className="mt-4">
+              <Link
+                className={buttonClassName('primary')}
+                to={`/restaurants/${encodeURIComponent(restaurantId)}/orders`}
+              >
+                Manage orders
+              </Link>
+            </div>
             {success ? <p className="mt-5 text-sm text-sage" role="status">{success}</p> : null}
             {mutation.isError ? (
               <p className="mt-5 text-sm text-red-700" role="alert">

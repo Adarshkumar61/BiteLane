@@ -55,9 +55,14 @@ export function SiteHeader() {
           </Link>
           {!loading ? (
             session ? (
-              <Link to="/app" className={buttonClassName('ghost', 'px-4 py-2')}>
-                Account
-              </Link>
+              <>
+                <Link to="/orders" className={buttonClassName('ghost', 'px-4 py-2')}>
+                  Orders
+                </Link>
+                <Link to="/app" className={buttonClassName('ghost', 'px-4 py-2')}>
+                  Account
+                </Link>
+              </>
             ) : (
               <>
                 <Link to="/login" className="px-3 py-2 text-sm font-semibold">

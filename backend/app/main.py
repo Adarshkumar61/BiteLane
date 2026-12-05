@@ -4,12 +4,93 @@ from typing import AsyncIterator
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.router import api_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 
 logger = logging.getLogger("bitelane")
+
+
+class _PayloadTooLargeError(Exception):
+    pass
+
+
+class SecurityAndRequestLimitMiddleware:
+    """Enforce bounded request body size and baseline HTTP security headers."""
+
+    def __init__(self, app: ASGIApp, *, max_body_bytes: int) -> None:
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers") or [])
+        raw_content_length = headers.get(b"content-length")
+        if raw_content_length is not None:
+            try:
+                content_length = int(raw_content_length.decode("ascii"))
+            except ValueError:
+                response = JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid Content-Length header."},
+                )
+                await response(scope, receive, send)
+                return
+            if content_length > self.max_body_bytes:
+                response = JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request payload is too large."},
+                )
+                await response(scope, receive, send)
+                return
+
+        received_bytes = 0
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal received_bytes
+            message = await receive()
+            if message.get("type") == "http.request":
+                chunk = message.get("body", b"")
+                received_bytes += len(chunk)
+                if received_bytes > self.max_body_bytes:
+                    raise _PayloadTooLargeError()
+            return message
+
+        async def send_with_security_headers(message: Message) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+                raw_headers = list(message.get("headers") or [])
+                existing_names = {name.lower() for name, _ in raw_headers}
+                defaults = (
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                )
+                for header_name, header_value in defaults:
+                    if header_name not in existing_names:
+                        raw_headers.append((header_name, header_value))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, send_with_security_headers)
+        except _PayloadTooLargeError:
+            if not response_started:
+                response = JSONResponse(
+                    status_code=413,
+                    content={"detail": "Request payload is too large."},
+                )
+                await response(scope, receive, send_with_security_headers)
+                return
+            raise
 
 
 @asynccontextmanager
@@ -39,8 +120,18 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Idempotency-Key",
+            "X-Razorpay-Signature",
+            "x-razorpay-event-id",
+        ],
+    )
+    application.add_middleware(
+        SecurityAndRequestLimitMiddleware,
+        max_body_bytes=settings.max_request_body_bytes,
     )
     application.include_router(api_router)
     return application

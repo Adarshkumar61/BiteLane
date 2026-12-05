@@ -327,16 +327,33 @@ export function AccountPage() {
             {currentAccount.profileError}
           </p>
         ) : currentAccount.profile?.role === 'customer' ? (
-          <section className="mt-10">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <h2 className="font-display text-2xl font-semibold">Restaurant applications</h2>
-              <Link
-                className="rounded-full bg-chili px-4 py-2 text-sm font-semibold text-white"
-                to="/restaurants/apply"
-              >
-                Apply to register a restaurant
-              </Link>
-            </div>
+          <>
+            <section className="mt-10 rounded-2xl border border-line bg-card p-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="font-display text-2xl font-semibold">My orders</h2>
+                  <p className="mt-1 text-sm text-ink-muted">
+                    Track order progress and view active 4-digit pickup codes when ready.
+                  </p>
+                </div>
+                <Link
+                  className="rounded-full bg-chili px-4 py-2 text-sm font-semibold text-white"
+                  to="/orders"
+                >
+                  View my orders
+                </Link>
+              </div>
+            </section>
+            <section className="mt-10">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <h2 className="font-display text-2xl font-semibold">Restaurant applications</h2>
+                <Link
+                  className="rounded-full bg-chili px-4 py-2 text-sm font-semibold text-white"
+                  to="/restaurants/apply"
+                >
+                  Apply to register a restaurant
+                </Link>
+              </div>
             {currentAccount.applicationsError ? (
               <p className="mt-4 text-sm text-red-700" role="alert">
                 {currentAccount.applicationsError}
@@ -359,6 +376,7 @@ export function AccountPage() {
               </ul>
             )}
           </section>
+          </>
         ) : currentAccount.profile?.role === 'admin' ? (
           <Link
             className="mt-8 inline-block rounded-full bg-chili px-4 py-2 text-sm font-semibold text-white"

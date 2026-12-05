@@ -1,0 +1,352 @@
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Session } from '@supabase/supabase-js'
+import { AuthContext, type AuthContextValue } from '@/auth/AuthContext'
+import { RestaurantOrdersPage } from '@/pages/RestaurantOrdersPage'
+import {
+  acceptRestaurantOrder,
+  fetchMyRestaurants,
+  fetchRestaurant,
+  fetchRestaurantOrders,
+  prepareRestaurantOrder,
+  readyRestaurantOrder,
+  rejectRestaurantOrder,
+  verifyRestaurantOrderPickup,
+} from '@/lib/api'
+import type {
+  RestaurantMemberRole,
+  RestaurantMembership,
+  RestaurantOrder,
+} from '@/types'
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return {
+    ...actual,
+    acceptRestaurantOrder: vi.fn(),
+    fetchMyRestaurants: vi.fn(),
+    fetchRestaurant: vi.fn(),
+    fetchRestaurantOrders: vi.fn(),
+    prepareRestaurantOrder: vi.fn(),
+    readyRestaurantOrder: vi.fn(),
+    rejectRestaurantOrder: vi.fn(),
+    verifyRestaurantOrderPickup: vi.fn(),
+  }
+})
+
+const staffSession: Session = {
+  access_token: 'test-access-token',
+  refresh_token: 'test-refresh-token',
+  expires_in: 3600,
+  expires_at: 1_900_000_000,
+  token_type: 'bearer',
+  user: {
+    id: 'staff-1',
+    app_metadata: {},
+    user_metadata: { full_name: 'Kitchen Staff' },
+    aud: 'authenticated',
+    created_at: '2026-01-01T00:00:00.000Z',
+  },
+}
+
+function makeMembership(
+  role: RestaurantMemberRole = 'staff',
+  status: RestaurantMembership['status'] = 'approved',
+): RestaurantMembership {
+  return {
+    id: 'rest-1',
+    name: 'Campus Cafe',
+    status,
+    role,
+  }
+}
+
+function makeRestaurantOrder(
+  overrides: Partial<RestaurantOrder> = {},
+): RestaurantOrder {
+  return {
+    id: 'order-1',
+    order_number: 'BL-501',
+    restaurant_id: 'rest-1',
+    total_amount: '160.00',
+    order_status: 'pending_acceptance',
+    payment_status: 'success',
+    order_location_type: 'outside',
+    customer_location: 'Opposite East Gate',
+    special_instructions: 'Less spicy',
+    created_at: '2026-12-05T10:00:00.000Z',
+    updated_at: '2026-12-05T10:01:00.000Z',
+    pickup_expires_at: null,
+    pickup_redeemed_at: null,
+    pickup_locked_until: null,
+    items: [
+      {
+        item_name: 'Paneer Wrap',
+        unit_price: '80.00',
+        quantity: 2,
+        line_total: '160.00',
+      },
+    ],
+    ...overrides,
+  }
+}
+
+function renderRestaurantOrdersPage() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const authValue: AuthContextValue = {
+    session: staffSession,
+    loading: false,
+    isConfigured: true,
+    initializationError: null,
+    requestPhoneOtp: vi.fn(),
+    verifyPhoneOtp: vi.fn(),
+    signOut: vi.fn(),
+  }
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <AuthContext.Provider value={authValue}>
+        <MemoryRouter initialEntries={['/restaurants/rest-1/orders']}>
+          <Routes>
+            <Route
+              path="/restaurants/:restaurantId/orders"
+              element={<RestaurantOrdersPage />}
+            />
+          </Routes>
+        </MemoryRouter>
+      </AuthContext.Provider>
+    </QueryClientProvider>,
+  )
+}
+
+describe('RestaurantOrdersPage dashboard and pickup verification', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('owner')])
+    vi.mocked(fetchRestaurant).mockResolvedValue({
+      id: 'rest-1',
+      name: 'Campus Cafe',
+      slug: 'campus-cafe',
+      description: null,
+      address: 'Student Union',
+      phone: null,
+      logo_url: null,
+      status: 'approved',
+      created_at: '2026-12-01T08:00:00.000Z',
+      updated_at: '2026-12-01T08:00:00.000Z',
+    })
+  })
+
+  afterEach(() => {
+    cleanup()
+  })
+
+  it('shows accessible reduced-motion skeleton loading, retry on error, and empty state when no paid orders are queued', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchRestaurantOrders)
+      .mockRejectedValueOnce(new Error('Service temporarily busy'))
+      .mockResolvedValueOnce([])
+
+    renderRestaurantOrdersPage()
+
+    const status = await screen.findByRole('status')
+    expect(status).toHaveAttribute('aria-busy', 'true')
+    expect(status.querySelector('.motion-reduce\\:animate-none')).not.toBeNull()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Service temporarily busy',
+    )
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+
+    expect(
+      await screen.findByText(
+        'No paid orders are waiting for this restaurant right now.',
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('displays paid orders, location snapshot, items, never shows phone or Force Complete button across roles', async () => {
+    for (const role of ['owner', 'manager', 'staff'] as const) {
+      vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership(role)])
+      vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+        makeRestaurantOrder({ order_status: 'ready_for_pickup' }),
+      ])
+
+      const { container } = renderRestaurantOrdersPage()
+
+      expect(await screen.findByText('Opposite East Gate')).toBeInTheDocument()
+      expect(screen.getAllByText('OUTSIDE').length).toBeGreaterThanOrEqual(1)
+      expect(screen.getByText(/2 × Paneer Wrap/)).toBeInTheDocument()
+      expect(container.querySelector('a[href^="tel:"]')).toBeNull()
+      expect(screen.queryByRole('button', { name: /force complete/i })).toBeNull()
+      expect(
+        screen.queryByRole('button', { name: /^complete order$/i }),
+      ).toBeNull()
+      cleanup()
+    }
+  })
+
+  it('runs accept -> preparing -> ready -> verify pickup flow cleanly without double submission', async () => {
+    const user = userEvent.setup()
+    const pendingOrder = makeRestaurantOrder()
+    const acceptedOrder = makeRestaurantOrder({ order_status: 'accepted' })
+    const preparingOrder = makeRestaurantOrder({ order_status: 'preparing' })
+    const readyOrder = makeRestaurantOrder({
+      order_status: 'ready_for_pickup',
+      pickup_expires_at: '2099-12-06T10:00:00.000Z',
+    })
+    const completedOrder = makeRestaurantOrder({
+      order_status: 'completed',
+      pickup_redeemed_at: '2026-12-05T10:20:00.000Z',
+    })
+
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([pendingOrder])
+    vi.mocked(acceptRestaurantOrder).mockResolvedValue(acceptedOrder)
+    vi.mocked(prepareRestaurantOrder).mockResolvedValue(preparingOrder)
+    vi.mocked(readyRestaurantOrder).mockResolvedValue(readyOrder)
+
+    let resolveVerify!: (value: RestaurantOrder) => void
+    vi.mocked(verifyRestaurantOrderPickup).mockReturnValue(
+      new Promise<RestaurantOrder>((resolve) => {
+        resolveVerify = resolve
+      }),
+    )
+
+    renderRestaurantOrdersPage()
+
+    await user.click(await screen.findByRole('button', { name: 'Accept order' }))
+    expect(
+      await screen.findByRole('button', { name: 'Mark preparing' }),
+    ).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Mark preparing' }))
+    await user.click(
+      await screen.findByRole('button', { name: 'Mark ready for pickup' }),
+    )
+
+    expect(
+      await screen.findByText(/Ask the customer for their four-digit pickup code/i),
+    ).toBeInTheDocument()
+
+    const codeInput = screen.getByLabelText('Four-digit pickup code')
+    await user.type(codeInput, '7392')
+
+    const verifyButton = screen.getByRole('button', {
+      name: 'Verify & complete pickup',
+    })
+    await user.click(verifyButton)
+    expect(
+      screen.getByRole('button', { name: 'Verifying…' }),
+    ).toBeDisabled()
+    expect(verifyRestaurantOrderPickup).toHaveBeenCalledTimes(1)
+    expect(verifyRestaurantOrderPickup).toHaveBeenCalledWith(
+      'rest-1',
+      'order-1',
+      '7392',
+    )
+
+    resolveVerify(completedOrder)
+    expect(await screen.findByText('Completed')).toBeInTheDocument()
+    expect(screen.getByText(/Pickup verified on/)).toBeInTheDocument()
+  })
+
+  it('handles reject & refund confirmation workflow', async () => {
+    const user = userEvent.setup()
+    const pendingOrder = makeRestaurantOrder()
+    const rejectedOrder = makeRestaurantOrder({ order_status: 'rejected' })
+
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([pendingOrder])
+    vi.mocked(rejectRestaurantOrder).mockResolvedValue(rejectedOrder)
+
+    renderRestaurantOrdersPage()
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Reject & refund' }),
+    )
+    await user.type(
+      screen.getByLabelText('Rejection reason'),
+      'Out of paneer stock',
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Confirm rejection' }),
+    )
+
+    await waitFor(() => {
+      expect(rejectRestaurantOrder).toHaveBeenCalledWith(
+        'rest-1',
+        'order-1',
+        'Out of paneer stock',
+      )
+    })
+    expect(
+      await screen.findByText(
+        'No paid orders are waiting for this restaurant right now.',
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('shows API error on invalid pickup code and disables verification when locked or expired', async () => {
+    const user = userEvent.setup()
+    const readyOrder = makeRestaurantOrder({
+      order_status: 'ready_for_pickup',
+      pickup_expires_at: '2099-12-06T10:00:00.000Z',
+    })
+
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([readyOrder])
+    vi.mocked(verifyRestaurantOrderPickup).mockRejectedValue(
+      new Error('Invalid pickup code.'),
+    )
+
+    renderRestaurantOrdersPage()
+
+    await user.type(
+      await screen.findByLabelText('Four-digit pickup code'),
+      '1111',
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Verify & complete pickup' }),
+    )
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Invalid pickup code.',
+    )
+
+    cleanup()
+
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+      makeRestaurantOrder({
+        order_status: 'ready_for_pickup',
+        pickup_expires_at: '2099-12-06T10:00:00.000Z',
+        pickup_locked_until: '2099-12-06T09:00:00.000Z',
+      }),
+    ])
+    renderRestaurantOrdersPage()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /Verification is temporarily locked until/,
+    )
+    expect(screen.getByLabelText('Four-digit pickup code')).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Verify & complete pickup' }),
+    ).toBeDisabled()
+
+    cleanup()
+
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+      makeRestaurantOrder({
+        order_status: 'ready_for_pickup',
+        pickup_expires_at: '2020-01-01T10:00:00.000Z',
+      }),
+    ])
+    renderRestaurantOrdersPage()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /This pickup code expired on/,
+    )
+    expect(screen.getByLabelText('Four-digit pickup code')).toBeDisabled()
+  })
+})

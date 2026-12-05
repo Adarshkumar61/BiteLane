@@ -1,0 +1,580 @@
+import { useEffect, useState, type FormEvent } from 'react'
+import { Link, useParams } from 'react-router-dom'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AppShell } from '@/components/layout/AppShell'
+import { Button } from '@/components/ui/Button'
+import { Container } from '@/components/ui/Container'
+import { OrdersDashboardSkeleton } from '@/components/ui/Skeleton'
+import {
+  acceptRestaurantOrder,
+  fetchMyRestaurants,
+  fetchRestaurant,
+  fetchRestaurantOrders,
+  prepareRestaurantOrder,
+  readyRestaurantOrder,
+  rejectRestaurantOrder,
+  verifyRestaurantOrderPickup,
+} from '@/lib/api'
+import { formatRupees } from '@/lib/money'
+import type { OrderStatus, RestaurantOrder } from '@/types'
+
+type OrderAction =
+  | { kind: 'accept'; orderId: string }
+  | { kind: 'preparing'; orderId: string }
+  | { kind: 'ready'; orderId: string }
+  | { kind: 'reject'; orderId: string; reason: string }
+  | { kind: 'verify-pickup'; orderId: string; pickupCode: string }
+
+function formatStatusLabel(status: OrderStatus): string {
+  return status.replaceAll('_', ' ')
+}
+
+function formatLocationType(type: RestaurantOrder['order_location_type']): string {
+  if (type === 'campus') {
+    return 'CAMPUS'
+  }
+  if (type === 'outside') {
+    return 'OUTSIDE'
+  }
+  return 'UNSPECIFIED'
+}
+
+function formatTimestamp(iso: string): string {
+  const parsed = new Date(iso)
+  if (Number.isNaN(parsed.getTime())) {
+    return iso
+  }
+  return parsed.toLocaleString('en-IN', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  })
+}
+
+export function RestaurantOrdersPage() {
+  const { restaurantId = '' } = useParams()
+  const queryClient = useQueryClient()
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null)
+  const [pickupCodeInput, setPickupCodeInput] = useState('')
+  const [rejectingOrderId, setRejectingOrderId] = useState<string | null>(null)
+  const [rejectReason, setRejectReason] = useState('')
+  const [actionMessage, setActionMessage] = useState<string | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      setNowMs(Date.now())
+    }, 30_000)
+    return () => window.clearInterval(intervalId)
+  }, [])
+
+  const membershipsQuery = useQuery({
+    queryKey: ['restaurants', 'mine'],
+    queryFn: fetchMyRestaurants,
+  })
+  const membership = membershipsQuery.data?.find((entry) => entry.id === restaurantId)
+  const approved = membership?.status === 'approved'
+
+  const restaurantQuery = useQuery({
+    queryKey: ['restaurant', restaurantId],
+    queryFn: () => fetchRestaurant(restaurantId),
+    enabled: approved,
+  })
+
+  const ordersQuery = useQuery({
+    queryKey: ['restaurant', restaurantId, 'orders'],
+    queryFn: ({ signal }) => fetchRestaurantOrders(restaurantId, { signal }),
+    enabled: approved,
+    staleTime: 0,
+    gcTime: 60_000,
+  })
+
+  const activeOrder =
+    ordersQuery.data?.find((entry) => entry.id === selectedOrderId) ??
+    ordersQuery.data?.[0] ??
+    null
+
+  const mutation = useMutation({
+    mutationFn: (action: OrderAction) => {
+      switch (action.kind) {
+        case 'accept':
+          return acceptRestaurantOrder(restaurantId, action.orderId)
+        case 'preparing':
+          return prepareRestaurantOrder(restaurantId, action.orderId)
+        case 'ready':
+          return readyRestaurantOrder(restaurantId, action.orderId)
+        case 'reject':
+          return rejectRestaurantOrder(restaurantId, action.orderId, action.reason)
+        case 'verify-pickup':
+          return verifyRestaurantOrderPickup(
+            restaurantId,
+            action.orderId,
+            action.pickupCode,
+          )
+      }
+    },
+    onSuccess: (updatedOrder, action) => {
+      queryClient.setQueryData<RestaurantOrder[]>(
+        ['restaurant', restaurantId, 'orders'],
+        (current) => {
+          if (!current) {
+            return [updatedOrder]
+          }
+          if (action.kind === 'reject') {
+            return current.filter((entry) => entry.id !== updatedOrder.id)
+          }
+          return current.map((entry) =>
+            entry.id === updatedOrder.id ? updatedOrder : entry,
+          )
+        },
+      )
+      if (action.kind === 'verify-pickup') {
+        setPickupCodeInput('')
+        setActionMessage(
+          `Order ${updatedOrder.order_number} pickup verified and marked completed.`,
+        )
+      } else if (action.kind === 'reject') {
+        setRejectingOrderId(null)
+        setRejectReason('')
+        setActionMessage(
+          `Order ${updatedOrder.order_number} rejected and refund initiated.`,
+        )
+      } else if (action.kind === 'ready') {
+        setActionMessage(
+          `Order ${updatedOrder.order_number} is ready for pickup. Ask the customer for their four-digit pickup code.`,
+        )
+      } else {
+        setActionMessage(
+          `Order ${updatedOrder.order_number} updated to ${formatStatusLabel(updatedOrder.order_status)}.`,
+        )
+      }
+    },
+  })
+
+  function runAction(action: OrderAction) {
+    if (mutation.isPending) {
+      return
+    }
+    setActionMessage(null)
+    mutation.mutate(action)
+  }
+
+  function submitPickupCode(event: FormEvent<HTMLFormElement>, orderId: string) {
+    event.preventDefault()
+    const normalized = pickupCodeInput.replace(/\D/g, '')
+    if (normalized.length !== 4 || mutation.isPending) {
+      return
+    }
+    runAction({ kind: 'verify-pickup', orderId, pickupCode: normalized })
+  }
+
+  function submitReject(event: FormEvent<HTMLFormElement>, orderId: string) {
+    event.preventDefault()
+    const trimmed = rejectReason.trim()
+    if (!trimmed || mutation.isPending) {
+      return
+    }
+    runAction({ kind: 'reject', orderId, reason: trimmed })
+  }
+
+  const activeLockedUntil = activeOrder?.pickup_locked_until
+    ? new Date(activeOrder.pickup_locked_until).getTime()
+    : null
+  const isPickupLocked = Boolean(activeLockedUntil && activeLockedUntil > nowMs)
+  const activeExpiresAt = activeOrder?.pickup_expires_at
+    ? new Date(activeOrder.pickup_expires_at).getTime()
+    : null
+  const isPickupExpired = Boolean(activeExpiresAt && activeExpiresAt <= nowMs)
+
+  return (
+    <AppShell>
+      <Container className="max-w-5xl py-12 sm:py-16">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <Link className="text-sm font-semibold underline" to="/restaurants">
+            Back to your restaurants
+          </Link>
+          {approved ? (
+            <Link
+              className="text-sm font-semibold underline"
+              to={`/restaurants/${encodeURIComponent(restaurantId)}`}
+            >
+              Menu and profile
+            </Link>
+          ) : null}
+        </div>
+
+        {membershipsQuery.isPending ? (
+          <OrdersDashboardSkeleton label="Checking restaurant access…" />
+        ) : membershipsQuery.isError ? (
+          <div className="mt-8 rounded-2xl border border-line bg-card p-6">
+            <p className="text-sm text-red-700" role="alert">
+              {membershipsQuery.error.message}
+            </p>
+            <Button
+              className="mt-4"
+              onClick={() => void membershipsQuery.refetch()}
+            >
+              Retry
+            </Button>
+          </div>
+        ) : !membership ? (
+          <p className="mt-6 text-sm text-red-700" role="alert">
+            You do not have access to this restaurant.
+          </p>
+        ) : !approved ? (
+          <section className="mt-8 rounded-2xl border border-line bg-card p-6">
+            <h1 className="font-display text-3xl font-semibold">{membership.name}</h1>
+            <p className="mt-3 text-ink-muted">
+              This restaurant is {membership.status}. Order operations are available only after approval.
+            </p>
+          </section>
+        ) : (
+          <>
+            <div className="mt-6 flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <p className="text-xs font-semibold tracking-[0.18em] text-chili uppercase">
+                  Restaurant orders
+                </p>
+                <h1 className="mt-2 font-display text-3xl font-semibold">
+                  {restaurantQuery.data?.name ?? membership.name}
+                </h1>
+                <p className="mt-1 text-sm text-ink-muted">
+                  Your role: <span className="capitalize">{membership.role}</span> · Only paid orders appear here.
+                </p>
+              </div>
+              <Button
+                variant="ghost"
+                disabled={ordersQuery.isFetching || mutation.isPending}
+                onClick={() => void ordersQuery.refetch()}
+              >
+                {ordersQuery.isFetching ? 'Refreshing…' : 'Refresh orders'}
+              </Button>
+            </div>
+
+            {actionMessage ? (
+              <p className="mt-5 text-sm text-sage" role="status">
+                {actionMessage}
+              </p>
+            ) : null}
+            {mutation.isError ? (
+              <p className="mt-5 text-sm text-red-700" role="alert">
+                {mutation.error.message}
+              </p>
+            ) : null}
+
+            {ordersQuery.isPending ? (
+              <OrdersDashboardSkeleton label="Loading paid orders…" />
+            ) : ordersQuery.isError ? (
+              <div className="mt-8 rounded-2xl border border-line bg-card p-6">
+                <p className="text-sm text-red-700" role="alert">
+                  {ordersQuery.error.message}
+                </p>
+                <Button
+                  className="mt-4"
+                  onClick={() => void ordersQuery.refetch()}
+                >
+                  Retry
+                </Button>
+              </div>
+            ) : ordersQuery.data.length === 0 ? (
+              <section className="mt-8 rounded-2xl border border-line bg-card p-6">
+                <p className="text-ink-muted">
+                  No paid orders are waiting for this restaurant right now.
+                </p>
+              </section>
+            ) : (
+              <div className="mt-8 grid gap-6 lg:grid-cols-[0.9fr_1.1fr] lg:items-start">
+                <section aria-label="Paid orders">
+                  <ul className="space-y-3">
+                    {ordersQuery.data.map((order) => {
+                      const selected = order.id === activeOrder?.id
+                      return (
+                        <li key={order.id}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedOrderId(order.id)
+                              setPickupCodeInput('')
+                              setRejectingOrderId(null)
+                              setActionMessage(null)
+                              mutation.reset()
+                            }}
+                            className={`w-full rounded-2xl border p-4 text-left transition ${
+                              selected
+                                ? 'border-chili bg-card ring-2 ring-chili/25'
+                                : 'border-line bg-card hover:border-ink/40'
+                            }`}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-ink">
+                                {order.order_number}
+                              </span>
+                              <span className="rounded-full border border-line bg-paper px-2.5 py-0.5 text-xs font-medium capitalize text-ink">
+                                {formatStatusLabel(order.order_status)}
+                              </span>
+                            </div>
+                            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-ink-muted">
+                              <span className="rounded-full border border-line bg-paper px-2 py-0.5 font-semibold text-ink">
+                                {formatLocationType(order.order_location_type)}
+                              </span>
+                              <span>{formatRupees(order.total_amount)}</span>
+                              <span>·</span>
+                              <span>{order.items.length} item(s)</span>
+                            </div>
+                          </button>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </section>
+
+                {activeOrder ? (
+                  <section
+                    className="rounded-2xl border border-line bg-card p-6"
+                    aria-label="Selected order details"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-4">
+                      <div>
+                        <h2 className="font-display text-2xl font-semibold">
+                          {activeOrder.order_number}
+                        </h2>
+                        <p className="mt-1 text-xs text-ink-muted">
+                          Placed {formatTimestamp(activeOrder.created_at)}
+                        </p>
+                      </div>
+                      <span className="rounded-full border border-line bg-paper px-3 py-1 text-xs font-semibold capitalize text-ink">
+                        {formatStatusLabel(activeOrder.order_status)}
+                      </span>
+                    </div>
+
+                    <div className="mt-5 rounded-xl border border-line bg-paper p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="rounded-full border border-line bg-card px-2.5 py-0.5 text-xs font-semibold tracking-wide text-ink uppercase">
+                          {formatLocationType(activeOrder.order_location_type)}
+                        </span>
+                        <span className="text-xs text-ink-muted">
+                          Restaurant pickup only
+                        </span>
+                      </div>
+                      <p className="mt-2 text-sm font-medium text-ink">
+                        {activeOrder.customer_location ?? 'Saved prior to location tracking'}
+                      </p>
+                      {activeOrder.special_instructions ? (
+                        <p className="mt-2 text-xs text-ink-muted">
+                          Customer note: {activeOrder.special_instructions}
+                        </p>
+                      ) : null}
+                    </div>
+
+                    <div className="mt-5">
+                      <h3 className="text-sm font-semibold text-ink">Order items</h3>
+                      <ul className="mt-2 divide-y divide-line rounded-xl border border-line bg-paper">
+                        {activeOrder.items.map((item, index) => (
+                          <li
+                            key={`${item.item_name}-${index}`}
+                            className="flex items-center justify-between gap-4 px-4 py-3 text-sm"
+                          >
+                            <div>
+                              <span className="font-medium text-ink">
+                                {item.quantity} × {item.item_name}
+                              </span>
+                              <span className="ml-2 text-xs text-ink-muted">
+                                ({formatRupees(item.unit_price)} each)
+                              </span>
+                            </div>
+                            <span className="font-semibold text-ink">
+                              {formatRupees(item.line_total)}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                      <div className="mt-3 flex items-center justify-between text-base font-semibold text-ink">
+                        <span>Total</span>
+                        <span>{formatRupees(activeOrder.total_amount)}</span>
+                      </div>
+                    </div>
+
+                    <div className="mt-6 border-t border-line pt-5">
+                      {activeOrder.order_status === 'pending_acceptance' ? (
+                        <div className="space-y-4">
+                          <div className="flex flex-wrap gap-3">
+                            <Button
+                              disabled={mutation.isPending}
+                              onClick={() =>
+                                runAction({ kind: 'accept', orderId: activeOrder.id })
+                              }
+                            >
+                              {mutation.isPending ? 'Updating…' : 'Accept order'}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              disabled={mutation.isPending}
+                              onClick={() => {
+                                setRejectingOrderId(activeOrder.id)
+                                mutation.reset()
+                              }}
+                            >
+                              Reject & refund
+                            </Button>
+                          </div>
+
+                          {rejectingOrderId === activeOrder.id ? (
+                            <form
+                              className="space-y-3 rounded-xl border border-red-200 bg-red-50 p-4"
+                              onSubmit={(event) => submitReject(event, activeOrder.id)}
+                            >
+                              <label className="block text-sm font-medium text-ink">
+                                Rejection reason
+                                <textarea
+                                  className="mt-2 w-full rounded-xl border border-line bg-paper px-3 py-2 text-sm"
+                                  rows={2}
+                                  minLength={1}
+                                  maxLength={500}
+                                  required
+                                  placeholder="e.g. Kitchen closed early or item sold out"
+                                  value={rejectReason}
+                                  onChange={(event) => setRejectReason(event.target.value)}
+                                />
+                              </label>
+                              <div className="flex flex-wrap gap-2">
+                                <Button
+                                  type="submit"
+                                  disabled={mutation.isPending || !rejectReason.trim()}
+                                >
+                                  {mutation.isPending ? 'Submitting…' : 'Confirm rejection'}
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  disabled={mutation.isPending}
+                                  onClick={() => {
+                                    setRejectingOrderId(null)
+                                    setRejectReason('')
+                                  }}
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
+                            </form>
+                          ) : null}
+                        </div>
+                      ) : activeOrder.order_status === 'accepted' ? (
+                        <div className="flex flex-wrap gap-3">
+                          <Button
+                            disabled={mutation.isPending}
+                            onClick={() =>
+                              runAction({ kind: 'preparing', orderId: activeOrder.id })
+                            }
+                          >
+                            {mutation.isPending ? 'Updating…' : 'Mark preparing'}
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            disabled={mutation.isPending}
+                            onClick={() =>
+                              runAction({ kind: 'ready', orderId: activeOrder.id })
+                            }
+                          >
+                            {mutation.isPending ? 'Updating…' : 'Mark ready for pickup'}
+                          </Button>
+                        </div>
+                      ) : activeOrder.order_status === 'preparing' ? (
+                        <Button
+                          disabled={mutation.isPending}
+                          onClick={() =>
+                            runAction({ kind: 'ready', orderId: activeOrder.id })
+                          }
+                        >
+                          {mutation.isPending ? 'Updating…' : 'Mark ready for pickup'}
+                        </Button>
+                      ) : activeOrder.order_status === 'ready_for_pickup' ? (
+                        <form
+                          className="space-y-4 rounded-xl border border-sage/40 bg-sage/10 p-4"
+                          onSubmit={(event) => submitPickupCode(event, activeOrder.id)}
+                        >
+                          <div>
+                            <h3 className="font-semibold text-ink">
+                              Verify customer pickup code
+                            </h3>
+                            <p className="mt-1 text-sm text-ink-muted">
+                              Enter the customer&apos;s four-digit code to complete pickup.
+                            </p>
+                          </div>
+
+                          {isPickupLocked && activeOrder.pickup_locked_until ? (
+                            <p className="text-sm text-red-700" role="alert">
+                              Verification is temporarily locked until{' '}
+                              {formatTimestamp(activeOrder.pickup_locked_until)}.
+                            </p>
+                          ) : isPickupExpired && activeOrder.pickup_expires_at ? (
+                            <p className="text-sm text-red-700" role="alert">
+                              This pickup code expired on{' '}
+                              {formatTimestamp(activeOrder.pickup_expires_at)}.
+                            </p>
+                          ) : null}
+
+                          <label
+                            className="block text-sm font-medium text-ink"
+                            htmlFor="pickup-code-input"
+                          >
+                            Four-digit pickup code
+                            <input
+                              id="pickup-code-input"
+                              className="mt-2 w-40 rounded-xl border border-line bg-paper px-4 py-3 text-center font-display text-2xl tracking-[0.25em]"
+                              type="text"
+                              inputMode="numeric"
+                              autoComplete="off"
+                              pattern="\d{4}"
+                              maxLength={4}
+                              placeholder="0000"
+                              required
+                              disabled={
+                                mutation.isPending || isPickupLocked || isPickupExpired
+                              }
+                              value={pickupCodeInput}
+                              onChange={(event) => {
+                                setPickupCodeInput(
+                                  event.target.value.replace(/\D/g, '').slice(0, 4),
+                                )
+                                if (mutation.isError) {
+                                  mutation.reset()
+                                }
+                              }}
+                            />
+                          </label>
+                          <Button
+                            type="submit"
+                            disabled={
+                              mutation.isPending ||
+                              isPickupLocked ||
+                              isPickupExpired ||
+                              pickupCodeInput.length !== 4
+                            }
+                          >
+                            {mutation.isPending
+                              ? 'Verifying…'
+                              : 'Verify & complete pickup'}
+                          </Button>
+                        </form>
+                      ) : activeOrder.order_status === 'completed' ? (
+                        <div
+                          className="rounded-xl border border-green-300 bg-green-50 p-4 text-sm text-green-950"
+                          role="status"
+                        >
+                          <p className="font-semibold">Completed</p>
+                          <p className="mt-1">
+                            {activeOrder.pickup_redeemed_at
+                              ? `Pickup verified on ${formatTimestamp(activeOrder.pickup_redeemed_at)}.`
+                              : 'Pickup verified via customer code.'}
+                          </p>
+                        </div>
+                      ) : null}
+                    </div>
+                  </section>
+                ) : null}
+              </div>
+            )}
+          </>
+        )}
+      </Container>
+    </AppShell>
+  )
+}

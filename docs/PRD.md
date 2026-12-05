@@ -53,7 +53,10 @@ Payment capture, refunds, commission processing, and restaurant settlements are 
 
 ## Order workflow
 
-An order workflow exists as a later-phase product surface (cart, checkout, order processing, refunds). Phase 1 does not implement those flows and does not invent unapproved status names, SLA rules, or fulfillment modes.
+- Customer orders support online payment followed by restaurant review (`pending_acceptance` -> `accepted` -> `preparing` -> `ready_for_pickup`, or `rejected` with refund initiation from `pending_acceptance`).
+- Moving a paid order to `ready_for_pickup` generates a cryptographically random four-digit pickup code shown exclusively to the owning customer while active.
+- Completing pickup requires the restaurant (`owner`, `manager`, or `staff`) to verify the customer's active four-digit pickup code (`POST /restaurants/{restaurant_id}/orders/{order_id}/verify-pickup`). There is **no manual or "Force Complete" override** in backend APIs or frontend controls.
+- Restaurant order views display order items, pricing, order status, `campus`/`outside` pickup location type, and `customer_location` snapshot, and never expose customer phone numbers or customer pickup codes.
 
 ## Architecture constraints (product-facing)
 

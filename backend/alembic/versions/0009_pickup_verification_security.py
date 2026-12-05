@@ -1,0 +1,129 @@
+"""Extend pickup_verifications for encrypted retrieval and brute-force lockout.
+
+Revision ID: 0009_pickup_verification_security
+Revises: 0008_order_location
+Create Date: 2026-12-05
+"""
+from typing import Sequence, Union
+
+from alembic import op
+import sqlalchemy as sa
+
+
+revision: str = "0009_pickup_verification_security"
+down_revision: Union[str, Sequence[str], None] = "0008_order_location"
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def upgrade() -> None:
+    bind = op.get_bind()
+    has_existing_verifications = bind.execute(
+        sa.text("SELECT 1 FROM pickup_verifications LIMIT 1")
+    ).first()
+    if has_existing_verifications is not None:
+        raise RuntimeError(
+            "Refusing upgrade: existing pickup_verifications rows require encrypted codes."
+        )
+
+    with op.batch_alter_table("pickup_verifications") as batch_op:
+        batch_op.add_column(
+            sa.Column("code_ciphertext", sa.String(length=512), nullable=False),
+        )
+        batch_op.add_column(
+            sa.Column(
+                "failed_attempts",
+                sa.Integer(),
+                nullable=False,
+                server_default="0",
+            ),
+        )
+        batch_op.add_column(
+            sa.Column("last_failed_at", sa.DateTime(timezone=True), nullable=True),
+        )
+        batch_op.add_column(
+            sa.Column("locked_until", sa.DateTime(timezone=True), nullable=True),
+        )
+        batch_op.add_column(
+            sa.Column("verified_by", sa.Uuid(), nullable=True),
+        )
+        batch_op.create_foreign_key(
+            "fk_pickup_verifications_verified_by_profiles",
+            "profiles",
+            ["verified_by"],
+            ["id"],
+            ondelete="SET NULL",
+        )
+        batch_op.create_check_constraint(
+            "ck_pickup_verifications_code_hash_nonblank",
+            "length(code_hash) > 0",
+        )
+        batch_op.create_check_constraint(
+            "ck_pickup_verifications_ciphertext_nonblank",
+            "length(code_ciphertext) > 0",
+        )
+        batch_op.create_check_constraint(
+            "ck_pickup_verifications_failed_attempts_nonnegative",
+            "failed_attempts >= 0",
+        )
+
+    op.create_index(
+        "ix_orders_restaurant_payment_created_at",
+        "orders",
+        ["restaurant_id", "payment_status", "created_at"],
+    )
+    op.create_index(
+        "ix_payments_order_id_status",
+        "payments",
+        ["order_id", "status"],
+    )
+
+
+def downgrade() -> None:
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        bind.execute(
+            sa.text("LOCK TABLE pickup_verifications IN ACCESS EXCLUSIVE MODE")
+        )
+
+    has_security_data = bind.execute(
+        sa.text(
+            "SELECT 1 FROM pickup_verifications "
+            "WHERE failed_attempts > 0 "
+            "OR last_failed_at IS NOT NULL "
+            "OR locked_until IS NOT NULL "
+            "OR verified_by IS NOT NULL "
+            "OR length(code_ciphertext) > 0 "
+            "LIMIT 1"
+        )
+    ).first()
+    if has_security_data is not None:
+        raise RuntimeError(
+            "Refusing downgrade: pickup verification security data would be lost."
+        )
+
+    op.drop_index("ix_payments_order_id_status", table_name="payments")
+    op.drop_index("ix_orders_restaurant_payment_created_at", table_name="orders")
+
+    with op.batch_alter_table("pickup_verifications") as batch_op:
+        batch_op.drop_constraint(
+            "ck_pickup_verifications_failed_attempts_nonnegative",
+            type_="check",
+        )
+        batch_op.drop_constraint(
+            "ck_pickup_verifications_ciphertext_nonblank",
+            type_="check",
+        )
+        batch_op.drop_constraint(
+            "ck_pickup_verifications_code_hash_nonblank",
+            type_="check",
+        )
+        batch_op.drop_constraint(
+            "fk_pickup_verifications_verified_by_profiles",
+            type_="foreignkey",
+        )
+        batch_op.drop_column("verified_by")
+        batch_op.drop_column("locked_until")
+        batch_op.drop_column("last_failed_at")
+        batch_op.drop_column("failed_attempts")
+        batch_op.drop_column("code_ciphertext")

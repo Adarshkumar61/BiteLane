@@ -518,9 +518,14 @@ export function CartPage() {
             <p className="mt-2 text-sm leading-relaxed">
               Order {confirmedOrderNumber} is paid and is awaiting the restaurant&apos;s response. Payment does not mean the restaurant has accepted the order.
             </p>
-            <Link className={buttonClassName('primary', 'mt-5')} to="/#restaurants">
-              Browse restaurants
-            </Link>
+            <div className="mt-5 flex flex-wrap gap-3">
+              <Link className={buttonClassName('primary')} to="/orders">
+                Track order &amp; pickup code
+              </Link>
+              <Link className={buttonClassName('secondary')} to="/#restaurants">
+                Browse restaurants
+              </Link>
+            </div>
           </section>
         ) : null}
 

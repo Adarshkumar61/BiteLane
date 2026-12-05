@@ -349,6 +349,12 @@ class Order(TimestampMixin, Base):
             "order_status",
             "created_at",
         ),
+        Index(
+            "ix_orders_restaurant_payment_created_at",
+            "restaurant_id",
+            "payment_status",
+            "created_at",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -467,6 +473,7 @@ class Payment(TimestampMixin, Base):
         UniqueConstraint("provider_receipt", name="uq_payments_provider_receipt"),
         UniqueConstraint("idempotency_key", name="uq_payments_idempotency_key"),
         Index("ix_payments_order_id", "order_id"),
+        Index("ix_payments_order_id_status", "order_id", "status"),
         Index(
             "uq_payments_one_pending_or_success_per_order",
             "order_id",
@@ -764,6 +771,18 @@ class PickupVerification(Base):
     __tablename__ = "pickup_verifications"
     __table_args__ = (
         UniqueConstraint("order_id", name="uq_pickup_verifications_order_id"),
+        CheckConstraint(
+            "length(code_hash) > 0",
+            name="ck_pickup_verifications_code_hash_nonblank",
+        ),
+        CheckConstraint(
+            "length(code_ciphertext) > 0",
+            name="ck_pickup_verifications_ciphertext_nonblank",
+        ),
+        CheckConstraint(
+            "failed_attempts >= 0",
+            name="ck_pickup_verifications_failed_attempts_nonnegative",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -773,8 +792,25 @@ class PickupVerification(Base):
         nullable=False,
     )
     code_hash: Mapped[str] = mapped_column(String(256), nullable=False)
+    code_ciphertext: Mapped[str] = mapped_column(String(512), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     redeemed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    failed_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    last_failed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    locked_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    verified_by: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "profiles.id",
+            name="fk_pickup_verifications_verified_by_profiles",
+            ondelete="SET NULL",
+        ),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

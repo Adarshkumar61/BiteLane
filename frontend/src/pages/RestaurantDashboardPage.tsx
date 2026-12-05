@@ -1,7 +1,8 @@
 import { Link } from 'react-router-dom'
 import { AppShell } from '@/components/layout/AppShell'
-import { buttonClassName } from '@/components/ui/Button'
+import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
+import { RestaurantListSkeleton } from '@/components/ui/Skeleton'
 import { useQuery } from '@tanstack/react-query'
 import { fetchMyRestaurants } from '@/lib/api'
 
@@ -19,11 +20,19 @@ export function RestaurantDashboardPage() {
           Select an approved restaurant to manage its profile and menu.
         </p>
         {restaurantsQuery.isPending ? (
-          <p className="mt-8 text-ink-muted" role="status">Loading restaurants…</p>
+          <RestaurantListSkeleton label="Loading restaurants…" />
         ) : restaurantsQuery.isError ? (
-          <p className="mt-8 text-sm text-red-700" role="alert">
-            {restaurantsQuery.error.message}
-          </p>
+          <div className="mt-8 rounded-2xl border border-line bg-card p-6">
+            <p className="text-sm text-red-700" role="alert">
+              {restaurantsQuery.error.message}
+            </p>
+            <Button
+              className="mt-4"
+              onClick={() => void restaurantsQuery.refetch()}
+            >
+              Retry
+            </Button>
+          </div>
         ) : restaurantsQuery.data.length === 0 ? (
           <section className="mt-8 rounded-2xl border border-line bg-card p-6">
             <p className="text-ink-muted">
@@ -57,12 +66,20 @@ export function RestaurantDashboardPage() {
                   ) : null}
                 </div>
                 {restaurant.status === 'approved' ? (
-                  <Link
-                    className={buttonClassName('primary')}
-                    to={`/restaurants/${encodeURIComponent(restaurant.id)}`}
-                  >
-                    Manage restaurant
-                  </Link>
+                  <div className="flex flex-wrap gap-3">
+                    <Link
+                      className={buttonClassName('primary')}
+                      to={`/restaurants/${encodeURIComponent(restaurant.id)}/orders`}
+                    >
+                      Manage orders
+                    </Link>
+                    <Link
+                      className={buttonClassName('secondary')}
+                      to={`/restaurants/${encodeURIComponent(restaurant.id)}`}
+                    >
+                      Manage restaurant
+                    </Link>
+                  </div>
                 ) : null}
               </li>
             ))}

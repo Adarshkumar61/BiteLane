@@ -6,6 +6,7 @@ import {
   useState,
   type ReactNode,
 } from 'react'
+import { queryClient } from '@/app/query-client'
 import { supabase } from '@/lib/supabase'
 import {
   AuthContext,
@@ -49,6 +50,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } = supabase.auth.onAuthStateChange((_event, session) => {
       if (active) {
         authStateRevision.current += 1
+        if (!session) {
+          queryClient.clear()
+        }
         setState({ session, loading: false, initializationError: null })
       }
     })
@@ -136,6 +140,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           throw error
         }
         authStateRevision.current += 1
+        queryClient.clear()
         setState({
           session: null,
           loading: false,

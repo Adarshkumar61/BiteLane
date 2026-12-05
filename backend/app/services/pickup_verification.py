@@ -1,0 +1,109 @@
+import base64
+import hashlib
+import hmac
+import secrets
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings
+from app.models import PickupVerification
+
+_NON_PROD_FALLBACK_SEED = "bitelane-nonprod-pickup-code-secret-do-not-use-in-prod"
+_HASH_DOMAIN = b"bitelane-pickup-code-hmac-v1"
+_ENCRYPT_DOMAIN = b"bitelane-pickup-code-fernet-v1"
+
+
+class PickupCodeCryptoError(RuntimeError):
+    """Raised when server pickup-code secret or ciphertext validation fails."""
+
+
+def as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _derive_keys(settings: Settings) -> tuple[bytes, bytes]:
+    raw_secret = (settings.pickup_code_secret or "").strip()
+    if not raw_secret:
+        if settings.is_production:
+            raise PickupCodeCryptoError(
+                "PICKUP_CODE_SECRET must be configured in production."
+            )
+        raw_secret = _NON_PROD_FALLBACK_SEED
+
+    master = hashlib.sha256(raw_secret.encode("utf-8")).digest()
+    hash_key = hmac.new(master, _HASH_DOMAIN, hashlib.sha256).digest()
+    enc_key = hmac.new(master, _ENCRYPT_DOMAIN, hashlib.sha256).digest()
+    return hash_key, enc_key
+
+
+def generate_pickup_code() -> str:
+    return f"{secrets.randbelow(10_000):04d}"
+
+
+def hash_pickup_code(order_id: UUID, code: str, settings: Settings) -> str:
+    hash_key, _ = _derive_keys(settings)
+    payload = f"{order_id}:{code}".encode("utf-8")
+    return hmac.new(hash_key, payload, hashlib.sha256).hexdigest()
+
+
+def verify_pickup_code_hash(
+    order_id: UUID,
+    submitted_code: str,
+    stored_hash: str,
+    settings: Settings,
+) -> bool:
+    expected = hash_pickup_code(order_id, submitted_code, settings)
+    return hmac.compare_digest(expected, stored_hash)
+
+
+def encrypt_pickup_code(order_id: UUID, code: str, settings: Settings) -> str:
+    _, enc_key = _derive_keys(settings)
+    fernet = Fernet(base64.urlsafe_b64encode(enc_key))
+    payload = f"{order_id}:{code}".encode("utf-8")
+    return fernet.encrypt(payload).decode("ascii")
+
+
+def decrypt_pickup_code(
+    order_id: UUID,
+    ciphertext: str,
+    settings: Settings,
+) -> str:
+    _, enc_key = _derive_keys(settings)
+    fernet = Fernet(base64.urlsafe_b64encode(enc_key))
+    try:
+        plaintext = fernet.decrypt(ciphertext.encode("ascii")).decode("utf-8")
+    except (InvalidToken, UnicodeDecodeError) as error:
+        raise PickupCodeCryptoError("Stored pickup code could not be decrypted.") from error
+
+    prefix = f"{order_id}:"
+    if not plaintext.startswith(prefix):
+        raise PickupCodeCryptoError("Stored pickup code does not match order.")
+    code = plaintext[len(prefix) :]
+    if len(code) != 4 or not code.isdigit():
+        raise PickupCodeCryptoError("Stored pickup code format is invalid.")
+    return code
+
+
+def create_pickup_verification(
+    db: Session,
+    *,
+    order_id: UUID,
+    settings: Settings,
+    now: datetime | None = None,
+) -> PickupVerification:
+    issued_at = as_utc(now or datetime.now(timezone.utc))
+    code = generate_pickup_code()
+    verification = PickupVerification(
+        order_id=order_id,
+        code_hash=hash_pickup_code(order_id, code, settings),
+        code_ciphertext=encrypt_pickup_code(order_id, code, settings),
+        expires_at=issued_at + timedelta(hours=settings.pickup_code_expiry_hours),
+        failed_attempts=0,
+    )
+    db.add(verification)
+    return verification

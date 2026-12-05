@@ -34,7 +34,7 @@ from app.api import refunds as refunds_api
 from app.api import restaurant_orders as restaurant_orders_api
 from app.api import webhooks as webhooks_api
 from app.auth.dependencies import get_customer_profile
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.db.base import Base
 from app.db.session import get_db
 from app.models import (
@@ -43,6 +43,7 @@ from app.models import (
     OrderStatus,
     Payment,
     PaymentStatus,
+    PickupVerification,
     Profile,
     Refund,
     RefundStatus,
@@ -54,6 +55,7 @@ from app.models import (
     RestaurantStatus,
     OrderStatusHistory,
 )
+from app.services.pickup_verification import create_pickup_verification, decrypt_pickup_code
 from app.services.razorpay_client import RazorpayClient
 
 _DATABASE_NAME = "bitelane_test"
@@ -1186,3 +1188,201 @@ def test_distinct_concurrent_capture_events_post_commission_once(
         event.outcome == RazorpayWebhookOutcome.PROCESSED.value
         for event in webhook_events
     )
+
+
+def test_concurrent_pickup_verifications_complete_order_once(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_refund_order(postgres_database)
+    settings = get_settings()
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        assert order is not None
+        order.order_status = OrderStatus.READY_FOR_PICKUP.value
+        verification = create_pickup_verification(
+            session,
+            order_id=order.id,
+            settings=settings,
+            now=datetime.now(timezone.utc),
+        )
+        session.commit()
+        plain_code = decrypt_pickup_code(
+            order.id, verification.code_ciphertext, settings
+        )
+
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        lambda _request: httpx.Response(502),
+    )
+
+    def verify(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/verify-pickup",
+            json={"pickup_code": plain_code},
+        )
+
+    responses = _run_concurrently(app, [verify, verify])
+
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        verification = session.scalar(
+            select(PickupVerification).where(
+                PickupVerification.order_id == seeded.order_id
+            )
+        )
+        history = session.scalars(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == seeded.order_id
+            )
+        ).all()
+        assert order is not None
+        assert order.order_status == OrderStatus.COMPLETED.value
+        assert verification is not None
+        assert verification.redeemed_at is not None
+        assert verification.verified_by == seeded.member_id
+        assert verification.failed_attempts == 0
+        assert len(history) == 1
+        assert history[0].old_status == OrderStatus.READY_FOR_PICKUP.value
+        assert history[0].new_status == OrderStatus.COMPLETED.value
+        assert history[0].changed_by == seeded.member_id
+
+
+def test_concurrent_accept_and_reject_serialize_without_duplicate_history(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_refund_order(postgres_database)
+
+    def provider_handler(request: httpx.Request) -> httpx.Response:
+        request_data = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"rfnd_{uuid4().hex}",
+                "payment_id": seeded.provider_payment_id,
+                "amount": request_data["amount"],
+                "currency": "INR",
+                "status": "pending",
+            },
+        )
+
+    app = _create_refund_app(postgres_database, seeded, provider_handler)
+
+    def accept(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/accept"
+        )
+
+    def reject(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/reject",
+            json={"reason": "Kitchen capacity full"},
+        )
+
+    responses = _run_concurrently(app, [accept, reject])
+    statuses = sorted(response.status_code for response in responses)
+    assert statuses in ([200, 409], [202, 409])
+
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        history = session.scalars(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == seeded.order_id
+            )
+        ).all()
+        assert order is not None
+        assert len(history) == 1
+        assert order.order_status in {
+            OrderStatus.ACCEPTED.value,
+            OrderStatus.REJECTED.value,
+        }
+
+
+def test_order_queries_use_indexes_without_n_plus_one(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    from sqlalchemy import event
+
+    seeded = _seed_refund_order(postgres_database)
+    with postgres_database.session_factory() as session:
+        first_order = session.get(Order, seeded.order_id)
+        assert first_order is not None
+        customer_id = first_order.customer_id
+        for idx in range(4):
+            extra = Order(
+                customer_id=customer_id,
+                restaurant_id=seeded.restaurant_id,
+                order_number=f"BL-PERF-{idx}-{uuid4().hex[:6]}",
+                subtotal=Decimal("20.00"),
+                commission_amount=Decimal("1.00"),
+                restaurant_amount=Decimal("19.00"),
+                total_amount=Decimal("20.00"),
+                order_status=OrderStatus.PENDING_ACCEPTANCE.value,
+                payment_status=PaymentStatus.SUCCESS.value,
+            )
+            session.add(extra)
+            session.flush()
+            session.add(
+                Payment(
+                    order_id=extra.id,
+                    provider="razorpay",
+                    provider_order_id=f"order_perf_{uuid4().hex[:10]}",
+                    provider_payment_id=f"pay_perf_{uuid4().hex[:10]}",
+                    provider_amount=Decimal("20.00"),
+                    provider_currency="INR",
+                    amount=Decimal("20.00"),
+                    currency="INR",
+                    status=PaymentStatus.SUCCESS.value,
+                    idempotency_key=f"idem-perf-{uuid4().hex[:10]}",
+                )
+            )
+        session.commit()
+
+        # Verify PostgreSQL planner can use the created composite index
+        session.execute(text("SET LOCAL enable_seqscan = off"))
+        plan_json = session.execute(
+            text(
+                f'EXPLAIN (FORMAT JSON) SELECT id FROM "{postgres_database.schema}".orders '
+                "WHERE restaurant_id = :rid AND payment_status = 'success' "
+                "ORDER BY created_at, id LIMIT 50"
+            ),
+            {"rid": str(seeded.restaurant_id)},
+        ).scalar_one()
+        assert "ix_orders_restaurant_payment_created_at" in json.dumps(plan_json)
+
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        lambda _request: httpx.Response(502),
+    )
+    executed_statements: list[str] = []
+
+    def before_cursor_execute(
+        _conn, _cursor, statement, _parameters, _context, _executemany
+    ) -> None:
+        if "pg_" not in statement and "SET LOCAL" not in statement:
+            executed_statements.append(statement)
+
+    event.listen(
+        postgres_database.engine, "before_cursor_execute", before_cursor_execute
+    )
+    try:
+        with TestClient(app) as client:
+            response = client.get(
+                f"/restaurants/{seeded.restaurant_id}/orders?limit=50"
+            )
+    finally:
+        event.remove(
+            postgres_database.engine,
+            "before_cursor_execute",
+            before_cursor_execute,
+        )
+
+    assert response.status_code == 200
+    assert len(response.json()) == 5
+    # Selectinload batches items and pickup_verifications -> constant query count regardless of N orders
+    assert len(executed_statements) <= 5

@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, ConfigDict
 
 from app.auth.dependencies import get_current_profile
@@ -25,6 +25,9 @@ class ProfileResponse(BaseModel):
 
 @router.get("/me", response_model=ProfileResponse)
 def read_current_profile(
+    response: Response,
     profile: Profile = Depends(get_current_profile),
 ) -> Profile:
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
     return profile

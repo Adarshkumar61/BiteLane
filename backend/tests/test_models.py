@@ -26,6 +26,7 @@ from app.models import (
     OrderStatus,
     Payment,
     PaymentStatus,
+    PickupVerification,
     Profile,
     Refund,
     RefundStatus,
@@ -624,3 +625,53 @@ def test_order_location_constraints_reject_invalid_or_unpaired_values(
     )
     with pytest.raises(IntegrityError):
         db_session.commit()
+
+
+def test_pickup_verification_constraints_enforce_nonblank_and_nonnegative(
+    db_session: Session,
+) -> None:
+    from datetime import datetime, timezone
+
+    user_id, _restaurant, order, _payment = _create_refund_parents(db_session)
+
+    valid = PickupVerification(
+        order_id=order.id,
+        code_hash="0" * 64,
+        code_ciphertext="gAAAAABtestciphertext",
+        expires_at=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),
+        failed_attempts=0,
+        verified_by=user_id,
+    )
+    db_session.add(valid)
+    db_session.commit()
+    assert order.pickup_verification is not None
+    assert order.pickup_verification.id == valid.id
+
+    db_session.delete(valid)
+    db_session.commit()
+
+    for bad_row in (
+        PickupVerification(
+            order_id=order.id,
+            code_hash="",
+            code_ciphertext="cipher",
+            expires_at=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),
+        ),
+        PickupVerification(
+            order_id=order.id,
+            code_hash="hash",
+            code_ciphertext="",
+            expires_at=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),
+        ),
+        PickupVerification(
+            order_id=order.id,
+            code_hash="hash",
+            code_ciphertext="cipher",
+            expires_at=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),
+            failed_attempts=-1,
+        ),
+    ):
+        db_session.add(bad_row)
+        with pytest.raises(IntegrityError):
+            db_session.commit()
+        db_session.rollback()

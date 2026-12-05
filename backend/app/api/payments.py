@@ -300,6 +300,8 @@ def start_payment_attempt(
     razorpay: RazorpayClient = Depends(get_razorpay_client),
 ) -> PaymentAttemptResponse:
     customer_id = profile.id
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
     order = _load_owned_order(db, order_id, customer_id, lock=True)
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found.")
@@ -581,10 +583,13 @@ def start_payment_attempt(
 def get_payment_attempt(
     order_id: UUID,
     payment_id: UUID,
+    response: Response,
     profile: Profile = Depends(get_customer_profile),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> PaymentAttemptResponse:
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
     customer_id = profile.id
     order, payment = _get_or_404(
         db,
@@ -619,6 +624,8 @@ def verify_payment_attempt(
     settings: Settings = Depends(get_settings),
     razorpay: RazorpayClient = Depends(get_razorpay_client),
 ) -> PaymentAttemptResponse:
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
     customer_id = profile.id
     order, payment = _get_or_404(
         db,

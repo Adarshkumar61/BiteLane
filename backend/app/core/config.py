@@ -2,6 +2,7 @@ from decimal import Decimal
 from functools import lru_cache
 from typing import List, Optional
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -32,6 +33,14 @@ class Settings(BaseSettings):
     razorpay_key_id: Optional[str] = None
     razorpay_key_secret: Optional[str] = None
     razorpay_webhook_secret: Optional[str] = None
+
+    pickup_code_secret: Optional[str] = None
+    pickup_code_expiry_hours: int = Field(default=24, ge=1, le=168)
+    pickup_code_max_attempts: int = Field(default=5, ge=1, le=20)
+    pickup_code_lockout_minutes: int = Field(default=15, ge=1, le=120)
+    pickup_verify_rate_limit_max: int = Field(default=20, ge=1, le=200)
+    pickup_code_read_rate_limit_max: int = Field(default=30, ge=1, le=300)
+    max_request_body_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
 
     @property
     def cors_origin_list(self) -> List[str]:

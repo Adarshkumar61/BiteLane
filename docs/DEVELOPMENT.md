@@ -86,7 +86,13 @@ npm run build
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0008_order_location` (revising `0007_verified_phone_auth`); do not assume live Supabase has applied pending migrations, and do not run migrations against Supabase during local feature implementation.
+Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0009_pickup_verification_security` (revising `0008_order_location`); do not assume live Supabase has applied pending migrations, and do not run migrations against Supabase during local feature implementation.
+
+### Pickup verification configuration (Phase E)
+
+- `PICKUP_CODE_SECRET` (backend only): secret key used for domain-separated HMAC-SHA256 hashing and Fernet AEAD encryption of customer four-digit pickup codes. Required in `APP_ENV=production` (fails closed if missing); non-production falls back to a process-local derived development key when unset.
+- `PICKUP_CODE_EXPIRY_HOURS` (default `24`), `PICKUP_CODE_MAX_ATTEMPTS` (default `5`), and `PICKUP_CODE_LOCKOUT_MINUTES` (default `15`) control code expiry and brute-force lockout behavior on `POST /restaurants/{restaurant_id}/orders/{order_id}/verify-pickup`.
+- `PICKUP_VERIFY_RATE_LIMIT_MAX` (default `20` per 60s) and `PICKUP_CODE_READ_RATE_LIMIT_MAX` (default `30` per 60s) apply per-worker in-memory sliding-window throttling alongside PostgreSQL-backed per-order attempt lockouts; `MAX_REQUEST_BODY_BYTES` defaults to `1048576` (1 MiB). Note that multi-worker production deployments should also enforce shared edge/Redis rate limits across workers.
 
 ## Restaurant applications
 
@@ -118,20 +124,21 @@ Every operational request validates the authenticated profile's membership for t
 
 Category and item operations are scoped by restaurant ID and resource ID. Category IDs must belong to that restaurant. Deleting a category with menu items returns HTTP 409; use category deactivation or first reassign/uncategorize its items. Menu-item deletion preserves historical order snapshots. The existing schema supports these features, so Phase 3B creates no migration.
 
-### Restaurant order operations (Phase 3D-3A)
+### Restaurant order operations & pickup verification (Phase 3D-3A + Phase E)
 
-Approved restaurant members (owner, manager, and staff) use these authenticated FastAPI endpoints:
+Approved restaurant members (owner, manager, and staff) use these authenticated FastAPI endpoints and `/restaurants/{restaurantId}/orders`:
 
-- `GET /restaurants/{restaurant_id}/orders` — list only orders whose order payment status is `success` and which have a matching successful captured Razorpay payment attempt.
+- `GET /restaurants/{restaurant_id}/orders` — list only orders whose order payment status is `success` and which have a matching successful captured Razorpay payment attempt (includes `order_location_type`, `customer_location`, and `pickup_expires_at`/`pickup_redeemed_at`/`pickup_locked_until`; excludes customer phone numbers and pickup codes).
 - `GET /restaurants/{restaurant_id}/orders/{order_id}` — retrieve one eligible order belonging to that restaurant.
 - `POST /restaurants/{restaurant_id}/orders/{order_id}/accept` — `pending_acceptance` → `accepted`.
 - `POST /restaurants/{restaurant_id}/orders/{order_id}/preparing` — `accepted` → `preparing`.
-- `POST /restaurants/{restaurant_id}/orders/{order_id}/ready` — `accepted` or `preparing` → `ready_for_pickup`.
+- `POST /restaurants/{restaurant_id}/orders/{order_id}/ready` — `accepted` or `preparing` → `ready_for_pickup`, atomically issuing the four-digit `PickupVerification` row (`code_hash` + `code_ciphertext`).
+- `POST /restaurants/{restaurant_id}/orders/{order_id}/verify-pickup` — verify the customer's four-digit code (`{"pickup_code": "1234"}`) and atomically transition `ready_for_pickup` → `completed` with `verified_by` and `OrderStatusHistory`. There is **no manual or Force Complete endpoint or button**.
 - `POST /restaurants/{restaurant_id}/orders/{order_id}/reject` — reject a `pending_acceptance` order using the existing full-refund lifecycle; the request accepts a customer-visible `reason` of 1–500 characters.
 
-Each operation checks approved restaurant membership and scopes the order by both restaurant and order ID. State changes lock the order and write the previous/new status and acting member to `order_status_history` in the same transaction. Repeating an action or using an invalid transition returns HTTP 409. Payment eligibility is verified server-side; restaurant operations do not change payment or commission-ledger state directly.
+Each operation checks approved restaurant membership and scopes the order by both restaurant and order ID. State changes lock the order (and `pickup_verifications` row for `verify-pickup`) with `FOR UPDATE` and write the previous/new status and acting member to `order_status_history` in the same transaction. Repeating an action or using an invalid transition returns HTTP 409; invalid pickup codes increment `failed_attempts` up to a temporary HTTP 429 lockout; expired codes return HTTP 400. Payment eligibility is verified server-side; restaurant operations do not change payment or commission-ledger state directly.
 
-The ready action changes only the order state. Pickup-code issuance, retrieval, verification, collection, and related frontend work are separate follow-on work and are not implemented by Phase 3D-3A. No migration is required for these transitions.
+Customers track their own orders at `/orders` and `/orders/:orderId` and retrieve their active four-digit code via `GET /orders/{order_id}/pickup-code` (or from `GET /orders/mine` / `GET /orders/{order_id}`) while the order is `ready_for_pickup` and unexpired.
 
 ## Public restaurant discovery and menus
 
@@ -328,7 +335,7 @@ An order expires ten minutes after its original creation time; retries do not re
 
 `POST /webhooks/razorpay` accepts Razorpay's signed raw-body webhook with `X-Razorpay-Signature` and `x-razorpay-event-id` headers. The backend verifies HMAC using `RAZORPAY_WEBHOOK_SECRET`; event IDs and SHA-256 payload hashes provide durable replay handling. Supported payment events are `payment.authorized`, `payment.failed`, and `payment.captured`. Authorization never marks an order paid. Captures are checked against the stored payment attempt and order; expired, competing, or mismatched captures are retained for reconciliation without fulfilment or commission. Identical event replays are acknowledged without reprocessing; conflicting bodies for a previously seen event ID are flagged for reconciliation. The endpoint does not store raw payloads or log provider response bodies.
 
-Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, and Phase D adds `0008_order_location`. Migration `0008_order_location` (like unapplied revisions) has not been executed against live Supabase. Review and confirm the target revision before any separately approved deployment. The command for a separately approved deployment is:
+Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, and Phase E adds `0009_pickup_verification_security`. Migration `0009_pickup_verification_security` (like unapplied revisions) has not been executed against live Supabase. Review and confirm the target revision before any separately approved deployment. The command for a separately approved deployment is:
 
 ```powershell
 cd backend
@@ -337,4 +344,4 @@ cd backend
 
 No migration was executed and no Supabase or Razorpay connection was made during Phase 3D-2C. Validate webhook delivery over HTTPS and configure the provider endpoint only after the migration has been reviewed and applied.
 
-Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, anonymous approved-restaurant browsing, customer cart/order APIs, Test Mode payment verification, signed Razorpay webhook processing, and Phase 3D-3A paid restaurant-order operations are implemented. Restaurant members can accept, prepare, reject pending-acceptance orders through the refund lifecycle, and mark accepted or preparing orders ready for pickup. Pickup-code verification, collection, commission settlement, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.
+Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, anonymous approved-restaurant browsing, customer cart/order APIs, Test Mode payment verification, signed Razorpay webhook processing, Phase 3D-3A paid restaurant-order operations, and Phase E pickup-verification and customer/restaurant order tracking dashboards are implemented. Restaurant members (`owner`, `manager`, `staff`) can accept, prepare, reject pending-acceptance orders through the refund lifecycle, mark accepted or preparing orders ready for pickup, and complete pickup strictly by verifying the customer's four-digit pickup code. Automatic timeouts/cancellation, notifications, commission settlement, suspension, and delivery remain out of scope. Supabase Auth remains the identity provider; FastAPI is the business-logic and authorization authority.

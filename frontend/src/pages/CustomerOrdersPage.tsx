@@ -1,0 +1,439 @@
+import { useEffect, useRef, useState } from 'react'
+import { Link, useParams } from 'react-router-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { AppShell } from '@/components/layout/AppShell'
+import { Button, buttonClassName } from '@/components/ui/Button'
+import { Container } from '@/components/ui/Container'
+import {
+  OrdersDashboardSkeleton,
+  PickupCodeSkeleton,
+} from '@/components/ui/Skeleton'
+import {
+  fetchMyOrderPickupCode,
+  fetchMyOrders,
+  fetchOrder,
+} from '@/lib/api'
+import { formatRupees } from '@/lib/money'
+import type { CustomerOrder, OrderStatus } from '@/types'
+
+function formatOrderStatus(status: OrderStatus): string {
+  return status.replaceAll('_', ' ')
+}
+
+function formatTimestamp(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) {
+    return iso
+  }
+  return date.toLocaleString('en-IN', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  })
+}
+
+function formatLocationType(type: CustomerOrder['order_location_type']): string {
+  if (type === 'campus') {
+    return 'Campus pickup'
+  }
+  if (type === 'outside') {
+    return 'Outside Campus pickup'
+  }
+  return 'Pickup location'
+}
+
+export function CustomerOrdersPage() {
+  const { orderId: routeOrderId } = useParams()
+  const queryClient = useQueryClient()
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null)
+  const [pickupCodeError, setPickupCodeError] = useState<string | null>(null)
+  const [refreshingOrderId, setRefreshingOrderId] = useState<string | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const refreshAbortRef = useRef<AbortController | null>(null)
+  const refreshSequenceRef = useRef(0)
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      setNowMs(Date.now())
+    }, 30_000)
+    return () => {
+      window.clearInterval(intervalId)
+      refreshAbortRef.current?.abort()
+    }
+  }, [])
+
+  const ordersQuery = useQuery({
+    queryKey: ['customer-orders', 'mine'],
+    queryFn: ({ signal }) => fetchMyOrders({ signal }),
+    staleTime: 0,
+    gcTime: 60_000,
+  })
+
+  const effectiveOrderId =
+    routeOrderId ??
+    selectedOrderId ??
+    ordersQuery.data?.[0]?.id ??
+    null
+
+  useEffect(() => {
+    refreshAbortRef.current?.abort()
+    refreshAbortRef.current = null
+  }, [effectiveOrderId])
+
+  const orderDetailQuery = useQuery({
+    queryKey: ['customer-order', 'detail', effectiveOrderId],
+    queryFn: ({ signal }) => fetchOrder(effectiveOrderId ?? '', { signal }),
+    enabled: Boolean(effectiveOrderId),
+    staleTime: 0,
+    gcTime: 60_000,
+    retry: false,
+  })
+
+  const activeOrder =
+    orderDetailQuery.data ??
+    ordersQuery.data?.find((entry) => entry.id === effectiveOrderId) ??
+    null
+
+  const pickupCodeQuery = useQuery({
+    queryKey: ['customer-order-pickup-code', activeOrder?.id],
+    queryFn: ({ signal }) =>
+      fetchMyOrderPickupCode(activeOrder?.id ?? '', { signal }),
+    enabled: Boolean(
+      activeOrder &&
+        activeOrder.order_status === 'ready_for_pickup' &&
+        !activeOrder.pickup_code,
+    ),
+    staleTime: 0,
+    gcTime: 30_000,
+    retry: false,
+  })
+
+  const displayedPickupCode =
+    activeOrder?.order_status === 'ready_for_pickup'
+      ? activeOrder.pickup_code ?? pickupCodeQuery.data?.pickup_code ?? null
+      : null
+  const displayedExpiresAt =
+    pickupCodeQuery.data?.expires_at ??
+    activeOrder?.pickup_code_expires_at ??
+    null
+  const displayedRedeemedAt =
+    pickupCodeQuery.data?.redeemed_at ??
+    activeOrder?.pickup_code_redeemed_at ??
+    null
+  const isCodeExpired = Boolean(
+    displayedExpiresAt &&
+      !displayedRedeemedAt &&
+      new Date(displayedExpiresAt).getTime() <= nowMs,
+  )
+  const refreshingCode = Boolean(
+    activeOrder && refreshingOrderId === activeOrder.id,
+  )
+
+  async function refreshActiveCode() {
+    if (!activeOrder || refreshingCode) {
+      return
+    }
+    const targetOrderId = activeOrder.id
+    refreshAbortRef.current?.abort()
+    const controller = new AbortController()
+    refreshAbortRef.current = controller
+    const sequence = ++refreshSequenceRef.current
+
+    setPickupCodeError(null)
+    setRefreshingOrderId(targetOrderId)
+    try {
+      const codeData = await fetchMyOrderPickupCode(targetOrderId, {
+        signal: controller.signal,
+      })
+      if (
+        controller.signal.aborted ||
+        refreshSequenceRef.current !== sequence
+      ) {
+        return
+      }
+      queryClient.setQueryData(
+        ['customer-order-pickup-code', targetOrderId],
+        codeData,
+      )
+      await queryClient.invalidateQueries({
+        queryKey: ['customer-order', 'detail', targetOrderId],
+      })
+      await queryClient.invalidateQueries({
+        queryKey: ['customer-orders', 'mine'],
+      })
+    } catch (caught: unknown) {
+      if (
+        controller.signal.aborted ||
+        (caught instanceof DOMException && caught.name === 'AbortError') ||
+        refreshSequenceRef.current !== sequence
+      ) {
+        return
+      }
+      setPickupCodeError(
+        caught instanceof Error
+          ? caught.message
+          : 'Could not retrieve the pickup code right now.',
+      )
+    } finally {
+      if (refreshSequenceRef.current === sequence) {
+        setRefreshingOrderId((current) =>
+          current === targetOrderId ? null : current,
+        )
+      }
+    }
+  }
+
+  return (
+    <AppShell>
+      <Container className="max-w-5xl py-12 sm:py-16">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <p className="text-xs font-semibold tracking-[0.18em] text-chili uppercase">
+              Customer orders
+            </p>
+            <h1 className="mt-3 font-display text-4xl font-semibold tracking-tight">
+              Your orders
+            </h1>
+            <p className="mt-2 text-sm text-ink-muted">
+              Track your order status, pickup point, and four-digit pickup code.
+            </p>
+          </div>
+          <Button
+            variant="ghost"
+            disabled={ordersQuery.isFetching}
+            onClick={() => {
+              void ordersQuery.refetch()
+              if (effectiveOrderId) {
+                void orderDetailQuery.refetch()
+              }
+            }}
+          >
+            {ordersQuery.isFetching ? 'Refreshing…' : 'Refresh'}
+          </Button>
+        </div>
+
+        {ordersQuery.isPending ? (
+          <OrdersDashboardSkeleton
+            label="Loading your orders…"
+            showCodePlaceholder
+          />
+        ) : ordersQuery.isError ? (
+          <div className="mt-8 rounded-2xl border border-line bg-card p-6">
+            <p className="text-sm text-red-700" role="alert">
+              {ordersQuery.error.message}
+            </p>
+            <Button
+              className="mt-4"
+              onClick={() => void ordersQuery.refetch()}
+            >
+              Retry
+            </Button>
+          </div>
+        ) : ordersQuery.data.length === 0 && !activeOrder ? (
+          <section className="mt-8 rounded-2xl border border-line bg-card p-6">
+            <p className="text-ink-muted">You have not placed any orders yet.</p>
+            <Link
+              className={buttonClassName('primary', 'mt-5')}
+              to="/#restaurants"
+            >
+              Browse restaurants
+            </Link>
+          </section>
+        ) : (
+          <div className="mt-8 grid gap-6 lg:grid-cols-[0.95fr_1.05fr] lg:items-start">
+            <section aria-label="Order list">
+              <ul className="space-y-3">
+                {ordersQuery.data.map((order) => {
+                  const selected = order.id === activeOrder?.id
+                  return (
+                    <li key={order.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedOrderId(order.id)
+                          setPickupCodeError(null)
+                        }}
+                        className={`w-full rounded-2xl border p-4 text-left transition ${
+                          selected
+                            ? 'border-chili bg-card ring-2 ring-chili/25'
+                            : 'border-line bg-card hover:border-ink/40'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-ink">
+                            {order.order_number}
+                          </span>
+                          <span className="rounded-full border border-line bg-paper px-2.5 py-0.5 text-xs font-medium capitalize text-ink">
+                            {formatOrderStatus(order.order_status)}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-sm text-ink-muted">
+                          {order.restaurant.name} · {formatRupees(order.total_amount)}
+                        </p>
+                        <p className="mt-1 text-xs text-ink-muted">
+                          Placed {formatTimestamp(order.created_at)}
+                        </p>
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            </section>
+
+            {activeOrder ? (
+              <section
+                className="rounded-2xl border border-line bg-card p-6"
+                aria-label="Order details"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-4">
+                  <div>
+                    <p className="text-xs font-semibold tracking-wide text-ink-muted uppercase">
+                      {activeOrder.restaurant.name}
+                    </p>
+                    <h2 className="mt-1 font-display text-2xl font-semibold">
+                      {activeOrder.order_number}
+                    </h2>
+                  </div>
+                  <span className="rounded-full border border-line bg-paper px-3 py-1 text-xs font-semibold capitalize text-ink">
+                    {formatOrderStatus(activeOrder.order_status)}
+                  </span>
+                </div>
+
+                {activeOrder.order_status === 'ready_for_pickup' ? (
+                  <div
+                    className="mt-5 rounded-2xl border border-sage/40 bg-sage/10 p-5"
+                    data-testid="customer-pickup-code-card"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="font-semibold text-ink">
+                        Your pickup code
+                      </h3>
+                      <Button
+                        variant="ghost"
+                        className="px-3 py-1.5 text-xs"
+                        disabled={refreshingCode}
+                        onClick={() => void refreshActiveCode()}
+                      >
+                        {refreshingCode ? 'Retrieving…' : 'Refresh code'}
+                      </Button>
+                    </div>
+                    {displayedPickupCode && !isCodeExpired ? (
+                      <>
+                        <p
+                          className="mt-3 font-display text-4xl font-semibold tracking-[0.25em] text-ink"
+                          aria-label="Four-digit pickup code"
+                        >
+                          {displayedPickupCode}
+                        </p>
+                        <p className="mt-2 text-sm text-ink-muted">
+                          Show this four-digit code to the restaurant when picking
+                          up your order.
+                        </p>
+                        {displayedExpiresAt ? (
+                          <p className="mt-1 text-xs text-ink-muted">
+                            Expires {formatTimestamp(displayedExpiresAt)}
+                          </p>
+                        ) : null}
+                      </>
+                    ) : isCodeExpired ? (
+                      <p className="mt-2 text-sm text-red-700" role="alert">
+                        This pickup code expired on{' '}
+                        {displayedExpiresAt ? formatTimestamp(displayedExpiresAt) : 'record'}.
+                      </p>
+                    ) : pickupCodeQuery.isPending ? (
+                      <PickupCodeSkeleton />
+                    ) : (
+                      <p className="mt-2 text-sm text-ink-muted" role="status">
+                        Pickup code is unavailable right now. Try refreshing.
+                      </p>
+                    )}
+                    {pickupCodeError ? (
+                      <p className="mt-2 text-sm text-red-700" role="alert">
+                        {pickupCodeError}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : activeOrder.order_status === 'completed' ? (
+                  <div
+                    className="mt-5 rounded-2xl border border-green-300 bg-green-50 p-4 text-green-950"
+                    role="status"
+                  >
+                    <p className="font-semibold">Order completed</p>
+                    <p className="mt-1 text-sm">
+                      {displayedRedeemedAt
+                        ? `Pickup verified on ${formatTimestamp(displayedRedeemedAt)}.`
+                        : 'Your pickup has been verified and completed.'}
+                    </p>
+                  </div>
+                ) : activeOrder.order_status === 'pending_acceptance' ||
+                  activeOrder.order_status === 'accepted' ||
+                  activeOrder.order_status === 'preparing' ? (
+                  <p className="mt-5 rounded-xl border border-line bg-paper px-4 py-3 text-sm text-ink-muted">
+                    Your four-digit pickup code will appear here once the
+                    restaurant marks your order ready for pickup.
+                  </p>
+                ) : null}
+
+                <div className="mt-5 rounded-xl border border-line bg-paper p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold tracking-wide text-ink-muted uppercase">
+                      {formatLocationType(activeOrder.order_location_type)}
+                    </span>
+                    <span className="text-xs capitalize text-ink-muted">
+                      Payment: {activeOrder.payment_status.replaceAll('_', ' ')}
+                    </span>
+                  </div>
+                  <p className="mt-2 text-sm font-medium text-ink">
+                    {activeOrder.customer_location ?? 'Saved prior to location tracking'}
+                  </p>
+                  {activeOrder.special_instructions ? (
+                    <p className="mt-2 text-xs text-ink-muted">
+                      Note: {activeOrder.special_instructions}
+                    </p>
+                  ) : null}
+                </div>
+
+                {activeOrder.refund ? (
+                  <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
+                    <p className="font-semibold capitalize">
+                      Refund {activeOrder.refund.status.replaceAll('_', ' ')}:{' '}
+                      {formatRupees(activeOrder.refund.amount)}
+                    </p>
+                    <p className="mt-1">{activeOrder.refund.reason}</p>
+                  </div>
+                ) : null}
+
+                <div className="mt-5">
+                  <h3 className="text-sm font-semibold text-ink">Items</h3>
+                  <ul className="mt-2 divide-y divide-line rounded-xl border border-line bg-paper">
+                    {activeOrder.items.map((item, index) => (
+                      <li
+                        key={`${item.item_name}-${index}`}
+                        className="flex items-center justify-between gap-4 px-4 py-3 text-sm"
+                      >
+                        <div>
+                          <span className="font-medium text-ink">
+                            {item.quantity} × {item.item_name}
+                          </span>
+                          <span className="ml-2 text-xs text-ink-muted">
+                            ({formatRupees(item.unit_price)} each)
+                          </span>
+                        </div>
+                        <span className="font-semibold text-ink">
+                          {formatRupees(item.line_total)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="mt-3 flex items-center justify-between text-base font-semibold text-ink">
+                    <span>Total</span>
+                    <span>{formatRupees(activeOrder.total_amount)}</span>
+                  </div>
+                </div>
+              </section>
+            ) : null}
+          </div>
+        )}
+      </Container>
+    </AppShell>
+  )
+}

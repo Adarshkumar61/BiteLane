@@ -1,16 +1,17 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import NoReturn, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.payments import get_razorpay_client
 from app.auth.dependencies import get_approved_restaurant_member
+from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.models import (
     Order,
@@ -18,9 +19,21 @@ from app.models import (
     OrderStatusHistory,
     Payment,
     PaymentStatus,
+    PickupVerification,
     Restaurant,
     RestaurantMember,
     RestaurantStatus,
+)
+from app.services.db_concurrency import run_with_concurrency_retry
+from app.services.pickup_verification import (
+    PickupCodeCryptoError,
+    as_utc,
+    create_pickup_verification,
+    verify_pickup_code_hash,
+)
+from app.services.rate_limit import (
+    client_ip_from_request,
+    pickup_verify_rate_limiter,
 )
 from app.services.refunds import RefundServiceError, initiate_full_refund
 from app.services.razorpay_client import RazorpayClient
@@ -51,6 +64,9 @@ class RestaurantOrderResponse(BaseModel):
     special_instructions: Optional[str]
     created_at: datetime
     updated_at: datetime
+    pickup_expires_at: Optional[datetime] = None
+    pickup_redeemed_at: Optional[datetime] = None
+    pickup_locked_until: Optional[datetime] = None
     items: list[RestaurantOrderItemResponse]
 
 
@@ -61,6 +77,17 @@ class RestaurantOrderRejectRequest(BaseModel):
         min_length=1,
         max_length=500,
         description="Customer-visible reason for rejecting the order.",
+    )
+
+
+class RestaurantOrderPickupVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    pickup_code: str = Field(
+        min_length=4,
+        max_length=4,
+        pattern=r"^\d{4}$",
+        description="Customer-provided four-digit pickup code.",
     )
 
 
@@ -84,7 +111,10 @@ def _paid_order_statement(restaurant_id: UUID):
     return (
         select(Order)
         .join(Restaurant, Restaurant.id == Order.restaurant_id)
-        .options(selectinload(Order.items))
+        .options(
+            selectinload(Order.items),
+            selectinload(Order.pickup_verification),
+        )
         .where(
             Order.restaurant_id == restaurant_id,
             Restaurant.status == RestaurantStatus.APPROVED.value,
@@ -94,7 +124,13 @@ def _paid_order_statement(restaurant_id: UUID):
     )
 
 
+def _set_no_store_headers(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+
+
 def _order_response(order: Order) -> RestaurantOrderResponse:
+    verification = order.pickup_verification
     return RestaurantOrderResponse(
         id=order.id,
         order_number=order.order_number,
@@ -107,6 +143,15 @@ def _order_response(order: Order) -> RestaurantOrderResponse:
         special_instructions=order.special_instructions,
         created_at=order.created_at,
         updated_at=order.updated_at,
+        pickup_expires_at=(
+            verification.expires_at if verification is not None else None
+        ),
+        pickup_redeemed_at=(
+            verification.redeemed_at if verification is not None else None
+        ),
+        pickup_locked_until=(
+            verification.locked_until if verification is not None else None
+        ),
         items=[
             RestaurantOrderItemResponse(
                 item_name=item.item_name,
@@ -152,7 +197,7 @@ def _locked_order_for_restaurant(
 ) -> Order:
     order = db.scalar(
         select(Order)
-        .options(selectinload(Order.items))
+        .execution_options(populate_existing=True)
         .where(
             Order.id == order_id,
             Order.restaurant_id == restaurant_id,
@@ -186,43 +231,106 @@ def _transition_order(
     membership: RestaurantMember,
     old_status: OrderStatus | tuple[OrderStatus, ...],
     new_status: OrderStatus,
+    settings: Settings | None = None,
 ) -> RestaurantOrderResponse:
-    order = _locked_order_for_restaurant(db, restaurant_id, order_id)
-    allowed_old_statuses = (
-        (old_status,) if isinstance(old_status, OrderStatus) else old_status
-    )
-    if order.order_status not in {state.value for state in allowed_old_statuses}:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This order cannot be changed from its current state.",
-        )
-    if (
-        order.payment_status != PaymentStatus.SUCCESS.value
-        or not _has_verified_successful_payment(db, order.id)
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This order is not eligible for restaurant operations.",
+    if new_status == OrderStatus.COMPLETED:
+        raise ValueError(
+            "Orders can only transition to completed through pickup code verification."
         )
 
-    previous_status = order.order_status
-    order.order_status = new_status.value
-    db.add(
-        OrderStatusHistory(
-            order_id=order.id,
-            old_status=previous_status,
-            new_status=new_status.value,
-            changed_by=membership.user_id,
+    allowed_old_values = {
+        state.value
+        for state in (
+            (old_status,) if isinstance(old_status, OrderStatus) else old_status
         )
-    )
+    }
+
+    def _attempt() -> Order:
+        order = _locked_order_for_restaurant(db, restaurant_id, order_id)
+        if order.order_status not in allowed_old_values:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This order cannot be changed from its current state.",
+            )
+        if (
+            order.payment_status != PaymentStatus.SUCCESS.value
+            or not _has_verified_successful_payment(db, order.id)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This order is not eligible for restaurant operations.",
+            )
+
+        if new_status == OrderStatus.READY_FOR_PICKUP:
+            if settings is None:
+                raise RuntimeError("Settings are required to generate a pickup code.")
+            existing_verification = db.scalar(
+                select(PickupVerification)
+                .execution_options(populate_existing=True)
+                .where(PickupVerification.order_id == order.id)
+                .with_for_update()
+            )
+            if existing_verification is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Pickup verification has already been generated for this order.",
+                )
+            try:
+                create_pickup_verification(
+                    db,
+                    order_id=order.id,
+                    settings=settings,
+                    now=datetime.now(timezone.utc),
+                )
+            except PickupCodeCryptoError as error:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Pickup verification is temporarily unavailable.",
+                ) from error
+
+        previous_status = order.order_status
+        order.order_status = new_status.value
+        db.add(
+            OrderStatusHistory(
+                order_id=order.id,
+                old_status=previous_status,
+                new_status=new_status.value,
+                changed_by=membership.user_id,
+            )
+        )
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This order cannot be changed from its current state.",
+            ) from None
+        return order
+
     try:
-        db.commit()
+        committed_order = run_with_concurrency_retry(db, _attempt)
     except SQLAlchemyError:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The order could not be updated.",
         ) from None
+
+    order = db.scalar(
+        select(Order)
+        .options(
+            selectinload(Order.items),
+            selectinload(Order.pickup_verification),
+        )
+        .where(Order.id == committed_order.id)
+    )
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The order status is temporarily unavailable.",
+        )
     return _order_response(order)
 
 
@@ -236,14 +344,24 @@ def _raise_refund_service_error(error: RefundServiceError) -> NoReturn:
 @router.get("", response_model=list[RestaurantOrderResponse])
 def list_restaurant_orders(
     restaurant_id: UUID,
+    response: Response,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    order_status: Optional[OrderStatus] = Query(default=None),
     _membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
 ) -> list[RestaurantOrderResponse]:
+    _set_no_store_headers(response)
+    statement = _paid_order_statement(restaurant_id)
+    if order_status is not None:
+        statement = statement.where(Order.order_status == order_status.value)
     orders = db.scalars(
-        _paid_order_statement(restaurant_id).order_by(
+        statement.order_by(
             Order.created_at,
             Order.id,
         )
+        .limit(limit)
+        .offset(offset)
     ).all()
     return [_order_response(order) for order in orders]
 
@@ -252,9 +370,11 @@ def list_restaurant_orders(
 def get_restaurant_order(
     restaurant_id: UUID,
     order_id: UUID,
+    response: Response,
     _membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
 ) -> RestaurantOrderResponse:
+    _set_no_store_headers(response)
     order = db.scalar(
         _paid_order_statement(restaurant_id).where(Order.id == order_id)
     )
@@ -270,9 +390,11 @@ def get_restaurant_order(
 def accept_restaurant_order(
     restaurant_id: UUID,
     order_id: UUID,
+    response: Response,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
 ) -> RestaurantOrderResponse:
+    _set_no_store_headers(response)
     return _transition_order(
         db,
         restaurant_id=restaurant_id,
@@ -287,9 +409,11 @@ def accept_restaurant_order(
 def start_restaurant_order_preparation(
     restaurant_id: UUID,
     order_id: UUID,
+    response: Response,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
 ) -> RestaurantOrderResponse:
+    _set_no_store_headers(response)
     return _transition_order(
         db,
         restaurant_id=restaurant_id,
@@ -304,9 +428,12 @@ def start_restaurant_order_preparation(
 def mark_restaurant_order_ready(
     restaurant_id: UUID,
     order_id: UUID,
+    response: Response,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> RestaurantOrderResponse:
+    _set_no_store_headers(response)
     return _transition_order(
         db,
         restaurant_id=restaurant_id,
@@ -317,7 +444,156 @@ def mark_restaurant_order_ready(
             OrderStatus.PREPARING,
         ),
         new_status=OrderStatus.READY_FOR_PICKUP,
+        settings=settings,
     )
+
+
+@router.post(
+    "/{order_id}/verify-pickup",
+    response_model=RestaurantOrderResponse,
+)
+def verify_restaurant_order_pickup(
+    restaurant_id: UUID,
+    order_id: UUID,
+    payload: RestaurantOrderPickupVerifyRequest,
+    request: Request,
+    response: Response,
+    membership: RestaurantMember = Depends(get_approved_restaurant_member),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> RestaurantOrderResponse:
+    _set_no_store_headers(response)
+    pickup_verify_rate_limiter.check(
+        f"verify-pickup:{membership.user_id}:{client_ip_from_request(request)}",
+        max_requests=settings.pickup_verify_rate_limit_max,
+        window_seconds=60,
+        detail="Too many pickup verification requests. Please wait before trying again.",
+    )
+
+    def _attempt() -> Order:
+        order = _locked_order_for_restaurant(db, restaurant_id, order_id)
+        if (
+            order.payment_status != PaymentStatus.SUCCESS.value
+            or not _has_verified_successful_payment(db, order.id)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This order is not eligible for pickup verification.",
+            )
+        if order.order_status == OrderStatus.COMPLETED.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This order has already been completed.",
+            )
+        if order.order_status != OrderStatus.READY_FOR_PICKUP.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Order is not ready for pickup verification.",
+            )
+
+        verification = db.scalar(
+            select(PickupVerification)
+            .execution_options(populate_existing=True)
+            .where(PickupVerification.order_id == order.id)
+            .with_for_update()
+        )
+        if verification is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup verification is unavailable for this order.",
+            )
+        if verification.redeemed_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup code has already been used.",
+            )
+
+        now = datetime.now(timezone.utc)
+        if verification.locked_until is not None:
+            locked_until = as_utc(verification.locked_until)
+            if locked_until > now:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many incorrect pickup code attempts. Verification is temporarily locked.",
+                )
+            verification.failed_attempts = 0
+            verification.locked_until = None
+
+        if as_utc(verification.expires_at) <= now:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup code has expired.",
+            )
+
+        try:
+            matched = verify_pickup_code_hash(
+                order.id,
+                payload.pickup_code,
+                verification.code_hash,
+                settings,
+            )
+        except PickupCodeCryptoError as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Pickup verification is temporarily unavailable.",
+            ) from error
+
+        if not matched:
+            verification.failed_attempts += 1
+            verification.last_failed_at = now
+            if verification.failed_attempts >= settings.pickup_code_max_attempts:
+                verification.locked_until = now + timedelta(
+                    minutes=settings.pickup_code_lockout_minutes
+                )
+                db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many incorrect pickup code attempts. Verification is temporarily locked.",
+                )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid pickup code.",
+            )
+
+        verification.redeemed_at = now
+        verification.verified_by = membership.user_id
+        verification.locked_until = None
+        order.order_status = OrderStatus.COMPLETED.value
+        db.add(
+            OrderStatusHistory(
+                order_id=order.id,
+                old_status=OrderStatus.READY_FOR_PICKUP.value,
+                new_status=OrderStatus.COMPLETED.value,
+                changed_by=membership.user_id,
+            )
+        )
+        db.commit()
+        return order
+
+    try:
+        committed_order = run_with_concurrency_retry(db, _attempt)
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The order pickup could not be verified.",
+        ) from None
+
+    order = db.scalar(
+        select(Order)
+        .options(
+            selectinload(Order.items),
+            selectinload(Order.pickup_verification),
+        )
+        .where(Order.id == committed_order.id)
+    )
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The order status is temporarily unavailable.",
+        )
+    return _order_response(order)
 
 
 @router.post(
@@ -333,6 +609,7 @@ def reject_restaurant_order(
     db: Session = Depends(get_db),
     razorpay: RazorpayClient = Depends(get_razorpay_client),
 ) -> RestaurantOrderResponse:
+    _set_no_store_headers(response)
     try:
         result = initiate_full_refund(
             db,
@@ -350,7 +627,10 @@ def reject_restaurant_order(
     response.status_code = result.status_code
     order = db.scalar(
         select(Order)
-        .options(selectinload(Order.items))
+        .options(
+            selectinload(Order.items),
+            selectinload(Order.pickup_verification),
+        )
         .where(
             Order.id == result.refund.order_id,
             Order.restaurant_id == restaurant_id,
