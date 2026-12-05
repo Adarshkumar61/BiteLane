@@ -13,7 +13,6 @@ const mocks = vi.hoisted(() => ({
   auth: {
     onAuthStateChange: vi.fn(),
     getSession: vi.fn(),
-    signInWithPassword: vi.fn(),
     signInWithOtp: vi.fn(),
     verifyOtp: vi.fn(),
     updateUser: vi.fn(),
@@ -65,7 +64,6 @@ function AuthActionsProbe() {
         onClick={() =>
           void auth.requestPhoneOtp('+919876543210', 'sign-up', {
             fullName: 'Asha Rao',
-            email: 'asha@example.test',
           })
         }
       >
@@ -91,23 +89,18 @@ function emptyAuthContext(): AuthContextValue {
     loading: false,
     isConfigured: true,
     initializationError: null,
-    signIn: vi.fn(),
     requestPhoneOtp: vi.fn(),
     verifyPhoneOtp: vi.fn(),
     signOut: vi.fn(),
   }
 }
 
-describe('authentication session and legacy access', () => {
+describe('authentication session and phone OTP access', () => {
   beforeEach(() => {
     mocks.auth.onAuthStateChange.mockReturnValue({
       data: { subscription: { unsubscribe: vi.fn() } },
     })
     mocks.auth.getSession.mockResolvedValue({
-      data: { session: restoredSession },
-      error: null,
-    })
-    mocks.auth.signInWithPassword.mockResolvedValue({
       data: { session: restoredSession },
       error: null,
     })
@@ -158,7 +151,7 @@ describe('authentication session and legacy access', () => {
     expect(screen.queryByText('Private account')).not.toBeInTheDocument()
   })
 
-  it('keeps the existing email/password sign-in available as a secondary option', async () => {
+  it('signs in existing phone accounts via OTP without overwriting profile metadata', async () => {
     const user = userEvent.setup()
     render(
       <QueryClientProvider client={new QueryClient()}>
@@ -171,23 +164,32 @@ describe('authentication session and legacy access', () => {
     )
 
     expect(screen.getByText('+91')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Send OTP' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /email/i })).not.toBeInTheDocument()
+    expect(screen.queryByLabelText(/email/i)).not.toBeInTheDocument()
+    expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument()
 
-    await user.click(
-      screen.getByRole('button', { name: 'Continue with email' }),
-    )
-    fireEvent.change(screen.getByLabelText('Email'), {
-      target: { value: 'legacy@example.test' },
+    fireEvent.change(screen.getByLabelText(/Mobile number/), {
+      target: { value: '9876543210' },
     })
-    fireEvent.change(screen.getByLabelText('Password'), {
-      target: { value: 'existing-password' },
-    })
-    await user.click(screen.getByRole('button', { name: 'Sign in with email' }))
+    await user.click(screen.getByRole('button', { name: 'Send OTP' }))
 
     await waitFor(() => {
-      expect(mocks.auth.signInWithPassword).toHaveBeenCalledWith({
-        email: 'legacy@example.test',
-        password: 'existing-password',
+      expect(mocks.auth.signInWithOtp).toHaveBeenCalledWith({
+        phone: '+919876543210',
+        options: { shouldCreateUser: false, data: undefined },
+      })
+    })
+
+    fireEvent.change(screen.getByLabelText('Digit 1 of 6'), {
+      target: { value: '123456' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Verify and continue' }))
+
+    await waitFor(() => {
+      expect(mocks.auth.verifyOtp).toHaveBeenCalledWith({
+        phone: '+919876543210',
+        token: '123456',
+        type: 'sms',
       })
     })
   })
@@ -213,7 +215,6 @@ describe('authentication session and legacy access', () => {
         shouldCreateUser: true,
         data: {
           full_name: 'Asha Rao',
-          profile_email: 'asha@example.test',
         },
       },
     })

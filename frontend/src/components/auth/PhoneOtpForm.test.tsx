@@ -18,7 +18,6 @@ function configureAuth() {
     loading: false,
     isConfigured: true,
     initializationError: null,
-    signIn: vi.fn(),
     requestPhoneOtp,
     verifyPhoneOtp,
     signOut: vi.fn(),
@@ -47,6 +46,7 @@ describe('PhoneOtpForm', () => {
   afterEach(() => {
     cleanup()
     vi.useRealTimers()
+    delete (window as unknown as Record<string, unknown>).OTPCredential
   })
 
   it('creates a phone account and accepts a pasted six-digit OTP', async () => {
@@ -55,16 +55,20 @@ describe('PhoneOtpForm', () => {
       <PhoneOtpForm
         mode="sign-up"
         fullName="Asha Rao"
-        email="asha@example.test"
         onVerified={onVerified}
       />,
+    )
+
+    expect(screen.getByLabelText(/Mobile number/)).toHaveAttribute(
+      'autocomplete',
+      'tel-national',
     )
 
     await enterPhoneAndRequestCode()
     expect(requestPhoneOtp).toHaveBeenCalledWith(
       '+919876543210',
       'sign-up',
-      { fullName: 'Asha Rao', email: 'asha@example.test' },
+      { fullName: 'Asha Rao' },
     )
 
     const firstDigit = screen.getByLabelText('Digit 1 of 6')
@@ -318,5 +322,160 @@ describe('PhoneOtpForm', () => {
     await act(async () => {
       resolveVerify()
     })
+  })
+
+  it('prepares WebOTP before sending SMS and auto-verifies exactly once on autofill', async () => {
+    const callOrder: string[] = []
+    let resolveCredential!: (value: { code: string } | null) => void
+    let capturedSignal: AbortSignal | undefined
+
+    ;(window as unknown as Record<string, unknown>).OTPCredential = function OTPCredential() {}
+    const originalCredentials = navigator.credentials
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: {
+        get: vi.fn((options: { signal?: AbortSignal }) => {
+          callOrder.push('webotp-start')
+          capturedSignal = options.signal
+          return new Promise<{ code: string } | null>((resolve) => {
+            resolveCredential = resolve
+          })
+        }),
+      },
+    })
+
+    let resolveSms!: () => void
+    requestPhoneOtp.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          callOrder.push('request-otp')
+          resolveSms = resolve
+        }),
+    )
+
+    let resolveVerify!: () => void
+    verifyPhoneOtp.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveVerify = resolve
+        }),
+    )
+
+    const onVerified = vi.fn()
+    try {
+      render(<PhoneOtpForm mode="sign-in" onVerified={onVerified} />)
+
+      fireEvent.change(screen.getByLabelText(/Mobile number/), {
+        target: { value: '9876543210' },
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }))
+
+      expect(callOrder).toEqual(['webotp-start', 'request-otp'])
+      expect(capturedSignal?.aborted).toBe(false)
+
+      await act(async () => {
+        resolveSms()
+      })
+      expect(screen.getByRole('group', { name: 'Six-digit verification code' })).toBeInTheDocument()
+
+      await act(async () => {
+        resolveCredential({ code: '123456' })
+      })
+
+      expect(verifyPhoneOtp).toHaveBeenCalledTimes(1)
+      expect(verifyPhoneOtp).toHaveBeenCalledWith('+919876543210', '123456', 'sign-in')
+
+      // Attempting a duplicate submit while verification is in flight does nothing.
+      fireEvent.submit(screen.getByRole('button', { name: 'Verifying…' }).closest('form')!)
+      expect(verifyPhoneOtp).toHaveBeenCalledTimes(1)
+
+      await act(async () => {
+        resolveVerify()
+      })
+      expect(onVerified).toHaveBeenCalledOnce()
+      expect(capturedSignal?.aborted).toBe(true)
+    } finally {
+      Object.defineProperty(navigator, 'credentials', {
+        configurable: true,
+        value: originalCredentials,
+      })
+    }
+  })
+
+  it('aborts stale WebOTP listeners on number change, resend, request failure, and unmount', async () => {
+    vi.useFakeTimers()
+    const signals: AbortSignal[] = []
+    const resolvers: Array<(value: { code: string } | null) => void> = []
+
+    ;(window as unknown as Record<string, unknown>).OTPCredential = function OTPCredential() {}
+    const originalCredentials = navigator.credentials
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: {
+        get: vi.fn((options: { signal: AbortSignal }) => {
+          signals.push(options.signal)
+          return new Promise<{ code: string } | null>((resolve) => {
+            resolvers.push(resolve)
+          })
+        }),
+      },
+    })
+
+    try {
+      const { unmount } = render(<PhoneOtpForm mode="sign-in" onVerified={vi.fn()} />)
+
+      await act(async () => {
+        fireEvent.change(screen.getByLabelText(/Mobile number/), {
+          target: { value: '9876543210' },
+        })
+        fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }))
+      })
+      expect(signals).toHaveLength(1)
+      expect(signals[0].aborted).toBe(false)
+
+      // Resending aborts the old listener and prepares a fresh listener.
+      act(() => vi.advanceTimersByTime(30_000))
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Resend code' }))
+      })
+      expect(signals).toHaveLength(2)
+      expect(signals[0].aborted).toBe(true)
+      expect(signals[1].aborted).toBe(false)
+
+      // Late resolution of the stale listener does not verify.
+      await act(async () => {
+        resolvers[0]({ code: '999999' })
+      })
+      expect(verifyPhoneOtp).not.toHaveBeenCalled()
+
+      // Changing phone number aborts the current listener.
+      fireEvent.click(screen.getByRole('button', { name: 'Use another number' }))
+      expect(signals[1].aborted).toBe(true)
+
+      // Request failure aborts the newly prepared listener.
+      requestPhoneOtp.mockRejectedValueOnce(new Error('Network error'))
+      await act(async () => {
+        fireEvent.change(screen.getByLabelText(/Mobile number/), {
+          target: { value: '9123456789' },
+        })
+        fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }))
+      })
+      expect(signals).toHaveLength(3)
+      expect(signals[2].aborted).toBe(true)
+
+      // Successful send followed by unmount aborts on cleanup.
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Send OTP' }))
+      })
+      expect(signals).toHaveLength(4)
+      expect(signals[3].aborted).toBe(false)
+      unmount()
+      expect(signals[3].aborted).toBe(true)
+    } finally {
+      Object.defineProperty(navigator, 'credentials', {
+        configurable: true,
+        value: originalCredentials,
+      })
+    }
   })
 })

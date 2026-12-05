@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -11,7 +12,6 @@ import { Button, buttonClassName } from '@/components/ui/Button'
 type PhoneOtpFormProps = {
   mode: PhoneAuthMode
   fullName?: string
-  email?: string
   beforeRequestOtp?: () => string | null
   onVerified: () => void
 }
@@ -138,7 +138,6 @@ function normalizeIndianMobile(value: string): string | null {
 export function PhoneOtpForm({
   mode,
   fullName,
-  email,
   beforeRequestOtp,
   onVerified,
 }: PhoneOtpFormProps) {
@@ -152,6 +151,14 @@ export function PhoneOtpForm({
   const [resendAvailableAt, setResendAvailableAt] = useState(0)
   const [now, setNow] = useState(0)
   const inputRefs = useRef<Array<HTMLInputElement | null>>([])
+  const isMountedRef = useRef(true)
+  const sendingRef = useRef(false)
+  const verifyingRef = useRef(false)
+  const hasVerifiedRef = useRef(false)
+  const otpAbortControllerRef = useRef<AbortController | null>(null)
+  const otpListenerSeqRef = useRef(0)
+  const requestReadyForSeqRef = useRef<number | null>(null)
+  const pendingAutofillRef = useRef<{ seq: number; code: string } | null>(null)
   const normalizedNationalNumber = normalizeIndianMobile(phoneInput)
   const phone = normalizedNationalNumber ? `+91${normalizedNationalNumber}` : ''
   const trimmedPhoneInput = phoneInput.trim()
@@ -165,6 +172,24 @@ export function PhoneOtpForm({
     Math.ceil((resendAvailableAt - now) / 1000),
   )
 
+  const abortOtpListener = useCallback(() => {
+    otpListenerSeqRef.current += 1
+    requestReadyForSeqRef.current = null
+    pendingAutofillRef.current = null
+    if (otpAbortControllerRef.current) {
+      otpAbortControllerRef.current.abort()
+      otpAbortControllerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+      abortOtpListener()
+    }
+  }, [abortOtpListener])
+
   useEffect(() => {
     if (stage !== 'code') {
       return
@@ -175,16 +200,51 @@ export function PhoneOtpForm({
     return () => window.clearInterval(timer)
   }, [stage])
 
-  useEffect(() => {
+  async function submitOtpCode(codeToVerify: string, targetPhone: string) {
     if (
-      stage !== 'code' ||
-      !('OTPCredential' in window) ||
-      !navigator.credentials
+      verifyingRef.current ||
+      hasVerifiedRef.current ||
+      codeToVerify.length !== OTP_LENGTH
     ) {
       return
     }
 
+    verifyingRef.current = true
+    setError(null)
+    setVerifying(true)
+    try {
+      await verifyPhoneOtp(targetPhone, codeToVerify, mode)
+      if (!isMountedRef.current) {
+        return
+      }
+      hasVerifiedRef.current = true
+      abortOtpListener()
+      onVerified()
+    } catch (caught: unknown) {
+      if (!isMountedRef.current) {
+        return
+      }
+      setError(getPhoneAuthError(caught, mode))
+    } finally {
+      verifyingRef.current = false
+      if (isMountedRef.current) {
+        setVerifying(false)
+      }
+    }
+  }
+
+  function prepareWebOtpListener(targetPhone: string): number {
+    if (
+      typeof window === 'undefined' ||
+      !('OTPCredential' in window) ||
+      !navigator.credentials?.get
+    ) {
+      return 0
+    }
+
     const controller = new AbortController()
+    const listenerSeq = ++otpListenerSeqRef.current
+    otpAbortControllerRef.current = controller
     const options = {
       otp: { transport: ['sms'] },
       signal: controller.signal,
@@ -194,23 +254,39 @@ export function PhoneOtpForm({
       .get(options)
       .then((credential) => {
         if (
+          !isMountedRef.current ||
+          controller.signal.aborted ||
+          otpListenerSeqRef.current !== listenerSeq
+        ) {
+          return
+        }
+        if (
           credential &&
           'code' in credential &&
           typeof credential.code === 'string'
         ) {
           const digits = credential.code.replace(/\D/g, '').slice(0, OTP_LENGTH)
+          if (digits.length !== OTP_LENGTH) {
+            return
+          }
           setOtp(Array.from({ length: OTP_LENGTH }, (_, index) => digits[index] ?? ''))
+          if (requestReadyForSeqRef.current === listenerSeq) {
+            void submitOtpCode(digits, targetPhone)
+          } else {
+            pendingAutofillRef.current = { seq: listenerSeq, code: digits }
+          }
         }
       })
       .catch(() => {
-        // WebOTP is optional; the six manual code fields remain available.
+        // WebOTP is optional (unsupported browser, abort, or user dismissal);
+        // the six manual code fields remain available.
       })
 
-    return () => controller.abort()
-  }, [stage])
+    return listenerSeq
+  }
 
   async function requestCode() {
-    if (sending || verifying || !normalizedNationalNumber) {
+    if (sendingRef.current || verifyingRef.current || !normalizedNationalNumber) {
       if (hasInvalidPhoneInput) {
         setError(
           'Enter a valid 10-digit Indian mobile number (with optional +91 or 0 prefix) starting with 6, 7, 8, or 9.',
@@ -225,22 +301,51 @@ export function PhoneOtpForm({
       return
     }
 
+    sendingRef.current = true
     setError(null)
     setSending(true)
+    abortOtpListener()
+    hasVerifiedRef.current = false
+    const trimmedFullName = (fullName ?? '').trim()
+    const listenerSeq = prepareWebOtpListener(phone)
+
     try {
       await requestPhoneOtp(
         phone,
         mode,
         mode === 'sign-up'
-          ? { fullName: fullName ?? '', email }
+          ? { fullName: trimmedFullName }
           : undefined,
       )
+      if (!isMountedRef.current) {
+        abortOtpListener()
+        return
+      }
       setOtp(Array(OTP_LENGTH).fill(''))
       setStage('code')
       const issuedAt = Date.now()
       setNow(issuedAt)
       setResendAvailableAt(issuedAt + DEFAULT_RESEND_COOLDOWN_SECONDS * 1000)
+
+      if (listenerSeq !== 0 && otpListenerSeqRef.current === listenerSeq) {
+        requestReadyForSeqRef.current = listenerSeq
+        const bufferedAutofill = pendingAutofillRef.current
+        if (bufferedAutofill && bufferedAutofill.seq === listenerSeq) {
+          pendingAutofillRef.current = null
+          setOtp(
+            Array.from(
+              { length: OTP_LENGTH },
+              (_, index) => bufferedAutofill.code[index] ?? '',
+            ),
+          )
+          void submitOtpCode(bufferedAutofill.code, phone)
+        }
+      }
     } catch (caught: unknown) {
+      abortOtpListener()
+      if (!isMountedRef.current) {
+        return
+      }
       const message = extractErrorMessage(caught)
       const normalized = message.toLowerCase()
       if (stage === 'code' && isRateLimitErrorMessage(normalized)) {
@@ -251,7 +356,10 @@ export function PhoneOtpForm({
       }
       setError(getPhoneAuthError(caught, mode))
     } finally {
-      setSending(false)
+      sendingRef.current = false
+      if (isMountedRef.current) {
+        setSending(false)
+      }
     }
   }
 
@@ -262,20 +370,7 @@ export function PhoneOtpForm({
 
   async function verifyCode(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (verifying || otp.join('').length !== OTP_LENGTH) {
-      return
-    }
-
-    setError(null)
-    setVerifying(true)
-    try {
-      await verifyPhoneOtp(phone, otp.join(''), mode)
-      onVerified()
-    } catch (caught: unknown) {
-      setError(getPhoneAuthError(caught, mode))
-    } finally {
-      setVerifying(false)
-    }
+    await submitOtpCode(otp.join(''), phone)
   }
 
   function updateOtp(index: number, value: string) {
@@ -311,6 +406,8 @@ export function PhoneOtpForm({
   }
 
   function useAnotherNumber() {
+    abortOtpListener()
+    hasVerifiedRef.current = false
     setStage('phone')
     setPhoneInput('')
     setOtp(Array(OTP_LENGTH).fill(''))
@@ -335,6 +432,10 @@ export function PhoneOtpForm({
                 name="tel"
                 inputMode="tel"
                 autoComplete="tel-national"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                enterKeyHint="send"
                 placeholder="98765 43210"
                 required
                 aria-invalid={hasInvalidPhoneInput}

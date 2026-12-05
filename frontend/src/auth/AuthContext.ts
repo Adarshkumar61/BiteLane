@@ -6,7 +6,6 @@ export type AuthContextValue = {
   loading: boolean
   isConfigured: boolean
   initializationError: string | null
-  signIn: (email: string, password: string) => Promise<void>
   requestPhoneOtp: (
     phone: string,
     mode: PhoneAuthMode,
@@ -24,7 +23,6 @@ export type PhoneAuthMode = 'sign-in' | 'sign-up' | 'link'
 
 export type PhoneProfileData = {
   fullName: string
-  email?: string
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null)

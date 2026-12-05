@@ -85,27 +85,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     () => ({
       ...state,
       isConfigured: Boolean(supabase),
-      async signIn(email, password) {
-        const { data, error } = await getConfiguredClient().auth.signInWithPassword({
-          email,
-          password,
-        })
-        if (error) {
-          throw error
-        }
-        authStateRevision.current += 1
-        setState({
-          session: data.session,
-          loading: false,
-          initializationError: null,
-        })
-      },
       async requestPhoneOtp(
         phone: string,
         mode: PhoneAuthMode,
         profile?: PhoneProfileData,
       ) {
         const client = getConfiguredClient()
+        const trimmedFullName = profile?.fullName.trim()
         const { error } =
           mode === 'link'
             ? await client.auth.updateUser({ phone })
@@ -114,10 +100,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 options: {
                   shouldCreateUser: mode === 'sign-up',
                   data:
-                    mode === 'sign-up'
+                    mode === 'sign-up' && trimmedFullName
                       ? {
-                          full_name: profile?.fullName,
-                          profile_email: profile?.email || null,
+                          full_name: trimmedFullName,
                         }
                       : undefined,
                 },
