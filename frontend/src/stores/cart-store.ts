@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
+import type { OrderLocationType } from '@/types'
 
 const MAX_ITEM_QUANTITY = 99
 
@@ -14,8 +15,10 @@ type CartData = {
   checkout: CheckoutProgress
 }
 
-type CheckoutProgress = {
+export type CheckoutProgress = {
   ownerId: string | null
+  orderLocationType: OrderLocationType | null
+  customerLocation: string
   orderIdempotencyKey: string | null
   orderId: string | null
   orderNumber: string | null
@@ -42,6 +45,8 @@ type PersistedCart = Pick<CartData, 'restaurantSlug' | 'items' | 'checkout'>
 function emptyCheckoutProgress(): CheckoutProgress {
   return {
     ownerId: null,
+    orderLocationType: null,
+    customerLocation: '',
     orderIdempotencyKey: null,
     orderId: null,
     orderNumber: null,
@@ -135,27 +140,56 @@ export const useCartStore = create<CartStore>()(
           checkout: { ...state.checkout, ...progress },
         })),
       setCheckoutOwner: (ownerId) =>
-        set((state) =>
-          state.checkout.ownerId === ownerId
-            ? state
-            : {
-                checkout: {
-                  ...emptyCheckoutProgress(),
-                  ownerId,
-                },
+        set((state) => {
+          if (state.checkout.ownerId === ownerId) {
+            return state
+          }
+          if (
+            state.checkout.ownerId === null &&
+            !state.checkout.orderId &&
+            !state.checkout.orderIdempotencyKey
+          ) {
+            return {
+              checkout: {
+                ...state.checkout,
+                ownerId,
               },
-        ),
+            }
+          }
+          return {
+            checkout: {
+              ...emptyCheckoutProgress(),
+              ownerId,
+            },
+          }
+        }),
       resetCheckout: () => set({ checkout: emptyCheckoutProgress() }),
     }),
     {
       name: 'bitelane-customer-cart',
-      version: 2,
+      version: 3,
       migrate: (persistedState) => {
-        const previous = persistedState as Partial<PersistedCart>
+        const previous = (persistedState ?? {}) as Partial<PersistedCart> & {
+          checkout?: Partial<CheckoutProgress>
+        }
+        const prevCheckout = previous.checkout
+        const orderLocationType =
+          prevCheckout?.orderLocationType === 'campus' ||
+          prevCheckout?.orderLocationType === 'outside'
+            ? prevCheckout.orderLocationType
+            : null
         return {
           restaurantSlug: previous.restaurantSlug ?? null,
-          items: previous.items ?? [],
-          checkout: previous.checkout ?? emptyCheckoutProgress(),
+          items: Array.isArray(previous.items) ? previous.items : [],
+          checkout: {
+            ...emptyCheckoutProgress(),
+            ...(prevCheckout ?? {}),
+            orderLocationType,
+            customerLocation:
+              typeof prevCheckout?.customerLocation === 'string'
+                ? prevCheckout.customerLocation
+                : '',
+          },
         }
       },
       partialize: (state) => ({

@@ -86,7 +86,7 @@ npm run build
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The current schema baseline is `0006_refund_lifecycle`; Phase 3D-3A adds no migration. Do not apply migrations as part of this phase.
+Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0008_order_location` (revising `0007_verified_phone_auth`); do not assume live Supabase has applied pending migrations, and do not run migrations against Supabase during local feature implementation.
 
 ## Restaurant applications
 
@@ -150,12 +150,12 @@ Public browsing itself does not change the schema. See the Phase 3D-1 section be
 
 The public menu page allows adding items to a persisted, single-restaurant cart. Cart storage contains only the restaurant slug, menu-item IDs, and quantities; displayed prices are loaded from the public menu and are not authoritative. Replacing a different restaurant's cart requires confirmation. Quantity is limited to 1–99 per item. Removed/unavailable menu items can be removed from the cart, and the cart can be cleared.
 
-`/cart` is available to guests and signed-in customers. Guests receive a sign-in action before order creation. The page clearly states that payment integration is not yet available and does not create or confirm an order. The backend order APIs are ready, but no frontend payment/checkout flow is active.
+`/cart` is available to guests and signed-in customers. Guests receive a sign-in action before order creation. Signed-in customers must select a pickup location type (`campus` or `outside`) and enter a mandatory `customer_location` pickup point before creating an order; both options remain restaurant pickup only (no delivery). Selected location state is persisted with checkout progress and locked once order creation starts so payment retries cannot silently alter an order's location or create a duplicate order.
 
 Backend order endpoints:
 
-- `POST /orders` — customer-only; accepts `restaurant_slug`, unique menu-item IDs with quantities, optional `special_instructions`, and a required `Idempotency-Key` header. FastAPI derives the customer, restaurant ID, prices, totals, statuses, and order number.
-- `GET /orders/mine` — returns only the authenticated customer's orders.
+- `POST /orders` — customer-only; accepts `restaurant_slug`, unique menu-item IDs with quantities, required `order_location_type` (`campus` | `outside`), required trimmed `customer_location` (1–500 characters), optional `special_instructions`, and a required `Idempotency-Key` header. FastAPI derives the customer, restaurant ID, prices, totals, statuses, and order number, and includes both location fields in the idempotency payload hash.
+- `GET /orders/mine` — returns only the authenticated customer's orders (including `order_location_type` and `customer_location`, which may be `null` for historical pre-`0008` orders).
 - `GET /orders/{order_id}` — returns one of the authenticated customer's orders; another customer's order is hidden as 404.
 
 Example creation request:
@@ -171,6 +171,8 @@ Content-Type: application/json
   "items": [
     { "menu_item_id": "00000000-0000-4000-8000-000000000001", "quantity": 2 }
   ],
+  "order_location_type": "campus",
+  "customer_location": "Hostel 4 Gate",
   "special_instructions": "No onions"
 }
 ```
@@ -188,6 +190,8 @@ The server rejects unknown fields such as `customer_id`, `restaurant_id`, `unit_
   "total_amount": "160.00",
   "order_status": "pending_acceptance",
   "payment_status": "pending",
+  "order_location_type": "campus",
+  "customer_location": "Hostel 4 Gate",
   "special_instructions": "No onions",
   "created_at": "2026-12-02T10:00:00Z",
   "updated_at": "2026-12-02T10:00:00Z",
@@ -324,7 +328,7 @@ An order expires ten minutes after its original creation time; retries do not re
 
 `POST /webhooks/razorpay` accepts Razorpay's signed raw-body webhook with `X-Razorpay-Signature` and `x-razorpay-event-id` headers. The backend verifies HMAC using `RAZORPAY_WEBHOOK_SECRET`; event IDs and SHA-256 payload hashes provide durable replay handling. Supported payment events are `payment.authorized`, `payment.failed`, and `payment.captured`. Authorization never marks an order paid. Captures are checked against the stored payment attempt and order; expired, competing, or mismatched captures are retained for reconciliation without fulfilment or commission. Identical event replays are acknowledged without reprocessing; conflicting bodies for a previously seen event ID are flagged for reconciliation. The endpoint does not store raw payloads or log provider response bodies.
 
-Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, which is the confirmed development database revision. Phase 3D-2C adds `0005_razorpay_webhook_events`, based on 0004, to store deduplication hashes, validated provider metadata, and processing outcomes. The new migration has not been executed. Review it and confirm the target revision before any separately approved deployment. The command for a separately approved deployment is:
+Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, and Phase D adds `0008_order_location`. Migration `0008_order_location` (like unapplied revisions) has not been executed against live Supabase. Review and confirm the target revision before any separately approved deployment. The command for a separately approved deployment is:
 
 ```powershell
 cd backend

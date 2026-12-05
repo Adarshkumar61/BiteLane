@@ -16,6 +16,7 @@ The product is a marketplace: customers place food orders with participating res
 - Customers must have an account before they can place an order.
 - Orders use online payment only.
 - Customers pick up orders directly from the restaurant; BiteLane does not offer a delivery service.
+- New customer orders require a pickup location type (`campus` or `outside`) and a customer-entered pickup location/address snapshot (`order_location_type`, `customer_location`) so the restaurant knows where the customer will meet for pickup; historical orders may have null location fields.
 - Each checkout contains items from one restaurant only.
 - BiteLane earns platform revenue through a commission-based model.
 - FastAPI is the business-logic authority for privileged marketplace operations.

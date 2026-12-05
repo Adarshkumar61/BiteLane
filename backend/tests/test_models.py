@@ -22,6 +22,7 @@ from app.models import (
     MenuItem,
     Order,
     OrderItem,
+    OrderLocationType,
     OrderStatus,
     Payment,
     PaymentStatus,
@@ -577,6 +578,48 @@ def test_order_item_line_total_must_match_quantity_calculation(
             unit_price=Decimal("12.50"),
             quantity=2,
             line_total=Decimal("24.99"),
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+
+
+@pytest.mark.parametrize(
+    ("location_type", "customer_location"),
+    [
+        ("delivery", "Main Gate"),
+        (OrderLocationType.CAMPUS.value, "   "),
+        (OrderLocationType.CAMPUS.value, ""),
+        (OrderLocationType.CAMPUS.value, None),
+        (None, "Hostel 4"),
+        (OrderLocationType.OUTSIDE.value, "x" * 501),
+    ],
+)
+def test_order_location_constraints_reject_invalid_or_unpaired_values(
+    db_session: Session,
+    location_type: str | None,
+    customer_location: str | None,
+) -> None:
+    user_id = uuid4()
+    db_session.execute(
+        Base.metadata.tables["auth.users"].insert().values(id=user_id)
+    )
+    profile = Profile(id=user_id)
+    restaurant = Restaurant(name="Location cafe", slug=f"loc-{uuid4().hex[:8]}")
+    db_session.add_all([profile, restaurant])
+    db_session.flush()
+
+    db_session.add(
+        Order(
+            customer_id=profile.id,
+            restaurant_id=restaurant.id,
+            order_number=f"LOC-{uuid4().hex[:8]}",
+            subtotal=Decimal("10.00"),
+            commission_amount=Decimal("0.50"),
+            restaurant_amount=Decimal("9.50"),
+            total_amount=Decimal("10.00"),
+            order_location_type=location_type,
+            customer_location=customer_location,
         )
     )
     with pytest.raises(IntegrityError):

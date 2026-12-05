@@ -1,3 +1,4 @@
+import { Building2, MapPin } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -8,6 +9,7 @@ import { Container } from '@/components/ui/Container'
 import {
   ApiError,
   createOrder,
+  fetchOrder,
   fetchPaymentAttempt,
   fetchPublicRestaurant,
   startPaymentAttempt,
@@ -21,7 +23,20 @@ import {
 } from '@/lib/razorpay-checkout'
 import { amountToPaise, formatPaise, formatRupees } from '@/lib/money'
 import { useCartStore } from '@/stores/cart-store'
-import type { CheckoutVerification, PaymentAttempt } from '@/types'
+import type {
+  CheckoutVerification,
+  OrderLocationType,
+  PaymentAttempt,
+} from '@/types'
+
+const CAMPUS_PICKUP_SUGGESTIONS = [
+  'Main Gate',
+  'Hostel Block',
+  'Academic Block',
+  'Library Courtyard',
+]
+
+const MAX_CUSTOMER_LOCATION_LENGTH = 500
 
 function createIdempotencyKey(): string {
   if (!globalThis.crypto?.randomUUID) {
@@ -91,12 +106,20 @@ export function CartPage() {
     refetchOnWindowFocus: false,
   })
 
+  const savedOrderQuery = useQuery({
+    queryKey: ['customer-order', session?.user.id, checkout.orderId],
+    queryFn: () => fetchOrder(checkout.orderId ?? ''),
+    enabled: Boolean(session && checkout.orderId && !checkout.customerLocation),
+    retry: false,
+    refetchOnWindowFocus: false,
+  })
+
   useEffect(() => {
     const userId = session?.user.id
-    if (userId && checkout.ownerId && checkout.ownerId !== userId) {
-      resetCheckout()
+    if (userId && checkout.ownerId !== userId) {
+      setCheckoutOwner(userId)
     }
-  }, [checkout.ownerId, resetCheckout, session?.user.id])
+  }, [checkout.ownerId, session?.user.id, setCheckoutOwner])
 
   useEffect(() => {
     const attempt = paymentAttemptQuery.data
@@ -162,6 +185,9 @@ export function CartPage() {
     setCheckoutError(null)
     setCheckoutMessage('Verifying payment with BiteLane…')
     try {
+      await queryClient.cancelQueries({
+        queryKey: ['payment-attempt', session?.user.id, orderId, paymentId],
+      })
       const attempt = await verifyPaymentAttempt(orderId, paymentId, result)
       queryClient.setQueryData(
         ['payment-attempt', session?.user.id, orderId, paymentId],
@@ -240,6 +266,46 @@ export function CartPage() {
     })
   }
 
+  const effectiveLocationType =
+    checkout.orderLocationType ?? savedOrderQuery.data?.order_location_type ?? null
+  const effectiveCustomerLocation =
+    checkout.customerLocation || savedOrderQuery.data?.customer_location || ''
+  const trimmedLocation = effectiveCustomerLocation.trim()
+  const hasValidLocation = Boolean(
+    (effectiveLocationType === 'campus' || effectiveLocationType === 'outside') &&
+      trimmedLocation.length > 0 &&
+      trimmedLocation.length <= MAX_CUSTOMER_LOCATION_LENGTH,
+  )
+  const locationLocked = Boolean(
+    checkout.orderId || checkout.orderIdempotencyKey,
+  )
+
+  function selectLocationType(nextType: OrderLocationType): void {
+    if (locationLocked) {
+      return
+    }
+    setCheckoutError(null)
+    if (checkout.orderLocationType === nextType) {
+      return
+    }
+    setCheckoutProgress({
+      ownerId: session?.user.id ?? checkout.ownerId,
+      orderLocationType: nextType,
+      customerLocation: '',
+    })
+  }
+
+  function updateCustomerLocation(value: string): void {
+    if (locationLocked) {
+      return
+    }
+    setCheckoutError(null)
+    setCheckoutProgress({
+      ownerId: session?.user.id ?? checkout.ownerId,
+      customerLocation: value,
+    })
+  }
+
   async function handleCheckout(): Promise<void> {
     if (
       checkoutStarting.current ||
@@ -249,6 +315,23 @@ export function CartPage() {
     ) {
       return
     }
+    const currentProgress = useCartStore.getState().checkout
+    const selectedLocationType = currentProgress.orderLocationType
+    const validatedLocation = currentProgress.customerLocation.trim()
+    if (
+      !currentProgress.orderId &&
+      (
+        (selectedLocationType !== 'campus' && selectedLocationType !== 'outside') ||
+        !validatedLocation ||
+        validatedLocation.length > MAX_CUSTOMER_LOCATION_LENGTH
+      )
+    ) {
+      setCheckoutError(
+        'Choose Campus or Outside Campus and enter your pickup location before continuing.',
+      )
+      return
+    }
+
     checkoutStarting.current = true
     setCheckoutBusy(true)
     setCheckoutError(null)
@@ -264,9 +347,19 @@ export function CartPage() {
       let orderId = progress.orderId
       let orderNumber = progress.orderNumber
       if (!orderId) {
+        if (
+          (selectedLocationType !== 'campus' && selectedLocationType !== 'outside') ||
+          !validatedLocation
+        ) {
+          throw new Error(
+            'Choose Campus or Outside Campus and enter your pickup location before continuing.',
+          )
+        }
         const orderKey = progress.orderIdempotencyKey ?? createIdempotencyKey()
         setCheckoutProgress({
           ownerId: userId,
+          orderLocationType: selectedLocationType,
+          customerLocation: validatedLocation,
           orderIdempotencyKey: orderKey,
         })
         const order = await createOrder(
@@ -276,12 +369,19 @@ export function CartPage() {
               menu_item_id: item.menuItemId,
               quantity: item.quantity,
             })),
+            order_location_type: selectedLocationType,
+            customer_location: validatedLocation,
           },
           orderKey,
         )
         orderId = order.id
         orderNumber = order.order_number
-        setCheckoutProgress({ orderId, orderNumber })
+        setCheckoutProgress({
+          orderId,
+          orderNumber,
+          orderLocationType: order.order_location_type ?? selectedLocationType,
+          customerLocation: order.customer_location ?? validatedLocation,
+        })
       }
       if (!orderId) {
         throw new Error('Order creation did not return an order ID.')
@@ -337,6 +437,10 @@ export function CartPage() {
           paymentIdempotencyKey: paymentKey,
         })
         attempt = await startPaymentAttempt(orderId, paymentKey)
+        queryClient.setQueryData(
+          ['payment-attempt', userId, orderId, attempt.id],
+          attempt,
+        )
         setCheckoutProgress({ paymentId: attempt.id })
       }
 
@@ -379,7 +483,8 @@ export function CartPage() {
     menuQuery.isPending ||
     menuQuery.isError ||
     hasUnavailableItems ||
-    items.length === 0
+    items.length === 0 ||
+    (!checkout.orderId && !hasValidLocation)
 
   return (
     <AppShell>
@@ -571,7 +676,171 @@ export function CartPage() {
                 </p>
               ) : session ? (
                 <>
-                  <p className="mt-3 text-sm leading-relaxed text-ink-muted">
+                  <div className="mt-4 space-y-4">
+                    <div>
+                      <h3 className="text-sm font-semibold text-ink">
+                        Pickup location
+                      </h3>
+                      <p className="mt-1 text-sm text-ink-muted">
+                        BiteLane is restaurant pickup only (no delivery). Tell the
+                        restaurant where you will meet for pickup.
+                      </p>
+                    </div>
+
+                    {locationLocked ? (
+                      <div
+                        className="rounded-2xl border border-line bg-card p-5"
+                        aria-label="Saved pickup location"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-2 rounded-full border border-line bg-paper px-3 py-1 text-xs font-semibold tracking-wide text-ink uppercase">
+                            {effectiveLocationType === 'outside'
+                              ? 'Outside Campus pickup'
+                              : 'Campus pickup'}
+                          </span>
+                          <span className="text-xs font-medium text-ink-muted">
+                            Locked for this order
+                          </span>
+                        </div>
+                        <p className="mt-3 text-sm font-medium text-ink">
+                          {effectiveCustomerLocation || 'Saved with this order'}
+                        </p>
+                        <p className="mt-2 text-xs text-ink-muted">
+                          {checkout.orderId
+                            ? 'This location is already saved with your order and cannot be changed during payment.'
+                            : 'An order request is already in progress with this location so retrying keeps your idempotency key safe.'}
+                        </p>
+                      </div>
+                    ) : (
+                      <>
+                        <div
+                          className="grid gap-3 sm:grid-cols-2"
+                          role="radiogroup"
+                          aria-label="Pickup location type"
+                        >
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-label="Campus"
+                            aria-checked={effectiveLocationType === 'campus'}
+                            disabled={checkoutBusy}
+                            onClick={() => selectLocationType('campus')}
+                            className={`flex flex-col items-start rounded-2xl border p-4 text-left transition ${
+                              effectiveLocationType === 'campus'
+                                ? 'border-sage bg-sage/10 ring-2 ring-sage/30'
+                                : 'border-line bg-card hover:border-ink/40'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2 font-semibold text-ink">
+                              <Building2 size={18} className="text-sage" aria-hidden />
+                              Campus
+                            </span>
+                            <span className="mt-1 text-xs text-ink-muted">
+                              Inside campus hostel, block, or building
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-label="Outside Campus"
+                            aria-checked={effectiveLocationType === 'outside'}
+                            disabled={checkoutBusy}
+                            onClick={() => selectLocationType('outside')}
+                            className={`flex flex-col items-start rounded-2xl border p-4 text-left transition ${
+                              effectiveLocationType === 'outside'
+                                ? 'border-chili bg-chili/10 ring-2 ring-chili/30'
+                                : 'border-line bg-card hover:border-ink/40'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2 font-semibold text-ink">
+                              <MapPin size={18} className="text-chili" aria-hidden />
+                              Outside Campus
+                            </span>
+                            <span className="mt-1 text-xs text-ink-muted">
+                              Outside-campus landmark, road, or address
+                            </span>
+                          </button>
+                        </div>
+
+                        {effectiveLocationType === 'campus' ? (
+                          <div
+                            className="space-y-3 rounded-2xl border border-sage/40 bg-sage/10 p-5"
+                            data-testid="campus-location-panel"
+                          >
+                            <span className="inline-block rounded-full bg-sage px-3 py-1 text-xs font-semibold text-paper">
+                              Campus pickup point
+                            </span>
+                            <label
+                              className="block text-sm font-medium text-ink"
+                              htmlFor="campus-location"
+                            >
+                              Where inside campus should the restaurant meet you?
+                            </label>
+                            <input
+                              id="campus-location"
+                              className="w-full rounded-xl border border-line bg-paper px-4 py-3 text-sm"
+                              type="text"
+                              maxLength={MAX_CUSTOMER_LOCATION_LENGTH}
+                              required
+                              placeholder="e.g. Hostel 4 gate, Academic Block B entrance"
+                              value={effectiveCustomerLocation}
+                              onChange={(event) => updateCustomerLocation(event.target.value)}
+                            />
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs text-ink-muted">
+                                Common campus spots:
+                              </span>
+                              {CAMPUS_PICKUP_SUGGESTIONS.map((spot) => (
+                                <button
+                                  key={spot}
+                                  type="button"
+                                  className="rounded-full border border-sage/40 bg-paper px-3 py-1 text-xs font-medium text-ink hover:bg-card"
+                                  onClick={() => updateCustomerLocation(spot)}
+                                >
+                                  {spot}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ) : effectiveLocationType === 'outside' ? (
+                          <div
+                            className="space-y-3 rounded-2xl border border-chili/40 bg-card p-5"
+                            data-testid="outside-location-panel"
+                          >
+                            <span className="inline-block rounded-full bg-chili px-3 py-1 text-xs font-semibold text-white">
+                              Outside-campus pickup point
+                            </span>
+                            <label
+                              className="block text-sm font-medium text-ink"
+                              htmlFor="outside-location"
+                            >
+                              Where outside campus should the restaurant meet you?
+                            </label>
+                            <textarea
+                              id="outside-location"
+                              rows={3}
+                              className="w-full rounded-xl border border-line bg-paper px-4 py-3 text-sm"
+                              maxLength={MAX_CUSTOMER_LOCATION_LENGTH}
+                              required
+                              placeholder="e.g. Opposite East Gate, College Road, near Central Pharmacy"
+                              value={effectiveCustomerLocation}
+                              onChange={(event) => updateCustomerLocation(event.target.value)}
+                            />
+                            <p className="text-xs text-ink-muted">
+                              Pickup only — no delivery riders or delivery charges. Provide a clear street or landmark outside campus.
+                            </p>
+                          </div>
+                        ) : (
+                          <p className="text-sm text-ink-muted" role="status">
+                            Select Campus or Outside Campus to enter your pickup location.
+                          </p>
+                        )}
+                      </>
+                    )}
+                  </div>
+
+                  <p className="mt-5 text-sm leading-relaxed text-ink-muted">
                     Secure payment is handled by Razorpay Checkout. BiteLane verifies every payment on the server; a paid order still awaits the restaurant&apos;s response.
                   </p>
                   {savedAttempt ? (

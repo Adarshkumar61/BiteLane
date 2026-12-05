@@ -46,6 +46,8 @@ class RestaurantOrderResponse(BaseModel):
     total_amount: Decimal
     order_status: str
     payment_status: str
+    order_location_type: Optional[str]
+    customer_location: Optional[str]
     special_instructions: Optional[str]
     created_at: datetime
     updated_at: datetime
@@ -100,6 +102,8 @@ def _order_response(order: Order) -> RestaurantOrderResponse:
         total_amount=order.total_amount,
         order_status=order.order_status,
         payment_status=order.payment_status,
+        order_location_type=order.order_location_type,
+        customer_location=order.customer_location,
         special_instructions=order.special_instructions,
         created_at=order.created_at,
         updated_at=order.updated_at,

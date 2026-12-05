@@ -68,6 +68,11 @@ class OrderStatus(str, Enum):
     EXPIRED = "expired"
 
 
+class OrderLocationType(str, Enum):
+    CAMPUS = "campus"
+    OUTSIDE = "outside"
+
+
 class PaymentStatus(str, Enum):
     PENDING = "pending"
     SUCCESS = "success"
@@ -321,6 +326,22 @@ class Order(TimestampMixin, Base):
             "'reconciliation_required')",
             name="ck_orders_payment_status",
         ),
+        CheckConstraint(
+            "order_location_type IS NULL "
+            "OR order_location_type IN ('campus', 'outside')",
+            name="ck_orders_order_location_type",
+        ),
+        CheckConstraint(
+            "customer_location IS NULL "
+            "OR (length(trim(customer_location)) > 0 "
+            "AND length(customer_location) <= 500)",
+            name="ck_orders_customer_location_nonblank",
+        ),
+        CheckConstraint(
+            "(order_location_type IS NULL AND customer_location IS NULL) "
+            "OR (order_location_type IS NOT NULL AND customer_location IS NOT NULL)",
+            name="ck_orders_location_fields_paired",
+        ),
         Index("ix_orders_customer_created_at", "customer_id", "created_at"),
         Index(
             "ix_orders_restaurant_status_created_at",
@@ -360,6 +381,8 @@ class Order(TimestampMixin, Base):
         default=PaymentStatus.PENDING.value,
         server_default=PaymentStatus.PENDING.value,
     )
+    order_location_type: Mapped[Optional[str]] = mapped_column(String(16))
+    customer_location: Mapped[Optional[str]] = mapped_column(String(500))
     special_instructions: Mapped[Optional[str]] = mapped_column(String)
 
     customer: Mapped[Profile] = relationship(

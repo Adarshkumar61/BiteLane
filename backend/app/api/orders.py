@@ -6,7 +6,7 @@ from typing import Optional
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
@@ -19,6 +19,7 @@ from app.models import (
     MenuItem,
     Order,
     OrderItem,
+    OrderLocationType,
     OrderStatus,
     OrderStatusHistory,
     PaymentStatus,
@@ -50,7 +51,19 @@ class OrderCreate(BaseModel):
 
     restaurant_slug: str = Field(min_length=1, max_length=200)
     items: list[OrderItemCreate] = Field(min_length=1)
+    order_location_type: OrderLocationType
+    customer_location: str = Field(min_length=1, max_length=500)
     special_instructions: Optional[str] = Field(default=None, max_length=1000)
+
+    @field_validator("customer_location")
+    @classmethod
+    def validate_customer_location(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Customer location cannot be blank.")
+        if len(trimmed) > 500:
+            raise ValueError("Customer location cannot exceed 500 characters.")
+        return trimmed
 
     @model_validator(mode="after")
     def reject_duplicate_items(self) -> "OrderCreate":
@@ -92,6 +105,8 @@ class OrderResponse(BaseModel):
     total_amount: Decimal
     order_status: str
     payment_status: str
+    order_location_type: Optional[str]
+    customer_location: Optional[str]
     special_instructions: Optional[str]
     created_at: datetime
     updated_at: datetime
@@ -112,6 +127,8 @@ def _payload_hash(order_request: OrderCreate) -> str:
             ),
             key=lambda item: item["menu_item_id"],
         ),
+        "order_location_type": order_request.order_location_type.value,
+        "customer_location": order_request.customer_location,
         "special_instructions": order_request.special_instructions or None,
     }
     canonical = json.dumps(
@@ -173,6 +190,8 @@ def _order_response(order: Order) -> OrderResponse:
         total_amount=order.total_amount,
         order_status=order.order_status,
         payment_status=order.payment_status,
+        order_location_type=order.order_location_type,
+        customer_location=order.customer_location,
         special_instructions=order.special_instructions,
         created_at=order.created_at,
         updated_at=order.updated_at,
@@ -337,6 +356,8 @@ def create_order(
         total_amount=subtotal,
         order_status=OrderStatus.PENDING_ACCEPTANCE.value,
         payment_status=PaymentStatus.PENDING.value,
+        order_location_type=order_request.order_location_type.value,
+        customer_location=order_request.customer_location,
         special_instructions=order_request.special_instructions or None,
     )
 

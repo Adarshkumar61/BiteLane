@@ -176,12 +176,16 @@ export type CheckoutVerification = {
   razorpay_signature?: string
 }
 
+export type OrderLocationType = 'campus' | 'outside'
+
 export type OrderCreateRequest = {
   restaurant_slug: string
   items: Array<{
     menu_item_id: string
     quantity: number
   }>
+  order_location_type: OrderLocationType
+  customer_location: string
   special_instructions?: string | null
 }
 
@@ -206,6 +210,8 @@ export type CustomerOrder = {
   total_amount: string
   order_status: OrderStatus
   payment_status: PaymentStatus
+  order_location_type: OrderLocationType | null
+  customer_location: string | null
   special_instructions: string | null
   created_at: string
   updated_at: string

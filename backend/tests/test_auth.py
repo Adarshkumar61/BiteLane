@@ -54,6 +54,7 @@ from app.models import (
     MenuItem,
     Order,
     OrderItem,
+    OrderLocationType,
     OrderStatus,
     OrderStatusHistory,
     Payment,
@@ -1809,6 +1810,8 @@ def post_order(
     idempotency_key: str,
     restaurant_slug: str,
     items: list[tuple[UUID, int]],
+    order_location_type: str = OrderLocationType.CAMPUS.value,
+    customer_location: str = "Main Academic Block entrance",
     special_instructions: str | None = None,
 ):
     return client.post(
@@ -1823,6 +1826,8 @@ def post_order(
                 {"menu_item_id": str(menu_item_id), "quantity": quantity}
                 for menu_item_id, quantity in items
             ],
+            "order_location_type": order_location_type,
+            "customer_location": customer_location,
             "special_instructions": special_instructions,
         },
     )
@@ -1835,6 +1840,8 @@ def test_unauthenticated_order_creation_returns_401(client: TestClient) -> None:
         json={
             "restaurant_slug": "order-cafe",
             "items": [{"menu_item_id": str(uuid4()), "quantity": 1}],
+            "order_location_type": "campus",
+            "customer_location": "Hostel 2",
         },
     )
 
@@ -2137,6 +2144,8 @@ def test_client_cannot_supply_order_prices_or_statuses(
         json={
             "restaurant_slug": restaurant.slug,
             "items": [{"menu_item_id": str(menu_item.id), "quantity": 1}],
+            "order_location_type": "campus",
+            "customer_location": "Hostel 1",
             "subtotal": "0.01",
             "commission_amount": "0.00",
             "total_amount": "0.01",
@@ -2307,6 +2316,204 @@ def test_order_history_and_details_are_customer_scoped(
     assert own_order.status_code == 200
     assert "pickup_verification" not in own_order.json()
     assert "idempotency_payload_hash" not in own_order.json()
+
+
+@pytest.mark.parametrize(
+    ("location_type", "raw_location", "expected_location"),
+    [
+        ("campus", "  Hostel 4 Main Gate  ", "Hostel 4 Main Gate"),
+        ("outside", "  College Road near East Gate  ", "College Road near East Gate"),
+    ],
+)
+def test_order_creation_persists_and_returns_pickup_location_without_phone_exposure(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    location_type: str,
+    raw_location: str,
+    expected_location: str,
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    profile = db_session.get(Profile, user_id)
+    assert profile is not None
+    profile.phone = "+919876543210"
+    profile.verified_phone = "+919876543210"
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug=f"pickup-{location_type}",
+    )
+
+    response = post_order(
+        client,
+        token_factory(user_id),
+        idempotency_key=f"location-{location_type}",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+        order_location_type=location_type,
+        customer_location=raw_location,
+    )
+
+    assert response.status_code == 201
+    payload = response.json()
+    assert payload["order_location_type"] == location_type
+    assert payload["customer_location"] == expected_location
+    assert "+919876543210" not in response.text
+    assert "verified_phone" not in payload
+    assert "phone" not in payload
+
+    stored = db_session.get(Order, UUID(payload["id"]))
+    assert stored is not None
+    assert stored.order_location_type == location_type
+    assert stored.customer_location == expected_location
+
+    detail = client.get(
+        f"/orders/{stored.id}",
+        headers=bearer(token_factory(user_id)),
+    )
+    assert detail.status_code == 200
+    assert detail.json()["order_location_type"] == location_type
+    assert detail.json()["customer_location"] == expected_location
+    assert "+919876543210" not in detail.text
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"order_location_type": "campus"},
+        {"customer_location": "Hostel 3"},
+        {"order_location_type": "campus", "customer_location": ""},
+        {"order_location_type": "campus", "customer_location": "   \t\n  "},
+        {"order_location_type": "delivery", "customer_location": "Main Gate"},
+        {"order_location_type": "outside", "customer_location": "x" * 501},
+    ],
+)
+def test_order_creation_rejects_missing_blank_invalid_or_overlong_location(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    overrides: dict[str, str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug=f"invalid-loc-{uuid4().hex[:8]}",
+    )
+
+    body: dict[str, object] = {
+        "restaurant_slug": restaurant.slug,
+        "items": [{"menu_item_id": str(menu_item.id), "quantity": 1}],
+        **overrides,
+    }
+    response = client.post(
+        "/orders",
+        headers={
+            **bearer(token_factory(user_id)),
+            "Idempotency-Key": f"invalid-loc-{uuid4().hex[:8]}",
+        },
+        json=body,
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("second_type", "second_location"),
+    [
+        ("campus", "Library Porch"),
+        ("outside", "Hostel 4 Gate"),
+    ],
+)
+def test_order_idempotency_conflicts_when_location_type_or_location_changes(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    second_type: str,
+    second_location: str,
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, menu_item = add_order_restaurant_and_item(
+        db_session,
+        slug=f"loc-idemp-{uuid4().hex[:8]}",
+    )
+    token = token_factory(user_id)
+
+    first = post_order(
+        client,
+        token,
+        idempotency_key="same-location-key",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+        order_location_type="campus",
+        customer_location="Hostel 4 Gate",
+    )
+    replay = post_order(
+        client,
+        token,
+        idempotency_key="same-location-key",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+        order_location_type="campus",
+        customer_location="  Hostel 4 Gate  ",
+    )
+    conflict = post_order(
+        client,
+        token,
+        idempotency_key="same-location-key",
+        restaurant_slug=restaurant.slug,
+        items=[(menu_item.id, 1)],
+        order_location_type=second_type,
+        customer_location=second_location,
+    )
+
+    assert first.status_code == 201
+    assert replay.status_code == 200
+    assert replay.json()["id"] == first.json()["id"]
+    assert conflict.status_code == 409
+    assert len(db_session.scalars(select(Order)).all()) == 1
+
+
+def test_historical_orders_with_null_location_remain_readable(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, _ = add_order_restaurant_and_item(
+        db_session,
+        slug="legacy-null-location-cafe",
+    )
+    legacy_order = Order(
+        customer_id=user_id,
+        restaurant_id=restaurant.id,
+        order_number="BL-LEGACY-NULL-LOC",
+        subtotal=Decimal("20.00"),
+        commission_amount=Decimal("1.00"),
+        restaurant_amount=Decimal("19.00"),
+        total_amount=Decimal("20.00"),
+        order_location_type=None,
+        customer_location=None,
+    )
+    db_session.add(legacy_order)
+    db_session.commit()
+
+    mine = client.get("/orders/mine", headers=bearer(token_factory(user_id)))
+    detail = client.get(
+        f"/orders/{legacy_order.id}",
+        headers=bearer(token_factory(user_id)),
+    )
+
+    assert mine.status_code == 200
+    assert len(mine.json()) == 1
+    assert mine.json()[0]["order_location_type"] is None
+    assert mine.json()[0]["customer_location"] is None
+    assert detail.status_code == 200
+    assert detail.json()["order_location_type"] is None
+    assert detail.json()["customer_location"] is None
 
 
 def configure_razorpay_mock(
@@ -5520,6 +5727,13 @@ def test_restaurant_members_can_view_paid_order_safely(
     role: str,
 ) -> None:
     order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    customer = db_session.get(Profile, order.customer_id)
+    assert customer is not None
+    customer.phone = "+919876543210"
+    customer.verified_phone = "+919876543210"
+    order.order_location_type = "outside"
+    order.customer_location = "Opposite East Gate, College Road"
+    db_session.commit()
     member_id = add_member_to_order(db_session, order, role=role)
 
     response = client.get(
@@ -5531,6 +5745,8 @@ def test_restaurant_members_can_view_paid_order_safely(
     assert [entry["id"] for entry in response.json()] == [str(order.id)]
     order_json = response.json()[0]
     assert order_json["payment_status"] == PaymentStatus.SUCCESS.value
+    assert order_json["order_location_type"] == "outside"
+    assert order_json["customer_location"] == "Opposite East Gate, College Road"
     assert set(order_json) == {
         "id",
         "order_number",
@@ -5538,11 +5754,14 @@ def test_restaurant_members_can_view_paid_order_safely(
         "total_amount",
         "order_status",
         "payment_status",
+        "order_location_type",
+        "customer_location",
         "special_instructions",
         "created_at",
         "updated_at",
         "items",
     }
+    assert "+919876543210" not in response.text
     assert "provider_payment_id" not in response.text
     assert "refund_id" not in response.text
     assert "code_hash" not in response.text
@@ -5802,6 +6021,8 @@ def test_restaurant_members_can_mark_eligible_orders_ready(
         "total_amount",
         "order_status",
         "payment_status",
+        "order_location_type",
+        "customer_location",
         "special_instructions",
         "created_at",
         "updated_at",
