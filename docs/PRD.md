@@ -54,7 +54,8 @@ Payment capture, refunds, commission processing, and restaurant settlements are 
 ## Order workflow
 
 - Customer orders support online payment followed by restaurant review (`pending_acceptance` -> `accepted` -> `preparing` -> `ready_for_pickup`, or `rejected` with refund initiation from `pending_acceptance`).
-- Moving a paid order to `ready_for_pickup` generates a cryptographically random four-digit pickup code shown exclusively to the owning customer while active.
+- Moving a paid order to `ready_for_pickup` generates a cryptographically random four-digit pickup code shown exclusively to the owning customer while active. Five incorrect verification attempts cumulatively disable that code until a replacement code is reissued by an approved restaurant owner or manager (waiting out a timer never resets the attempt budget).
+- Approved restaurant owners and managers can reissue a replacement four-digit code while an unredeemed order remains `ready_for_pickup`, immediately invalidating the previous code, resetting attempts for the new code only, and recording an auditable history without changing order or payment status.
 - Completing pickup requires the restaurant (`owner`, `manager`, or `staff`) to verify the customer's active four-digit pickup code (`POST /restaurants/{restaurant_id}/orders/{order_id}/verify-pickup`). There is **no manual or "Force Complete" override** in backend APIs or frontend controls.
 - Restaurant order views display order items, pricing, order status, `campus`/`outside` pickup location type, and `customer_location` snapshot, and never expose customer phone numbers or customer pickup codes.
 

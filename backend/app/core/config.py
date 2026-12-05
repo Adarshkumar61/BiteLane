@@ -40,6 +40,10 @@ class Settings(BaseSettings):
     pickup_code_lockout_minutes: int = Field(default=15, ge=1, le=120)
     pickup_verify_rate_limit_max: int = Field(default=20, ge=1, le=200)
     pickup_code_read_rate_limit_max: int = Field(default=30, ge=1, le=300)
+    pickup_code_reissue_rate_limit_max: int = Field(default=3, ge=1, le=30)
+    pickup_code_reissue_rate_limit_window_seconds: int = Field(
+        default=3600, ge=60, le=86400
+    )
     max_request_body_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
 
     @property

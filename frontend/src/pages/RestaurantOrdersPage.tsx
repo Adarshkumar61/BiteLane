@@ -12,6 +12,7 @@ import {
   fetchRestaurantOrders,
   prepareRestaurantOrder,
   readyRestaurantOrder,
+  reissueRestaurantOrderPickupCode,
   rejectRestaurantOrder,
   verifyRestaurantOrderPickup,
 } from '@/lib/api'
@@ -22,6 +23,7 @@ type OrderAction =
   | { kind: 'accept'; orderId: string }
   | { kind: 'preparing'; orderId: string }
   | { kind: 'ready'; orderId: string }
+  | { kind: 'reissue'; orderId: string }
   | { kind: 'reject'; orderId: string; reason: string }
   | { kind: 'verify-pickup'; orderId: string; pickupCode: string }
 
@@ -102,6 +104,8 @@ export function RestaurantOrdersPage() {
           return prepareRestaurantOrder(restaurantId, action.orderId)
         case 'ready':
           return readyRestaurantOrder(restaurantId, action.orderId)
+        case 'reissue':
+          return reissueRestaurantOrderPickupCode(restaurantId, action.orderId)
         case 'reject':
           return rejectRestaurantOrder(restaurantId, action.orderId, action.reason)
         case 'verify-pickup':
@@ -138,6 +142,11 @@ export function RestaurantOrdersPage() {
         setActionMessage(
           `Order ${updatedOrder.order_number} rejected and refund initiated.`,
         )
+      } else if (action.kind === 'reissue') {
+        setPickupCodeInput('')
+        setActionMessage(
+          `A replacement pickup code was issued for order ${updatedOrder.order_number}. Ask the customer for their new four-digit code.`,
+        )
       } else if (action.kind === 'ready') {
         setActionMessage(
           `Order ${updatedOrder.order_number} is ready for pickup. Ask the customer for their four-digit pickup code.`,
@@ -146,6 +155,13 @@ export function RestaurantOrdersPage() {
         setActionMessage(
           `Order ${updatedOrder.order_number} updated to ${formatStatusLabel(updatedOrder.order_status)}.`,
         )
+      }
+    },
+    onError: (_error, action) => {
+      if (action.kind === 'verify-pickup' || action.kind === 'reissue') {
+        void queryClient.invalidateQueries({
+          queryKey: ['restaurant', restaurantId, 'orders'],
+        })
       }
     },
   })
@@ -176,10 +192,9 @@ export function RestaurantOrdersPage() {
     runAction({ kind: 'reject', orderId, reason: trimmed })
   }
 
-  const activeLockedUntil = activeOrder?.pickup_locked_until
-    ? new Date(activeOrder.pickup_locked_until).getTime()
-    : null
-  const isPickupLocked = Boolean(activeLockedUntil && activeLockedUntil > nowMs)
+  const isPickupDisabled = Boolean(activeOrder?.pickup_disabled_at)
+  const canReissuePickupCode =
+    membership?.role === 'owner' || membership?.role === 'manager'
   const activeExpiresAt = activeOrder?.pickup_expires_at
     ? new Date(activeOrder.pickup_expires_at).getTime()
     : null
@@ -499,10 +514,11 @@ export function RestaurantOrdersPage() {
                             </p>
                           </div>
 
-                          {isPickupLocked && activeOrder.pickup_locked_until ? (
+                          {isPickupDisabled ? (
                             <p className="text-sm text-red-700" role="alert">
-                              Verification is temporarily locked until{' '}
-                              {formatTimestamp(activeOrder.pickup_locked_until)}.
+                              This pickup code has been disabled after too many
+                              incorrect attempts. Ask a restaurant owner or
+                              manager to reissue a new code.
                             </p>
                           ) : isPickupExpired && activeOrder.pickup_expires_at ? (
                             <p className="text-sm text-red-700" role="alert">
@@ -527,7 +543,9 @@ export function RestaurantOrdersPage() {
                               placeholder="0000"
                               required
                               disabled={
-                                mutation.isPending || isPickupLocked || isPickupExpired
+                                mutation.isPending ||
+                                isPickupDisabled ||
+                                isPickupExpired
                               }
                               value={pickupCodeInput}
                               onChange={(event) => {
@@ -540,19 +558,45 @@ export function RestaurantOrdersPage() {
                               }}
                             />
                           </label>
-                          <Button
-                            type="submit"
-                            disabled={
-                              mutation.isPending ||
-                              isPickupLocked ||
-                              isPickupExpired ||
-                              pickupCodeInput.length !== 4
-                            }
-                          >
-                            {mutation.isPending
-                              ? 'Verifying…'
-                              : 'Verify & complete pickup'}
-                          </Button>
+                          <div className="flex flex-wrap gap-3">
+                            <Button
+                              type="submit"
+                              disabled={
+                                mutation.isPending ||
+                                isPickupDisabled ||
+                                isPickupExpired ||
+                                pickupCodeInput.length !== 4
+                              }
+                            >
+                              {mutation.isPending
+                                ? 'Verifying…'
+                                : 'Verify & complete pickup'}
+                            </Button>
+                            {canReissuePickupCode ? (
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                disabled={mutation.isPending}
+                                onClick={() =>
+                                  runAction({
+                                    kind: 'reissue',
+                                    orderId: activeOrder.id,
+                                  })
+                                }
+                              >
+                                {mutation.isPending
+                                  ? 'Updating…'
+                                  : 'Reissue pickup code'}
+                              </Button>
+                            ) : null}
+                          </div>
+                          {!canReissuePickupCode &&
+                          (isPickupDisabled || isPickupExpired) ? (
+                            <p className="text-xs text-ink-muted">
+                              Only a restaurant owner or manager can reissue a
+                              replacement pickup code.
+                            </p>
+                          ) : null}
                         </form>
                       ) : activeOrder.order_status === 'completed' ? (
                         <div

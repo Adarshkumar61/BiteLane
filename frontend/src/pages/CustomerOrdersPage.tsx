@@ -107,8 +107,15 @@ export function CustomerOrdersPage() {
     retry: false,
   })
 
+  const isCodeDisabled = Boolean(
+    pickupCodeQuery.data?.disabled ?? activeOrder?.pickup_code_disabled,
+  )
+  const displayedReissuedAt =
+    pickupCodeQuery.data?.reissued_at ??
+    activeOrder?.pickup_code_reissued_at ??
+    null
   const displayedPickupCode =
-    activeOrder?.order_status === 'ready_for_pickup'
+    activeOrder?.order_status === 'ready_for_pickup' && !isCodeDisabled
       ? activeOrder.pickup_code ?? pickupCodeQuery.data?.pickup_code ?? null
       : null
   const displayedExpiresAt =
@@ -316,7 +323,14 @@ export function CustomerOrdersPage() {
                         {refreshingCode ? 'Retrieving…' : 'Refresh code'}
                       </Button>
                     </div>
-                    {displayedPickupCode && !isCodeExpired ? (
+                    {isCodeDisabled ? (
+                      <p className="mt-2 text-sm text-red-700" role="alert">
+                        This pickup code has been disabled after too many
+                        incorrect verification attempts. Ask the restaurant
+                        owner or manager to reissue a new code, then tap
+                        Refresh code.
+                      </p>
+                    ) : displayedPickupCode && !isCodeExpired ? (
                       <>
                         <p
                           className="mt-3 font-display text-4xl font-semibold tracking-[0.25em] text-ink"
@@ -328,6 +342,12 @@ export function CustomerOrdersPage() {
                           Show this four-digit code to the restaurant when picking
                           up your order.
                         </p>
+                        {displayedReissuedAt ? (
+                          <p className="mt-1 text-xs text-ink-muted">
+                            Replacement code issued{' '}
+                            {formatTimestamp(displayedReissuedAt)}
+                          </p>
+                        ) : null}
                         {displayedExpiresAt ? (
                           <p className="mt-1 text-xs text-ink-muted">
                             Expires {formatTimestamp(displayedExpiresAt)}

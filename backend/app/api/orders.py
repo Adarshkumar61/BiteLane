@@ -133,6 +133,8 @@ class OrderResponse(BaseModel):
     pickup_code: Optional[str] = None
     pickup_code_expires_at: Optional[datetime] = None
     pickup_code_redeemed_at: Optional[datetime] = None
+    pickup_code_disabled: bool = False
+    pickup_code_reissued_at: Optional[datetime] = None
 
 
 class CustomerPickupCodeResponse(BaseModel):
@@ -142,6 +144,8 @@ class CustomerPickupCodeResponse(BaseModel):
     pickup_code: Optional[str]
     expires_at: Optional[datetime]
     redeemed_at: Optional[datetime]
+    disabled: bool = False
+    reissued_at: Optional[datetime] = None
 
 
 def _payload_hash(order_request: OrderCreate) -> str:
@@ -216,10 +220,16 @@ def _extract_customer_pickup_details(
     order: Order,
     settings: Settings,
     now: datetime,
-) -> tuple[Optional[str], Optional[datetime], Optional[datetime]]:
+) -> tuple[
+    Optional[str],
+    Optional[datetime],
+    Optional[datetime],
+    bool,
+    Optional[datetime],
+]:
     verification = order.pickup_verification
     if verification is None:
-        return None, None, None
+        return None, None, None, False, None
 
     expires_at = as_utc(verification.expires_at)
     redeemed_at = (
@@ -227,13 +237,24 @@ def _extract_customer_pickup_details(
         if verification.redeemed_at is not None
         else None
     )
+    is_disabled = (
+        verification.disabled_at is not None
+        or verification.failed_attempts >= settings.pickup_code_max_attempts
+    )
     is_active = (
         order.order_status == OrderStatus.READY_FOR_PICKUP.value
         and redeemed_at is None
+        and not is_disabled
         and expires_at > now
     )
     if not is_active:
-        return None, verification.expires_at, verification.redeemed_at
+        return (
+            None,
+            verification.expires_at,
+            verification.redeemed_at,
+            is_disabled,
+            verification.reissued_at,
+        )
 
     try:
         pickup_code = decrypt_pickup_code(
@@ -246,15 +267,25 @@ def _extract_customer_pickup_details(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Pickup verification is temporarily unavailable.",
         ) from error
-    return pickup_code, verification.expires_at, verification.redeemed_at
+    return (
+        pickup_code,
+        verification.expires_at,
+        verification.redeemed_at,
+        False,
+        verification.reissued_at,
+    )
 
 
 def _order_response(order: Order, settings: Settings) -> OrderResponse:
     refund = next(iter(order.refunds), None)
     now = datetime.now(timezone.utc)
-    pickup_code, pickup_code_expires_at, pickup_code_redeemed_at = (
-        _extract_customer_pickup_details(order, settings, now)
-    )
+    (
+        pickup_code,
+        pickup_code_expires_at,
+        pickup_code_redeemed_at,
+        pickup_code_disabled,
+        pickup_code_reissued_at,
+    ) = _extract_customer_pickup_details(order, settings, now)
     return OrderResponse(
         id=order.id,
         order_number=order.order_number,
@@ -304,6 +335,8 @@ def _order_response(order: Order, settings: Settings) -> OrderResponse:
         pickup_code=pickup_code,
         pickup_code_expires_at=pickup_code_expires_at,
         pickup_code_redeemed_at=pickup_code_redeemed_at,
+        pickup_code_disabled=pickup_code_disabled,
+        pickup_code_reissued_at=pickup_code_reissued_at,
     )
 
 
@@ -556,7 +589,13 @@ def get_my_order_pickup_code(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Order not found.",
         )
-    pickup_code, expires_at, redeemed_at = _extract_customer_pickup_details(
+    (
+        pickup_code,
+        expires_at,
+        redeemed_at,
+        disabled,
+        reissued_at,
+    ) = _extract_customer_pickup_details(
         order,
         settings,
         datetime.now(timezone.utc),
@@ -568,4 +607,6 @@ def get_my_order_pickup_code(
         pickup_code=pickup_code,
         expires_at=expires_at,
         redeemed_at=redeemed_at,
+        disabled=disabled,
+        reissued_at=reissued_at,
     )

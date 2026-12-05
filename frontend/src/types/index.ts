@@ -229,6 +229,8 @@ export type CustomerOrder = {
   pickup_code?: string | null
   pickup_code_expires_at?: string | null
   pickup_code_redeemed_at?: string | null
+  pickup_code_disabled?: boolean
+  pickup_code_reissued_at?: string | null
 }
 
 export type CustomerPickupCode = {
@@ -238,6 +240,8 @@ export type CustomerPickupCode = {
   pickup_code: string | null
   expires_at: string | null
   redeemed_at: string | null
+  disabled?: boolean
+  reissued_at?: string | null
 }
 
 export type RestaurantOrderItem = {
@@ -262,5 +266,9 @@ export type RestaurantOrder = {
   pickup_expires_at: string | null
   pickup_redeemed_at: string | null
   pickup_locked_until: string | null
+  pickup_disabled_at?: string | null
+  pickup_failed_attempts?: number
+  pickup_reissued_at?: string | null
+  pickup_reissue_count?: number
   items: RestaurantOrderItem[]
 }

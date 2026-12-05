@@ -13,6 +13,7 @@ import {
   fetchRestaurantOrders,
   prepareRestaurantOrder,
   readyRestaurantOrder,
+  reissueRestaurantOrderPickupCode,
   rejectRestaurantOrder,
   verifyRestaurantOrderPickup,
 } from '@/lib/api'
@@ -32,6 +33,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     fetchRestaurantOrders: vi.fn(),
     prepareRestaurantOrder: vi.fn(),
     readyRestaurantOrder: vi.fn(),
+    reissueRestaurantOrderPickupCode: vi.fn(),
     rejectRestaurantOrder: vi.fn(),
     verifyRestaurantOrderPickup: vi.fn(),
   }
@@ -289,7 +291,7 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
     ).toBeInTheDocument()
   })
 
-  it('shows API error on invalid pickup code and disables verification when locked or expired', async () => {
+  it('shows API error on invalid pickup code, disables verification when disabled or expired, and enforces owner/manager-only reissuance', async () => {
     const user = userEvent.setup()
     const readyOrder = makeRestaurantOrder({
       order_status: 'ready_for_pickup',
@@ -317,25 +319,54 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
 
     cleanup()
 
+    // Disabled code blocks verification and lets owner/manager reissue a replacement code.
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('manager')])
     vi.mocked(fetchRestaurantOrders).mockResolvedValue([
       makeRestaurantOrder({
         order_status: 'ready_for_pickup',
         pickup_expires_at: '2099-12-06T10:00:00.000Z',
-        pickup_locked_until: '2099-12-06T09:00:00.000Z',
+        pickup_disabled_at: '2026-12-05T10:15:00.000Z',
+        pickup_failed_attempts: 5,
       }),
     ])
+    vi.mocked(reissueRestaurantOrderPickupCode).mockResolvedValue(
+      makeRestaurantOrder({
+        order_status: 'ready_for_pickup',
+        pickup_expires_at: '2099-12-07T10:15:00.000Z',
+        pickup_disabled_at: null,
+        pickup_failed_attempts: 0,
+        pickup_reissued_at: '2026-12-05T10:20:00.000Z',
+        pickup_reissue_count: 1,
+      }),
+    )
     renderRestaurantOrdersPage()
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      /Verification is temporarily locked until/,
+      /disabled after too many incorrect attempts/i,
     )
     expect(screen.getByLabelText('Four-digit pickup code')).toBeDisabled()
     expect(
       screen.getByRole('button', { name: 'Verify & complete pickup' }),
     ).toBeDisabled()
 
+    await user.click(
+      screen.getByRole('button', { name: 'Reissue pickup code' }),
+    )
+    await waitFor(() => {
+      expect(reissueRestaurantOrderPickupCode).toHaveBeenCalledWith(
+        'rest-1',
+        'order-1',
+      )
+    })
+    expect(
+      await screen.findByText(/A replacement pickup code was issued/i),
+    ).toBeInTheDocument()
+    expect(screen.getByLabelText('Four-digit pickup code')).toBeEnabled()
+
     cleanup()
 
+    // Staff sees expired/disabled notice but cannot reissue pickup codes.
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('staff')])
     vi.mocked(fetchRestaurantOrders).mockResolvedValue([
       makeRestaurantOrder({
         order_status: 'ready_for_pickup',
@@ -348,5 +379,13 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
       /This pickup code expired on/,
     )
     expect(screen.getByLabelText('Four-digit pickup code')).toBeDisabled()
+    expect(
+      screen.queryByRole('button', { name: 'Reissue pickup code' }),
+    ).toBeNull()
+    expect(
+      screen.getByText(
+        /Only a restaurant owner or manager can reissue a replacement pickup code/,
+      ),
+    ).toBeInTheDocument()
   })
 })

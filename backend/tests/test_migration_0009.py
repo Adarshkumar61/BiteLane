@@ -86,7 +86,11 @@ def test_migration_0009_metadata_and_constraints() -> None:
     assert "ck_pickup_verifications_code_hash_nonblank" in source
     assert "ck_pickup_verifications_ciphertext_nonblank" in source
     assert "ck_pickup_verifications_failed_attempts_nonnegative" in source
+    assert "ck_pickup_verifications_reissue_count_nonnegative" in source
     assert "fk_pickup_verifications_verified_by_profiles" in source
+    assert "fk_pickup_verifications_reissued_by_profiles" in source
+    assert "pickup_verification_events" in source
+    assert "ix_pickup_verification_events_order_created_at" in source
     assert "ix_orders_restaurant_payment_created_at" in source
     assert "ix_payments_order_id_status" in source
 
@@ -106,8 +110,16 @@ def test_upgrade_and_empty_downgrade_on_sqlite() -> None:
             "failed_attempts",
             "last_failed_at",
             "locked_until",
+            "disabled_at",
+            "reissue_count",
+            "reissued_at",
+            "reissued_by",
             "verified_by",
         }.issubset(columns)
+        events_table = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='pickup_verification_events'"
+        ).first()
+        assert events_table is not None
 
         _run_sqlite_downgrade(connection)
         columns_after = {
@@ -120,7 +132,15 @@ def test_upgrade_and_empty_downgrade_on_sqlite() -> None:
         assert "failed_attempts" not in columns_after
         assert "last_failed_at" not in columns_after
         assert "locked_until" not in columns_after
+        assert "disabled_at" not in columns_after
+        assert "reissue_count" not in columns_after
+        assert "reissued_at" not in columns_after
+        assert "reissued_by" not in columns_after
         assert "verified_by" not in columns_after
+        events_table_after = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='pickup_verification_events'"
+        ).first()
+        assert events_table_after is None
     finally:
         connection.close()
         engine.dispose()
@@ -206,6 +226,7 @@ def test_postgresql_downgrade_locks_pickup_verifications_before_data_guard(
             drop_index=lambda name, table_name=None: actions.append(
                 f"drop_index:{table_name}:{name}"
             ),
+            drop_table=lambda name: actions.append(f"drop_table:{name}"),
             batch_alter_table=lambda table: actions.append(f"batch:{table}")
             or FakeBatch(),
         ),
@@ -213,27 +234,40 @@ def test_postgresql_downgrade_locks_pickup_verifications_before_data_guard(
 
     _MIGRATION.downgrade()
 
-    assert actions[:4] == [
-        "LOCK TABLE pickup_verifications IN ACCESS EXCLUSIVE MODE",
+    assert actions[:7] == [
+        "LOCK TABLE pickup_verification_events, pickup_verifications IN ACCESS EXCLUSIVE MODE",
+        "SELECT 1 FROM pickup_verification_events LIMIT 1",
         (
             "SELECT 1 FROM pickup_verifications "
             "WHERE failed_attempts > 0 "
             "OR last_failed_at IS NOT NULL "
             "OR locked_until IS NOT NULL "
+            "OR disabled_at IS NOT NULL "
+            "OR reissue_count > 0 "
+            "OR reissued_at IS NOT NULL "
+            "OR reissued_by IS NOT NULL "
             "OR verified_by IS NOT NULL "
             "OR length(code_ciphertext) > 0 "
             "LIMIT 1"
         ),
+        "drop_index:pickup_verification_events:ix_pickup_verification_events_order_created_at",
+        "drop_table:pickup_verification_events",
         "drop_index:payments:ix_payments_order_id_status",
         "drop_index:orders:ix_orders_restaurant_payment_created_at",
     ]
-    assert actions[4:] == [
+    assert actions[7:] == [
         "batch:pickup_verifications",
+        "drop_constraint:ck_pickup_verifications_reissue_count_nonnegative",
         "drop_constraint:ck_pickup_verifications_failed_attempts_nonnegative",
         "drop_constraint:ck_pickup_verifications_ciphertext_nonblank",
         "drop_constraint:ck_pickup_verifications_code_hash_nonblank",
         "drop_constraint:fk_pickup_verifications_verified_by_profiles",
+        "drop_constraint:fk_pickup_verifications_reissued_by_profiles",
         "drop_column:verified_by",
+        "drop_column:reissued_by",
+        "drop_column:reissued_at",
+        "drop_column:reissue_count",
+        "drop_column:disabled_at",
         "drop_column:locked_until",
         "drop_column:last_failed_at",
         "drop_column:failed_attempts",

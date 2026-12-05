@@ -9,7 +9,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.models import PickupVerification
+from app.models import PickupVerification, PickupVerificationEvent
 
 _NON_PROD_FALLBACK_SEED = "bitelane-nonprod-pickup-code-secret-do-not-use-in-prod"
 _HASH_DOMAIN = b"bitelane-pickup-code-hmac-v1"
@@ -94,6 +94,7 @@ def create_pickup_verification(
     *,
     order_id: UUID,
     settings: Settings,
+    actor_id: UUID | None = None,
     now: datetime | None = None,
 ) -> PickupVerification:
     issued_at = as_utc(now or datetime.now(timezone.utc))
@@ -106,4 +107,63 @@ def create_pickup_verification(
         failed_attempts=0,
     )
     db.add(verification)
+    db.flush()
+    db.add(
+        PickupVerificationEvent(
+            pickup_verification_id=verification.id,
+            order_id=order_id,
+            event_type="issued",
+            actor_id=actor_id,
+            created_at=issued_at,
+        )
+    )
+    return verification
+
+
+def reissue_pickup_verification(
+    db: Session,
+    *,
+    verification: PickupVerification,
+    order_id: UUID,
+    actor_id: UUID,
+    settings: Settings,
+    now: datetime | None = None,
+) -> PickupVerification:
+    issued_at = as_utc(now or datetime.now(timezone.utc))
+    new_code = generate_pickup_code()
+    for _ in range(16):
+        if not verify_pickup_code_hash(
+            order_id,
+            new_code,
+            verification.code_hash,
+            settings,
+        ):
+            break
+        new_code = generate_pickup_code()
+    else:
+        raise PickupCodeCryptoError(
+            "Could not generate a distinct replacement pickup code."
+        )
+
+    verification.code_hash = hash_pickup_code(order_id, new_code, settings)
+    verification.code_ciphertext = encrypt_pickup_code(order_id, new_code, settings)
+    verification.expires_at = issued_at + timedelta(
+        hours=settings.pickup_code_expiry_hours
+    )
+    verification.failed_attempts = 0
+    verification.last_failed_at = None
+    verification.locked_until = None
+    verification.disabled_at = None
+    verification.reissued_at = issued_at
+    verification.reissued_by = actor_id
+    verification.reissue_count += 1
+    db.add(
+        PickupVerificationEvent(
+            pickup_verification_id=verification.id,
+            order_id=order_id,
+            event_type="reissued",
+            actor_id=actor_id,
+            created_at=issued_at,
+        )
+    )
     return verification

@@ -60,6 +60,7 @@ from app.models import (
     Payment,
     PaymentStatus,
     PickupVerification,
+    PickupVerificationEvent,
     Profile,
     Refund,
     RefundStatus,
@@ -73,6 +74,7 @@ from app.models import (
 from app.services.pickup_verification import PickupCodeCryptoError, decrypt_pickup_code, encrypt_pickup_code
 from app.services.rate_limit import (
     pickup_code_read_rate_limiter,
+    pickup_reissue_rate_limiter,
     pickup_verify_rate_limiter,
 )
 from app.services.razorpay_client import RazorpayClient
@@ -82,6 +84,7 @@ from app.services.razorpay_client import RazorpayClient
 def reset_rate_limiters() -> None:
     pickup_code_read_rate_limiter.reset()
     pickup_verify_rate_limiter.reset()
+    pickup_reissue_rate_limiter.reset()
 
 SUPABASE_URL = "https://example-project.supabase.co"
 SUPABASE_ISSUER = f"{SUPABASE_URL}/auth/v1"
@@ -5774,6 +5777,10 @@ def test_restaurant_members_can_view_paid_order_safely(
         "pickup_expires_at",
         "pickup_redeemed_at",
         "pickup_locked_until",
+        "pickup_disabled_at",
+        "pickup_failed_attempts",
+        "pickup_reissued_at",
+        "pickup_reissue_count",
         "items",
     }
     assert "+919876543210" not in response.text
@@ -6044,6 +6051,10 @@ def test_restaurant_members_can_mark_eligible_orders_ready(
         "pickup_expires_at",
         "pickup_redeemed_at",
         "pickup_locked_until",
+        "pickup_disabled_at",
+        "pickup_failed_attempts",
+        "pickup_reissued_at",
+        "pickup_reissue_count",
         "items",
     }
     assert order.order_status == OrderStatus.READY_FOR_PICKUP.value
@@ -6634,6 +6645,8 @@ def test_pickup_code_lifecycle_customer_retrieval_and_isolation(
         "pickup_code": decrypted_code,
         "expires_at": my_code.json()["expires_at"],
         "redeemed_at": None,
+        "disabled": False,
+        "reissued_at": None,
     }
 
     # Unrelated customers cannot inspect order or pickup code.
@@ -6808,13 +6821,13 @@ def test_pickup_verification_rejects_expired_and_unapproved_requests(
     assert unapproved.status_code == 403
 
 
-def test_pickup_verification_enforces_lockout_and_recovers_after_expiry(
+def test_pickup_verification_cumulatively_disables_and_reissue_restores_fresh_budget(
     client: TestClient,
     db_session: Session,
     token_factory: Callable[..., str],
 ) -> None:
     order, _payment, _admin_id = create_refund_eligible_order(db_session)
-    member_id = add_member_to_order(
+    owner_id = add_member_to_order(
         db_session,
         order,
         role=RestaurantMemberRole.OWNER.value,
@@ -6824,7 +6837,7 @@ def test_pickup_verification_enforces_lockout_and_recovers_after_expiry(
     assert (
         client.post(
             f"/restaurants/{order.restaurant_id}/orders/{order.id}/ready",
-            headers=bearer(token_factory(member_id)),
+            headers=bearer(token_factory(owner_id)),
         ).status_code
         == 200
     )
@@ -6832,51 +6845,226 @@ def test_pickup_verification_enforces_lockout_and_recovers_after_expiry(
         select(PickupVerification).where(PickupVerification.order_id == order.id)
     )
     assert verification is not None
-    valid_code = decrypt_pickup_code(
+    original_code = decrypt_pickup_code(
         order.id, verification.code_ciphertext, get_settings()
     )
-    wrong_code = "0001" if valid_code != "0001" else "0002"
+    wrong_code = "0001" if original_code != "0001" else "0002"
 
     for _attempt in range(get_settings().pickup_code_max_attempts - 1):
         wrong = client.post(
             f"/restaurants/{order.restaurant_id}/orders/{order.id}/verify-pickup",
-            headers=bearer(token_factory(member_id)),
+            headers=bearer(token_factory(owner_id)),
             json={"pickup_code": wrong_code},
         )
         assert wrong.status_code == 400
         assert wrong.json()["detail"] == "Invalid pickup code."
 
-    lockout = client.post(
+    fifth = client.post(
         f"/restaurants/{order.restaurant_id}/orders/{order.id}/verify-pickup",
-        headers=bearer(token_factory(member_id)),
+        headers=bearer(token_factory(owner_id)),
         json={"pickup_code": wrong_code},
     )
-    assert lockout.status_code == 429
+    assert fifth.status_code == 429
 
-    # Even the valid code must fail while locked out.
-    locked_valid = client.post(
-        f"/restaurants/{order.restaurant_id}/orders/{order.id}/verify-pickup",
-        headers=bearer(token_factory(member_id)),
-        json={"pickup_code": valid_code},
-    )
-    assert locked_valid.status_code == 429
-
-    # After lockout expires, valid code succeeds and clears lockout fields.
+    # Waiting more than 15 minutes does NOT reset failed_attempts or re-enable the disabled code.
     db_session.refresh(verification)
-    verification.locked_until = datetime.now(timezone.utc) - timedelta(seconds=5)
+    assert verification.failed_attempts == get_settings().pickup_code_max_attempts
+    assert verification.disabled_at is not None
+    verification.locked_until = datetime.now(timezone.utc) - timedelta(hours=2)
     db_session.commit()
 
-    recovered = client.post(
+    still_blocked_valid = client.post(
         f"/restaurants/{order.restaurant_id}/orders/{order.id}/verify-pickup",
-        headers=bearer(token_factory(member_id)),
-        json={"pickup_code": valid_code},
+        headers=bearer(token_factory(owner_id)),
+        json={"pickup_code": original_code},
     )
-    assert recovered.status_code == 200
-    assert recovered.json()["order_status"] == OrderStatus.COMPLETED.value
+    assert still_blocked_valid.status_code == 429
     db_session.refresh(verification)
-    assert verification.failed_attempts == 0
-    assert verification.locked_until is None
-    assert verification.redeemed_at is not None
+    assert verification.failed_attempts == get_settings().pickup_code_max_attempts
+
+    # Customer endpoint hides disabled code and signals disabled=True.
+    disabled_customer_code = client.get(
+        f"/orders/{order.id}/pickup-code",
+        headers=bearer(token_factory(order.customer_id)),
+    )
+    assert disabled_customer_code.status_code == 200
+    assert disabled_customer_code.json()["pickup_code"] is None
+    assert disabled_customer_code.json()["disabled"] is True
+
+    # Owner reissues a replacement code; old code remains permanently invalid, new code gets a fresh budget.
+    reissued = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reissue-pickup-code",
+        headers=bearer(token_factory(owner_id)),
+    )
+    assert reissued.status_code == 200
+    reissued_payload = reissued.json()
+    assert reissued_payload["order_status"] == OrderStatus.READY_FOR_PICKUP.value
+    assert reissued_payload["payment_status"] == PaymentStatus.SUCCESS.value
+    assert reissued_payload["pickup_disabled_at"] is None
+    assert reissued_payload["pickup_failed_attempts"] == 0
+    assert reissued_payload["pickup_reissued_at"] is not None
+    assert reissued_payload["pickup_reissue_count"] == 1
+    assert "pickup_code" not in reissued_payload
+    assert "code_hash" not in reissued.text
+    assert "code_ciphertext" not in reissued.text
+
+    db_session.refresh(verification)
+    replacement_code = decrypt_pickup_code(
+        order.id, verification.code_ciphertext, get_settings()
+    )
+    assert replacement_code != original_code
+    assert replacement_code not in reissued.text
+
+    customer_replacement = client.get(
+        f"/orders/{order.id}/pickup-code",
+        headers=bearer(token_factory(order.customer_id)),
+    )
+    assert customer_replacement.status_code == 200
+    assert customer_replacement.json()["pickup_code"] == replacement_code
+    assert customer_replacement.json()["disabled"] is False
+    assert customer_replacement.json()["reissued_at"] is not None
+
+    # Old code must NEVER work again, and consumes one attempt from the fresh budget.
+    old_rejected = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/verify-pickup",
+        headers=bearer(token_factory(owner_id)),
+        json={"pickup_code": original_code},
+    )
+    assert old_rejected.status_code == 400
+    db_session.refresh(verification)
+    assert verification.failed_attempts == 1
+
+    # Valid replacement code completes the order cleanly.
+    completed = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/verify-pickup",
+        headers=bearer(token_factory(owner_id)),
+        json={"pickup_code": replacement_code},
+    )
+    assert completed.status_code == 200
+    assert completed.json()["order_status"] == OrderStatus.COMPLETED.value
+
+    # Completed / redeemed orders cannot reissue pickup codes.
+    post_completion_reissue = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reissue-pickup-code",
+        headers=bearer(token_factory(owner_id)),
+    )
+    assert post_completion_reissue.status_code == 409
+
+    events = db_session.scalars(
+        select(PickupVerificationEvent)
+        .where(PickupVerificationEvent.order_id == order.id)
+        .order_by(PickupVerificationEvent.created_at)
+    ).all()
+    assert [entry.event_type for entry in events] == [
+        "issued",
+        "disabled",
+        "reissued",
+        "redeemed",
+    ]
+    assert events[2].actor_id == owner_id
+
+
+@pytest.mark.parametrize(
+    ("role", "expected_status"),
+    [
+        (RestaurantMemberRole.OWNER.value, 200),
+        (RestaurantMemberRole.MANAGER.value, 200),
+        (RestaurantMemberRole.STAFF.value, 403),
+    ],
+)
+def test_pickup_reissuance_role_permissions_and_cross_restaurant_isolation(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    role: str,
+    expected_status: int,
+) -> None:
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    member_id = add_member_to_order(db_session, order, role=role)
+    order.order_status = OrderStatus.READY_FOR_PICKUP.value
+    verification = PickupVerification(
+        order_id=order.id,
+        code_hash="hash-initial",
+        code_ciphertext="cipher-initial",
+        expires_at=datetime.now(timezone.utc) - timedelta(hours=1),
+        failed_attempts=0,
+    )
+    db_session.add(verification)
+    db_session.commit()
+
+    # Cross-restaurant owner gets 404.
+    other_owner_id = uuid4()
+    add_profile(db_session, other_owner_id, role="customer")
+    add_restaurant_member(
+        db_session,
+        other_owner_id,
+        role=RestaurantMemberRole.OWNER.value,
+    )
+    cross_res = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reissue-pickup-code",
+        headers=bearer(token_factory(other_owner_id)),
+    )
+    assert cross_res.status_code == 404
+
+    response = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/reissue-pickup-code",
+        headers=bearer(token_factory(member_id)),
+    )
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert "pickup_code" not in response.json()
+        db_session.refresh(order)
+        assert order.order_status == OrderStatus.READY_FOR_PICKUP.value
+        assert order.payment_status == PaymentStatus.SUCCESS.value
+
+
+def test_pickup_reissuance_is_rate_limited_per_order(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api import restaurant_orders as restaurant_orders_api
+
+    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    manager_id = add_member_to_order(
+        db_session,
+        order,
+        role=RestaurantMemberRole.MANAGER.value,
+    )
+    order.order_status = OrderStatus.ACCEPTED.value
+    db_session.commit()
+    assert (
+        client.post(
+            f"/restaurants/{order.restaurant_id}/orders/{order.id}/ready",
+            headers=bearer(token_factory(manager_id)),
+        ).status_code
+        == 200
+    )
+
+    tight_settings = Settings(
+        supabase_url=SUPABASE_URL,
+        pickup_code_reissue_rate_limit_max=2,
+        pickup_code_reissue_rate_limit_window_seconds=3600,
+    )
+    client.app.dependency_overrides[get_settings] = lambda: tight_settings
+    monkeypatch.setattr(restaurant_orders_api, "get_settings", lambda: tight_settings)
+    try:
+        for _ in range(2):
+            ok = client.post(
+                f"/restaurants/{order.restaurant_id}/orders/{order.id}/reissue-pickup-code",
+                headers=bearer(token_factory(manager_id)),
+            )
+            assert ok.status_code == 200
+
+        blocked = client.post(
+            f"/restaurants/{order.restaurant_id}/orders/{order.id}/reissue-pickup-code",
+            headers=bearer(token_factory(manager_id)),
+        )
+        assert blocked.status_code == 429
+        assert "retry-after" in blocked.headers
+    finally:
+        client.app.dependency_overrides.pop(get_settings, None)
 
 
 def test_no_force_complete_or_direct_completion_bypass_exists(

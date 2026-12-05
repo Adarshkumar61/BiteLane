@@ -783,6 +783,10 @@ class PickupVerification(Base):
             "failed_attempts >= 0",
             name="ck_pickup_verifications_failed_attempts_nonnegative",
         ),
+        CheckConstraint(
+            "reissue_count >= 0",
+            name="ck_pickup_verifications_reissue_count_nonnegative",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -803,6 +807,22 @@ class PickupVerification(Base):
     )
     last_failed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     locked_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    disabled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    reissue_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    reissued_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    reissued_by: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "profiles.id",
+            name="fk_pickup_verifications_reissued_by_profiles",
+            ondelete="SET NULL",
+        ),
+    )
     verified_by: Mapped[Optional[UUID]] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey(
@@ -816,6 +836,48 @@ class PickupVerification(Base):
     )
 
     order: Mapped[Order] = relationship(back_populates="pickup_verification")
+    events: Mapped[list["PickupVerificationEvent"]] = relationship(
+        back_populates="pickup_verification",
+    )
+
+
+class PickupVerificationEvent(Base):
+    __tablename__ = "pickup_verification_events"
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ('issued', 'reissued', 'disabled', 'redeemed')",
+            name="ck_pickup_verification_events_event_type",
+        ),
+        Index(
+            "ix_pickup_verification_events_order_created_at",
+            "order_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    pickup_verification_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("pickup_verifications.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    order_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("orders.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    event_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    actor_id: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="SET NULL"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    pickup_verification: Mapped[PickupVerification] = relationship(
+        back_populates="events",
+    )
 
 
 class OrderStatusHistory(Base):

@@ -454,6 +454,16 @@ export function verifyRestaurantOrderPickup(
   )
 }
 
+export function reissueRestaurantOrderPickupCode(
+  restaurantId: string,
+  orderId: string,
+): Promise<RestaurantOrder> {
+  return authenticatedRequest<RestaurantOrder>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/orders/${encodeURIComponent(orderId)}/reissue-pickup-code`,
+    { method: 'POST' },
+  )
+}
+
 export async function fetchHealth(): Promise<HealthResponse> {
   if (!env.apiBaseUrl) {
     throw new Error('VITE_API_BASE_URL is not configured')

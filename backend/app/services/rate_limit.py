@@ -65,6 +65,7 @@ class InMemoryRateLimiter:
 
 pickup_code_read_rate_limiter = InMemoryRateLimiter()
 pickup_verify_rate_limiter = InMemoryRateLimiter()
+pickup_reissue_rate_limiter = InMemoryRateLimiter()
 
 
 def client_ip_from_request(request: Request) -> str:

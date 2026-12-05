@@ -240,6 +240,53 @@ describe('CustomerOrdersPage tracking and pickup code experience', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
+  it('shows disabled notice until restaurant reissues replacement pickup code', async () => {
+    const user = userEvent.setup()
+    const disabledOrder = makeOrder({
+      order_status: 'ready_for_pickup',
+      pickup_code: null,
+      pickup_code_disabled: true,
+      pickup_code_expires_at: '2099-12-20T10:00:00.000Z',
+    })
+    vi.mocked(fetchMyOrders).mockResolvedValue([disabledOrder])
+    vi.mocked(fetchOrder).mockResolvedValue(disabledOrder)
+    vi.mocked(fetchMyOrderPickupCode)
+      .mockResolvedValueOnce({
+        order_id: 'order-1',
+        order_number: 'BL-101',
+        order_status: 'ready_for_pickup',
+        pickup_code: null,
+        expires_at: '2099-12-20T10:00:00.000Z',
+        redeemed_at: null,
+        disabled: true,
+        reissued_at: null,
+      })
+      .mockResolvedValueOnce({
+        order_id: 'order-1',
+        order_number: 'BL-101',
+        order_status: 'ready_for_pickup',
+        pickup_code: '9054',
+        expires_at: '2099-12-21T10:00:00.000Z',
+        redeemed_at: null,
+        disabled: false,
+        reissued_at: '2026-12-05T12:00:00.000Z',
+      })
+
+    renderCustomerOrdersPage()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /disabled after too many incorrect verification attempts/i,
+    )
+    expect(screen.queryByLabelText('Four-digit pickup code')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Refresh code' }))
+
+    expect(
+      await screen.findByLabelText('Four-digit pickup code'),
+    ).toHaveTextContent('9054')
+    expect(screen.getByText(/Replacement code issued/)).toBeInTheDocument()
+  })
+
   it('shows expired pickup code notice when active code window has passed', async () => {
     const expiredReadyOrder = makeOrder({
       order_status: 'ready_for_pickup',

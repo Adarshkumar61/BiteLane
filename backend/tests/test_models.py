@@ -27,6 +27,7 @@ from app.models import (
     Payment,
     PaymentStatus,
     PickupVerification,
+    PickupVerificationEvent,
     Profile,
     Refund,
     RefundStatus,
@@ -46,6 +47,7 @@ EXPECTED_TABLES = {
     "refunds",
     "commission_ledger",
     "pickup_verifications",
+    "pickup_verification_events",
     "order_status_history",
     "razorpay_webhook_events",
 }
@@ -633,9 +635,10 @@ def test_pickup_verification_constraints_enforce_nonblank_and_nonnegative(
     from datetime import datetime, timezone
 
     user_id, _restaurant, order, _payment = _create_refund_parents(db_session)
+    order_id = order.id
 
     valid = PickupVerification(
-        order_id=order.id,
+        order_id=order_id,
         code_hash="0" * 64,
         code_ciphertext="gAAAAABtestciphertext",
         expires_at=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),
@@ -647,24 +650,47 @@ def test_pickup_verification_constraints_enforce_nonblank_and_nonnegative(
     assert order.pickup_verification is not None
     assert order.pickup_verification.id == valid.id
 
+    event = PickupVerificationEvent(
+        pickup_verification_id=valid.id,
+        order_id=order_id,
+        event_type="issued",
+        actor_id=user_id,
+    )
+    db_session.add(event)
+    db_session.commit()
+    assert valid.events[0].id == event.id
+
+    db_session.delete(event)
     db_session.delete(valid)
     db_session.commit()
+    db_session.get_bind().commit()
+
+    bad_event = PickupVerificationEvent(
+        pickup_verification_id=uuid4(),
+        order_id=order_id,
+        event_type="invalid_event",
+        actor_id=user_id,
+    )
+    db_session.add(bad_event)
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
 
     for bad_row in (
         PickupVerification(
-            order_id=order.id,
+            order_id=order_id,
             code_hash="",
             code_ciphertext="cipher",
             expires_at=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),
         ),
         PickupVerification(
-            order_id=order.id,
+            order_id=order_id,
             code_hash="hash",
             code_ciphertext="",
             expires_at=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),
         ),
         PickupVerification(
-            order_id=order.id,
+            order_id=order_id,
             code_hash="hash",
             code_ciphertext="cipher",
             expires_at=datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),

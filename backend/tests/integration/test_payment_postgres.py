@@ -44,6 +44,7 @@ from app.models import (
     Payment,
     PaymentStatus,
     PickupVerification,
+    PickupVerificationEvent,
     Profile,
     Refund,
     RefundStatus,
@@ -56,6 +57,10 @@ from app.models import (
     OrderStatusHistory,
 )
 from app.services.pickup_verification import create_pickup_verification, decrypt_pickup_code
+from app.services.rate_limit import (
+    pickup_reissue_rate_limiter,
+    pickup_verify_rate_limiter,
+)
 from app.services.razorpay_client import RazorpayClient
 
 _DATABASE_NAME = "bitelane_test"
@@ -1386,3 +1391,121 @@ def test_order_queries_use_indexes_without_n_plus_one(
     assert len(response.json()) == 5
     # Selectinload batches items and pickup_verifications -> constant query count regardless of N orders
     assert len(executed_statements) <= 5
+
+
+def test_concurrent_failed_pickup_attempts_cannot_exceed_limit(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    pickup_verify_rate_limiter.reset()
+    pickup_reissue_rate_limiter.reset()
+    seeded = _seed_refund_order(postgres_database)
+    settings = get_settings()
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        assert order is not None
+        order.order_status = OrderStatus.READY_FOR_PICKUP.value
+        verification = create_pickup_verification(
+            session,
+            order_id=order.id,
+            settings=settings,
+            now=datetime.now(timezone.utc),
+        )
+        session.commit()
+        valid_code = decrypt_pickup_code(
+            order.id, verification.code_ciphertext, settings
+        )
+
+    wrong_code = "0001" if valid_code != "0001" else "0002"
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        lambda _request: httpx.Response(502),
+    )
+
+    def wrong_attempt(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/verify-pickup",
+            json={"pickup_code": wrong_code},
+        )
+
+    # 6 simultaneous attempts compete for a 5-attempt budget; pool ceiling is 8.
+    responses = _run_concurrently(app, [wrong_attempt] * 6)
+    statuses = sorted(response.status_code for response in responses)
+    assert statuses == [400, 400, 400, 400, 429, 429]
+
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        verification = session.scalar(
+            select(PickupVerification).where(
+                PickupVerification.order_id == seeded.order_id
+            )
+        )
+        disabled_events = session.scalars(
+            select(PickupVerificationEvent).where(
+                PickupVerificationEvent.order_id == seeded.order_id,
+                PickupVerificationEvent.event_type == "disabled",
+            )
+        ).all()
+        assert order is not None
+        assert order.order_status == OrderStatus.READY_FOR_PICKUP.value
+        assert verification is not None
+        assert verification.failed_attempts == settings.pickup_code_max_attempts
+        assert verification.disabled_at is not None
+        assert len(disabled_events) == 1
+
+    # Valid original code remains rejected after disablement; staff cannot reissue (403); manager can.
+    with TestClient(app) as client:
+        still_disabled = client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/verify-pickup",
+            json={"pickup_code": valid_code},
+        )
+        assert still_disabled.status_code == 429
+
+        staff_reissue = client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/reissue-pickup-code",
+        )
+        assert staff_reissue.status_code == 403
+
+        app.dependency_overrides[
+            restaurant_orders_api.get_approved_restaurant_owner_or_manager
+        ] = lambda: RestaurantMember(
+            restaurant_id=seeded.restaurant_id,
+            user_id=seeded.member_id,
+            role=RestaurantMemberRole.MANAGER.value,
+        )
+        reissued = client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/reissue-pickup-code",
+        )
+        assert reissued.status_code == 200
+        assert "pickup_code" not in reissued.json()
+
+        with postgres_database.session_factory() as session:
+            refreshed = session.scalar(
+                select(PickupVerification).where(
+                    PickupVerification.order_id == seeded.order_id
+                )
+            )
+            assert refreshed is not None
+            replacement_code = decrypt_pickup_code(
+                seeded.order_id, refreshed.code_ciphertext, settings
+            )
+        assert replacement_code != valid_code
+
+        old_rejected = client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/verify-pickup",
+            json={"pickup_code": valid_code},
+        )
+        assert old_rejected.status_code == 400
+
+        completed = client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/verify-pickup",
+            json={"pickup_code": replacement_code},
+        )
+        assert completed.status_code == 200
+        assert completed.json()["order_status"] == OrderStatus.COMPLETED.value

@@ -5,12 +5,15 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.payments import get_razorpay_client
-from app.auth.dependencies import get_approved_restaurant_member
+from app.auth.dependencies import (
+    get_approved_restaurant_member,
+    get_approved_restaurant_owner_or_manager,
+)
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.models import (
@@ -20,6 +23,7 @@ from app.models import (
     Payment,
     PaymentStatus,
     PickupVerification,
+    PickupVerificationEvent,
     Restaurant,
     RestaurantMember,
     RestaurantStatus,
@@ -29,10 +33,12 @@ from app.services.pickup_verification import (
     PickupCodeCryptoError,
     as_utc,
     create_pickup_verification,
+    reissue_pickup_verification,
     verify_pickup_code_hash,
 )
 from app.services.rate_limit import (
     client_ip_from_request,
+    pickup_reissue_rate_limiter,
     pickup_verify_rate_limiter,
 )
 from app.services.refunds import RefundServiceError, initiate_full_refund
@@ -67,6 +73,10 @@ class RestaurantOrderResponse(BaseModel):
     pickup_expires_at: Optional[datetime] = None
     pickup_redeemed_at: Optional[datetime] = None
     pickup_locked_until: Optional[datetime] = None
+    pickup_disabled_at: Optional[datetime] = None
+    pickup_failed_attempts: int = 0
+    pickup_reissued_at: Optional[datetime] = None
+    pickup_reissue_count: int = 0
     items: list[RestaurantOrderItemResponse]
 
 
@@ -151,6 +161,18 @@ def _order_response(order: Order) -> RestaurantOrderResponse:
         ),
         pickup_locked_until=(
             verification.locked_until if verification is not None else None
+        ),
+        pickup_disabled_at=(
+            verification.disabled_at if verification is not None else None
+        ),
+        pickup_failed_attempts=(
+            verification.failed_attempts if verification is not None else 0
+        ),
+        pickup_reissued_at=(
+            verification.reissued_at if verification is not None else None
+        ),
+        pickup_reissue_count=(
+            verification.reissue_count if verification is not None else 0
         ),
         items=[
             RestaurantOrderItemResponse(
@@ -280,6 +302,7 @@ def _transition_order(
                     db,
                     order_id=order.id,
                     settings=settings,
+                    actor_id=membership.user_id,
                     now=datetime.now(timezone.utc),
                 )
             except PickupCodeCryptoError as error:
@@ -509,15 +532,14 @@ def verify_restaurant_order_pickup(
             )
 
         now = datetime.now(timezone.utc)
-        if verification.locked_until is not None:
-            locked_until = as_utc(verification.locked_until)
-            if locked_until > now:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Too many incorrect pickup code attempts. Verification is temporarily locked.",
-                )
-            verification.failed_attempts = 0
-            verification.locked_until = None
+        if (
+            verification.disabled_at is not None
+            or verification.failed_attempts >= settings.pickup_code_max_attempts
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="This pickup code has been disabled after too many incorrect attempts. Ask a restaurant owner or manager to reissue a new code.",
+            )
 
         if as_utc(verification.expires_at) <= now:
             raise HTTPException(
@@ -542,13 +564,23 @@ def verify_restaurant_order_pickup(
             verification.failed_attempts += 1
             verification.last_failed_at = now
             if verification.failed_attempts >= settings.pickup_code_max_attempts:
+                verification.disabled_at = now
                 verification.locked_until = now + timedelta(
                     minutes=settings.pickup_code_lockout_minutes
+                )
+                db.add(
+                    PickupVerificationEvent(
+                        pickup_verification_id=verification.id,
+                        order_id=order.id,
+                        event_type="disabled",
+                        actor_id=membership.user_id,
+                        created_at=now,
+                    )
                 )
                 db.commit()
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Too many incorrect pickup code attempts. Verification is temporarily locked.",
+                    detail="Too many incorrect pickup code attempts. This pickup code is now disabled until an owner or manager reissues a new code.",
                 )
             db.commit()
             raise HTTPException(
@@ -560,6 +592,15 @@ def verify_restaurant_order_pickup(
         verification.verified_by = membership.user_id
         verification.locked_until = None
         order.order_status = OrderStatus.COMPLETED.value
+        db.add(
+            PickupVerificationEvent(
+                pickup_verification_id=verification.id,
+                order_id=order.id,
+                event_type="redeemed",
+                actor_id=membership.user_id,
+                created_at=now,
+            )
+        )
         db.add(
             OrderStatusHistory(
                 order_id=order.id,
@@ -578,6 +619,125 @@ def verify_restaurant_order_pickup(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The order pickup could not be verified.",
+        ) from None
+
+    order = db.scalar(
+        select(Order)
+        .options(
+            selectinload(Order.items),
+            selectinload(Order.pickup_verification),
+        )
+        .where(Order.id == committed_order.id)
+    )
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The order status is temporarily unavailable.",
+        )
+    return _order_response(order)
+
+
+@router.post(
+    "/{order_id}/reissue-pickup-code",
+    response_model=RestaurantOrderResponse,
+)
+def reissue_restaurant_order_pickup_code(
+    restaurant_id: UUID,
+    order_id: UUID,
+    response: Response,
+    membership: RestaurantMember = Depends(get_approved_restaurant_owner_or_manager),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> RestaurantOrderResponse:
+    _set_no_store_headers(response)
+    pickup_reissue_rate_limiter.check(
+        f"reissue-pickup:{order_id}",
+        max_requests=settings.pickup_code_reissue_rate_limit_max,
+        window_seconds=settings.pickup_code_reissue_rate_limit_window_seconds,
+        detail="Too many pickup code reissuance requests for this order. Please wait before trying again.",
+    )
+
+    def _attempt() -> Order:
+        order = _locked_order_for_restaurant(db, restaurant_id, order_id)
+        if (
+            order.payment_status != PaymentStatus.SUCCESS.value
+            or not _has_verified_successful_payment(db, order.id)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This order is not eligible for pickup code reissuance.",
+            )
+        if order.order_status != OrderStatus.READY_FOR_PICKUP.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup codes can only be reissued while an order is ready for pickup.",
+            )
+
+        verification = db.scalar(
+            select(PickupVerification)
+            .execution_options(populate_existing=True)
+            .where(PickupVerification.order_id == order.id)
+            .with_for_update()
+        )
+        if verification is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup verification is unavailable for this order.",
+            )
+        if verification.redeemed_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup code has already been redeemed and cannot be reissued.",
+            )
+
+        now = datetime.now(timezone.utc)
+        window_start = now - timedelta(
+            seconds=settings.pickup_code_reissue_rate_limit_window_seconds
+        )
+        recent_reissues = db.scalar(
+            select(func.count(PickupVerificationEvent.id)).where(
+                PickupVerificationEvent.order_id == order.id,
+                PickupVerificationEvent.event_type == "reissued",
+                PickupVerificationEvent.created_at >= window_start,
+            )
+        )
+        if (recent_reissues or 0) >= settings.pickup_code_reissue_rate_limit_max:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many pickup code reissuance requests for this order. Please wait before trying again.",
+                headers={
+                    "Retry-After": str(
+                        settings.pickup_code_reissue_rate_limit_window_seconds
+                    )
+                },
+            )
+
+        try:
+            reissue_pickup_verification(
+                db,
+                verification=verification,
+                order_id=order.id,
+                actor_id=membership.user_id,
+                settings=settings,
+                now=now,
+            )
+        except PickupCodeCryptoError as error:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Pickup verification is temporarily unavailable.",
+            ) from error
+
+        db.commit()
+        return order
+
+    try:
+        committed_order = run_with_concurrency_retry(db, _attempt)
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The pickup code could not be reissued.",
         ) from None
 
     order = db.scalar(
