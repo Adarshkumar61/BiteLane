@@ -1,13 +1,17 @@
+import logging
+import random
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID, uuid4
 
 from fastapi import status
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.config import Settings, get_settings
 from app.models import (
     CommissionLedger,
     Order,
@@ -16,8 +20,11 @@ from app.models import (
     Payment,
     PaymentStatus,
     Refund,
+    RefundSource,
     RefundStatus,
 )
+from app.services.db_concurrency import run_with_concurrency_retry
+from app.services.order_deadlines import as_utc
 from app.services.razorpay_client import (
     RazorpayClient,
     RazorpayOutcomeUnknown,
@@ -25,6 +32,8 @@ from app.services.razorpay_client import (
     RazorpayRequestRejected,
     RazorpayResourceNotFound,
 )
+
+logger = logging.getLogger("bitelane.refunds")
 
 
 class RefundServiceError(Exception):
@@ -40,6 +49,28 @@ class RefundOperationResult:
     status_code: int
 
 
+@dataclass(frozen=True)
+class ClaimedRefundJob:
+    refund_id: UUID
+    provider_payment_id: str
+    amount: Decimal
+    provider_idempotency_key: str
+    lease_token: UUID
+
+
+def compute_refund_retry_delay_seconds(
+    attempt_count: int,
+    settings: Settings,
+) -> float:
+    exponent = max(0, attempt_count - 1)
+    raw = min(
+        float(settings.refund_retry_max_delay_seconds),
+        float(settings.refund_retry_base_delay_seconds) * (2**exponent),
+    )
+    jitter = random.uniform(0.0, min(1.0, raw * 0.25))
+    return min(float(settings.refund_retry_max_delay_seconds), raw + jitter)
+
+
 def finalize_processed_refund(
     db: Session,
     refund: Refund,
@@ -50,17 +81,23 @@ def finalize_processed_refund(
     now: datetime,
 ) -> tuple[bool, str | None]:
     if refund.status == RefundStatus.PROCESSED.value:
+        refund.lease_token = None
+        refund.lease_expires_at = None
+        refund.next_attempt_at = None
         return True, None
     if (
         refund.payment_id != payment.id
         or refund.order_id != order.id
         or payment.order_id != order.id
-        or order.order_status != OrderStatus.REJECTED.value
-        or payment.status not in {
+        or order.order_status
+        not in {OrderStatus.REJECTED.value, OrderStatus.CANCELLED.value}
+        or payment.status
+        not in {
             PaymentStatus.SUCCESS.value,
             PaymentStatus.REFUNDED.value,
         }
-        or order.payment_status not in {
+        or order.payment_status
+        not in {
             PaymentStatus.SUCCESS.value,
             PaymentStatus.REFUNDED.value,
         }
@@ -112,6 +149,9 @@ def finalize_processed_refund(
     refund.provider_status = "processed"
     refund.status = RefundStatus.PROCESSED.value
     refund.processed_at = now
+    refund.lease_token = None
+    refund.lease_expires_at = None
+    refund.next_attempt_at = None
     payment.status = PaymentStatus.REFUNDED.value
     order.payment_status = PaymentStatus.REFUNDED.value
     return True, None
@@ -129,6 +169,8 @@ def amount_to_paise(amount: Decimal) -> int | None:
 def _lock_refund_scope(
     db: Session,
     refund_id: UUID,
+    *,
+    skip_locked: bool = False,
 ) -> tuple[Order, Payment, Refund] | None:
     scope = db.execute(
         select(Refund.order_id, Refund.payment_id).where(Refund.id == refund_id)
@@ -137,19 +179,27 @@ def _lock_refund_scope(
         return None
 
     order = db.scalar(
-        select(Order).where(Order.id == scope.order_id).with_for_update()
+        select(Order)
+        .execution_options(populate_existing=True)
+        .where(Order.id == scope.order_id)
+        .with_for_update(skip_locked=skip_locked)
     )
+    if order is None:
+        return None
     payment = db.scalar(
         select(Payment)
+        .execution_options(populate_existing=True)
         .where(Payment.id == scope.payment_id)
         .with_for_update()
     )
     refund = db.scalar(
-        select(Refund).where(Refund.id == refund_id).with_for_update()
+        select(Refund)
+        .execution_options(populate_existing=True)
+        .where(Refund.id == refund_id)
+        .with_for_update(skip_locked=skip_locked)
     )
     if (
-        order is None
-        or payment is None
+        payment is None
         or refund is None
         or payment.order_id != order.id
         or refund.order_id != order.id
@@ -170,73 +220,191 @@ def _commit_or_unavailable(db: Session) -> None:
         ) from None
 
 
+def _clear_lease(refund: Refund) -> None:
+    refund.lease_token = None
+    refund.lease_expires_at = None
+
+
 def _persist_refund_result(
     db: Session,
     refund_id: UUID,
     result: RazorpayRefund,
+    *,
+    lease_token: UUID | None = None,
+    settings: Settings | None = None,
+    now: datetime | None = None,
 ) -> Refund:
-    scope = _lock_refund_scope(db, refund_id)
-    if scope is None:
+    resolved_now = as_utc(now or datetime.now(timezone.utc))
+
+    def _attempt() -> Refund:
+        scope = _lock_refund_scope(db, refund_id)
+        if scope is None:
+            db.rollback()
+            raise RefundServiceError(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Refund status is temporarily unavailable.",
+            )
+        order, payment, refund = scope
+        if refund.status in {
+            RefundStatus.PROCESSED.value,
+            RefundStatus.RECONCILIATION_REQUIRED.value,
+        }:
+            if lease_token is not None and refund.lease_token == lease_token:
+                _clear_lease(refund)
+                refund.next_attempt_at = None
+            db.commit()
+            return refund
+        if refund.status == RefundStatus.FAILED.value and result.status != "processed":
+            if lease_token is not None and refund.lease_token == lease_token:
+                _clear_lease(refund)
+                refund.next_attempt_at = None
+            db.commit()
+            return refund
+        if (
+            lease_token is not None
+            and refund.lease_token not in (None, lease_token)
+            and result.status != "processed"
+        ):
+            db.commit()
+            return refund
+
+        if (
+            refund.provider_refund_id is not None
+            and refund.provider_refund_id != result.id
+        ):
+            refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
+            refund.provider_error_code = "provider_refund_id_conflict"
+            _clear_lease(refund)
+            refund.next_attempt_at = None
+        else:
+            refund.provider_refund_id = result.id
+            refund.provider_status = result.status
+            if result.status == "processed":
+                completed, reason = finalize_processed_refund(
+                    db,
+                    refund,
+                    payment,
+                    order,
+                    provider_refund_id=result.id,
+                    now=resolved_now,
+                )
+                if not completed:
+                    refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
+                    refund.provider_error_code = reason
+                    _clear_lease(refund)
+                    refund.next_attempt_at = None
+            elif (
+                result.status == "failed"
+                and refund.status == RefundStatus.PENDING.value
+            ):
+                refund.status = RefundStatus.FAILED.value
+                refund.provider_error_code = "provider_refund_failed"
+                _clear_lease(refund)
+                refund.next_attempt_at = None
+            elif refund.status == RefundStatus.PENDING.value:
+                _clear_lease(refund)
+                if settings is not None:
+                    if refund.attempt_count >= settings.refund_retry_max_attempts:
+                        refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
+                        refund.provider_error_code = "refund_max_attempts_exceeded"
+                        refund.next_attempt_at = None
+                    else:
+                        delay = compute_refund_retry_delay_seconds(
+                            refund.attempt_count, settings
+                        )
+                        refund.next_attempt_at = resolved_now + timedelta(seconds=delay)
+        db.commit()
+        return refund
+
+    try:
+        return run_with_concurrency_retry(db, _attempt)
+    except SQLAlchemyError:
         db.rollback()
         raise RefundServiceError(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Refund status is temporarily unavailable.",
-        )
-    order, payment, refund = scope
-    if refund.status in {
-        RefundStatus.PROCESSED.value,
-        RefundStatus.RECONCILIATION_REQUIRED.value,
-    }:
-        db.commit()
-        return refund
-    if refund.status == RefundStatus.FAILED.value and result.status != "processed":
-        db.commit()
-        return refund
-    if (
-        refund.provider_refund_id is not None
-        and refund.provider_refund_id != result.id
-    ):
-        refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
-        refund.provider_error_code = "provider_refund_id_conflict"
-    else:
-        refund.provider_refund_id = result.id
-        refund.provider_status = result.status
-        if result.status == "processed":
-            completed, reason = finalize_processed_refund(
-                db,
-                refund,
-                payment,
-                order,
-                provider_refund_id=result.id,
-                now=datetime.now(timezone.utc),
+        ) from None
+
+
+def _persist_refund_failure(
+    db: Session,
+    refund_id: UUID,
+    *,
+    lease_token: UUID | None = None,
+) -> Refund:
+    def _attempt() -> Refund:
+        scope = _lock_refund_scope(db, refund_id)
+        if scope is None:
+            db.rollback()
+            raise RefundServiceError(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Refund status is temporarily unavailable.",
             )
-            if not completed:
-                refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
-                refund.provider_error_code = reason
-        elif (
-            result.status == "failed"
-            and refund.status == RefundStatus.PENDING.value
+        _order, _payment, refund = scope
+        if refund.status == RefundStatus.PENDING.value and (
+            lease_token is None or refund.lease_token in (None, lease_token)
         ):
             refund.status = RefundStatus.FAILED.value
-            refund.provider_error_code = "provider_refund_failed"
-    _commit_or_unavailable(db)
-    return refund
+            refund.provider_error_code = "provider_rejected"
+            _clear_lease(refund)
+            refund.next_attempt_at = None
+        db.commit()
+        return refund
 
-
-def _persist_refund_failure(db: Session, refund_id: UUID) -> Refund:
-    scope = _lock_refund_scope(db, refund_id)
-    if scope is None:
+    try:
+        return run_with_concurrency_retry(db, _attempt)
+    except SQLAlchemyError:
         db.rollback()
         raise RefundServiceError(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Refund status is temporarily unavailable.",
-        )
-    _order, _payment, refund = scope
-    if refund.status == RefundStatus.PENDING.value:
-        refund.status = RefundStatus.FAILED.value
-        refund.provider_error_code = "provider_rejected"
-    _commit_or_unavailable(db)
-    return refund
+        ) from None
+
+
+def _persist_refund_outcome_unknown(
+    db: Session,
+    refund_id: UUID,
+    *,
+    lease_token: UUID | None = None,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+) -> Refund:
+    resolved_now = as_utc(now or datetime.now(timezone.utc))
+
+    def _attempt() -> Refund:
+        scope = _lock_refund_scope(db, refund_id)
+        if scope is None:
+            db.rollback()
+            raise RefundServiceError(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Refund status is temporarily unavailable.",
+            )
+        _order, _payment, refund = scope
+        if refund.status == RefundStatus.PENDING.value and (
+            lease_token is None or refund.lease_token in (None, lease_token)
+        ):
+            _clear_lease(refund)
+            if settings is not None:
+                if refund.attempt_count >= settings.refund_retry_max_attempts:
+                    refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
+                    refund.provider_error_code = "refund_max_attempts_exceeded"
+                    refund.next_attempt_at = None
+                else:
+                    delay = compute_refund_retry_delay_seconds(
+                        refund.attempt_count, settings
+                    )
+                    refund.next_attempt_at = resolved_now + timedelta(seconds=delay)
+        db.commit()
+        return refund
+
+    try:
+        return run_with_concurrency_retry(db, _attempt)
+    except SQLAlchemyError:
+        db.rollback()
+        raise RefundServiceError(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Refund status is temporarily unavailable.",
+        ) from None
 
 
 def _send_refund_request(
@@ -247,6 +415,9 @@ def _send_refund_request(
     payment_id: str,
     amount: Decimal,
     idempotency_key: str,
+    lease_token: UUID | None = None,
+    settings: Settings | None = None,
+    now: datetime | None = None,
 ) -> RefundOperationResult:
     amount_paise = amount_to_paise(amount)
     if amount_paise is None:
@@ -261,19 +432,27 @@ def _send_refund_request(
             idempotency_key=idempotency_key,
         )
     except (RazorpayRequestRejected, RazorpayResourceNotFound):
-        refund = _persist_refund_failure(db, refund_id)
+        refund = _persist_refund_failure(db, refund_id, lease_token=lease_token)
         return RefundOperationResult(refund, status.HTTP_502_BAD_GATEWAY)
     except RazorpayOutcomeUnknown:
         db.rollback()
-        refund = db.get(Refund, refund_id)
-        if refund is None:
-            raise RefundServiceError(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "Refund status is temporarily unavailable.",
-            )
+        refund = _persist_refund_outcome_unknown(
+            db,
+            refund_id,
+            lease_token=lease_token,
+            settings=settings,
+            now=now,
+        )
         return RefundOperationResult(refund, status.HTTP_202_ACCEPTED)
 
-    refund = _persist_refund_result(db, refund_id, provider_refund)
+    refund = _persist_refund_result(
+        db,
+        refund_id,
+        provider_refund,
+        lease_token=lease_token,
+        settings=settings,
+        now=now,
+    )
     if refund.status in {
         RefundStatus.PENDING.value,
         RefundStatus.RECONCILIATION_REQUIRED.value,
@@ -296,8 +475,16 @@ def initiate_full_refund(
     restaurant_id: UUID | None = None,
     pending_acceptance_only: bool = False,
     require_verified_capture: bool = False,
+    source: RefundSource = RefundSource.RESTAURANT_REJECTION,
 ) -> RefundOperationResult:
-    order = db.scalar(select(Order).where(Order.id == order_id).with_for_update())
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    order = db.scalar(
+        select(Order)
+        .execution_options(populate_existing=True)
+        .where(Order.id == order_id)
+        .with_for_update()
+    )
     if order is None or (
         restaurant_id is not None and order.restaurant_id != restaurant_id
     ):
@@ -317,6 +504,7 @@ def initiate_full_refund(
 
     payments = db.scalars(
         select(Payment)
+        .execution_options(populate_existing=True)
         .where(Payment.order_id == order.id)
         .order_by(Payment.id)
         .with_for_update()
@@ -354,7 +542,10 @@ def initiate_full_refund(
         )
 
     existing_refund = db.scalar(
-        select(Refund).where(Refund.payment_id == payment.id)
+        select(Refund)
+        .execution_options(populate_existing=True)
+        .where(Refund.payment_id == payment.id)
+        .with_for_update()
     )
     if existing_refund is not None:
         raise RefundServiceError(
@@ -362,11 +553,13 @@ def initiate_full_refund(
             "A refund already exists for this payment.",
         )
     commission = db.scalar(
-        select(CommissionLedger).where(
+        select(CommissionLedger)
+        .where(
             CommissionLedger.payment_id == payment.id,
             CommissionLedger.order_id == order.id,
             CommissionLedger.entry_type == "commission",
         )
+        .with_for_update()
     )
     if (
         commission is None
@@ -381,6 +574,7 @@ def initiate_full_refund(
     if order.order_status == OrderStatus.PENDING_ACCEPTANCE.value:
         old_status = order.order_status
         order.order_status = OrderStatus.REJECTED.value
+        order.cancellation_reason = reason
         db.add(
             OrderStatusHistory(
                 order_id=order.id,
@@ -390,13 +584,19 @@ def initiate_full_refund(
             )
         )
 
+    lease_token = uuid4()
     refund = Refund(
         payment_id=payment.id,
         order_id=order.id,
         amount=payment.amount,
         reason=reason,
+        source=source.value,
         initiated_by=initiated_by,
         provider_idempotency_key=f"blref_{uuid4().hex}",
+        attempt_count=1,
+        last_attempt_at=now,
+        lease_token=lease_token,
+        lease_expires_at=now + timedelta(seconds=settings.worker_lease_seconds),
     )
     db.add(refund)
     try:
@@ -420,6 +620,9 @@ def initiate_full_refund(
         payment_id=provider_payment_id,
         amount=amount,
         idempotency_key=idempotency_key,
+        lease_token=lease_token,
+        settings=settings,
+        now=now,
     )
 
 
@@ -427,7 +630,11 @@ def retry_pending_refund(
     db: Session,
     razorpay: RazorpayClient,
     refund_id: UUID,
+    *,
+    settings: Settings | None = None,
 ) -> RefundOperationResult:
+    resolved_settings = settings or get_settings()
+    now = datetime.now(timezone.utc)
     scope = _lock_refund_scope(db, refund_id)
     if scope is None:
         raise RefundServiceError(status.HTTP_404_NOT_FOUND, "Refund not found.")
@@ -437,16 +644,33 @@ def retry_pending_refund(
             status.HTTP_409_CONFLICT,
             "Only a pending refund can be retried.",
         )
+    if (
+        refund.lease_token is not None
+        and refund.lease_expires_at is not None
+        and as_utc(refund.lease_expires_at) > now
+    ):
+        raise RefundServiceError(
+            status.HTTP_409_CONFLICT,
+            "Refund is currently being processed.",
+        )
     if payment.provider_payment_id is None:
         refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
         refund.provider_error_code = "provider_payment_id_missing"
+        _clear_lease(refund)
+        refund.next_attempt_at = None
         _commit_or_unavailable(db)
         return RefundOperationResult(refund, status.HTTP_202_ACCEPTED)
+
+    lease_token = uuid4()
+    refund.lease_token = lease_token
+    refund.lease_expires_at = now + timedelta(seconds=resolved_settings.worker_lease_seconds)
+    refund.attempt_count += 1
+    refund.last_attempt_at = now
 
     payment_id = payment.provider_payment_id
     amount = refund.amount
     idempotency_key = refund.provider_idempotency_key
-    db.commit()
+    _commit_or_unavailable(db)
     return _send_refund_request(
         db,
         razorpay,
@@ -454,4 +678,174 @@ def retry_pending_refund(
         payment_id=payment_id,
         amount=amount,
         idempotency_key=idempotency_key,
+        lease_token=lease_token,
+        settings=resolved_settings,
+        now=now,
     )
+
+
+def claim_due_refund(
+    db: Session,
+    refund_id: UUID,
+    settings: Settings,
+    *,
+    now: datetime,
+) -> ClaimedRefundJob | None:
+    current_time = as_utc(now)
+
+    def _attempt() -> ClaimedRefundJob | None:
+        scope = _lock_refund_scope(db, refund_id, skip_locked=True)
+        if scope is None:
+            return None
+        order, payment, refund = scope
+        if refund.status != RefundStatus.PENDING.value:
+            return None
+        if (
+            refund.next_attempt_at is not None
+            and as_utc(refund.next_attempt_at) > current_time
+        ):
+            return None
+        if (
+            refund.lease_token is not None
+            and refund.lease_expires_at is not None
+            and as_utc(refund.lease_expires_at) > current_time
+        ):
+            return None
+
+        if refund.attempt_count >= settings.refund_retry_max_attempts:
+            refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
+            refund.provider_error_code = "refund_max_attempts_exceeded"
+            _clear_lease(refund)
+            refund.next_attempt_at = None
+            db.commit()
+            return None
+
+        amount_paise = amount_to_paise(refund.amount)
+        if (
+            order.order_status
+            not in {OrderStatus.REJECTED.value, OrderStatus.CANCELLED.value}
+            or order.payment_status != PaymentStatus.SUCCESS.value
+            or payment.status != PaymentStatus.SUCCESS.value
+            or payment.provider != "razorpay"
+            or payment.provider_payment_id is None
+            or payment.provider_order_id is None
+            or payment.provider_amount != payment.amount
+            or payment.currency != "INR"
+            or payment.provider_currency != "INR"
+            or refund.currency != "INR"
+            or refund.amount != payment.amount
+            or amount_paise is None
+            or amount_paise < 100
+        ):
+            refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
+            refund.provider_error_code = "refund_state_mismatch"
+            _clear_lease(refund)
+            refund.next_attempt_at = None
+            db.commit()
+            return None
+
+        commission = db.scalar(
+            select(CommissionLedger)
+            .where(
+                CommissionLedger.payment_id == payment.id,
+                CommissionLedger.order_id == order.id,
+                CommissionLedger.entry_type == "commission",
+            )
+            .with_for_update()
+        )
+        if (
+            commission is None
+            or commission.restaurant_id != order.restaurant_id
+            or commission.amount != order.commission_amount
+        ):
+            refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
+            refund.provider_error_code = "commission_entry_mismatch"
+            _clear_lease(refund)
+            refund.next_attempt_at = None
+            db.commit()
+            return None
+
+        lease_token = uuid4()
+        refund.lease_token = lease_token
+        refund.lease_expires_at = current_time + timedelta(
+            seconds=settings.worker_lease_seconds
+        )
+        refund.attempt_count += 1
+        refund.last_attempt_at = current_time
+        db.commit()
+        return ClaimedRefundJob(
+            refund_id=refund.id,
+            provider_payment_id=payment.provider_payment_id,
+            amount=refund.amount,
+            provider_idempotency_key=refund.provider_idempotency_key,
+            lease_token=lease_token,
+        )
+
+    return run_with_concurrency_retry(db, _attempt)
+
+
+def process_due_refunds(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    razorpay_factory: Callable[[], RazorpayClient],
+    *,
+    now: datetime | None = None,
+) -> int:
+    current_time = as_utc(now or datetime.now(timezone.utc))
+    with session_factory() as db:
+        candidate_ids = list(
+            db.scalars(
+                select(Refund.id)
+                .where(
+                    Refund.status == RefundStatus.PENDING.value,
+                    or_(
+                        Refund.next_attempt_at.is_(None),
+                        Refund.next_attempt_at <= current_time,
+                    ),
+                    or_(
+                        Refund.lease_expires_at.is_(None),
+                        Refund.lease_expires_at <= current_time,
+                    ),
+                )
+                .order_by(
+                    Refund.next_attempt_at.asc().nullsfirst(),
+                    Refund.id,
+                )
+                .limit(settings.worker_batch_size)
+            ).all()
+        )
+
+    processed_count = 0
+    if not candidate_ids:
+        return 0
+
+    client = razorpay_factory()
+    try:
+        for refund_id in candidate_ids:
+            try:
+                with session_factory() as db:
+                    job = claim_due_refund(db, refund_id, settings, now=current_time)
+                if job is None:
+                    continue
+
+                with session_factory() as db:
+                    _send_refund_request(
+                        db,
+                        client,
+                        refund_id=job.refund_id,
+                        payment_id=job.provider_payment_id,
+                        amount=job.amount,
+                        idempotency_key=job.provider_idempotency_key,
+                        lease_token=job.lease_token,
+                        settings=settings,
+                        now=current_time,
+                    )
+                processed_count += 1
+            except Exception as error:
+                logger.warning(
+                    "Refund worker failed while processing due refund",
+                    extra={"refund_id": str(refund_id), "error_type": type(error).__name__},
+                )
+    finally:
+        client.close()
+    return processed_count

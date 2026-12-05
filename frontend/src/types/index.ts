@@ -197,8 +197,14 @@ export type OrderItemSnapshot = {
   line_total: string
 }
 
+export type RefundSource =
+  | 'restaurant_rejection'
+  | 'auto_cancel_timeout'
+  | 'admin_manual'
+
 export type CustomerOrderRefund = {
   status: string
+  source?: RefundSource | null
   amount: string
   currency: string
   reason: string
@@ -224,6 +230,9 @@ export type CustomerOrder = {
   special_instructions: string | null
   created_at: string
   updated_at: string
+  paid_at?: string | null
+  acceptance_deadline_at?: string | null
+  cancellation_reason?: string | null
   items: OrderItemSnapshot[]
   refund?: CustomerOrderRefund | null
   pickup_code?: string | null
@@ -263,6 +272,9 @@ export type RestaurantOrder = {
   special_instructions: string | null
   created_at: string
   updated_at: string
+  paid_at?: string | null
+  acceptance_deadline_at?: string | null
+  cancellation_reason?: string | null
   pickup_expires_at: string | null
   pickup_redeemed_at: string | null
   pickup_locked_until: string | null

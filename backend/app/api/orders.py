@@ -36,6 +36,7 @@ from app.models import (
     Restaurant,
     RestaurantStatus,
 )
+from app.services.order_deadlines import acceptance_deadline
 from app.services.pickup_verification import (
     PickupCodeCryptoError,
     as_utc,
@@ -106,6 +107,7 @@ class OrderRestaurantResponse(BaseModel):
 
 class OrderRefundResponse(BaseModel):
     status: str
+    source: Optional[str] = None
     amount: Decimal
     currency: str
     reason: str
@@ -128,6 +130,9 @@ class OrderResponse(BaseModel):
     special_instructions: Optional[str]
     created_at: datetime
     updated_at: datetime
+    paid_at: Optional[datetime] = None
+    acceptance_deadline_at: Optional[datetime] = None
+    cancellation_reason: Optional[str] = None
     items: list[OrderItemSnapshotResponse]
     refund: Optional[OrderRefundResponse]
     pickup_code: Optional[str] = None
@@ -304,6 +309,9 @@ def _order_response(order: Order, settings: Settings) -> OrderResponse:
         special_instructions=order.special_instructions,
         created_at=order.created_at,
         updated_at=order.updated_at,
+        paid_at=order.paid_at,
+        acceptance_deadline_at=acceptance_deadline(order, settings),
+        cancellation_reason=order.cancellation_reason,
         items=[
             OrderItemSnapshotResponse(
                 menu_item_id=item.menu_item_id,
@@ -323,6 +331,7 @@ def _order_response(order: Order, settings: Settings) -> OrderResponse:
         refund=(
             OrderRefundResponse(
                 status=refund.status,
+                source=refund.source,
                 amount=refund.amount,
                 currency=refund.currency,
                 reason=refund.reason,

@@ -5117,6 +5117,7 @@ def test_admin_refund_is_full_amount_persisted_and_customer_safe(
     assert customer_order.status_code == 200
     assert customer_order.json()["refund"] == {
         "status": "pending",
+        "source": "admin_manual",
         "amount": "10.00",
         "currency": "INR",
         "reason": "Restaurant rejected the order",
@@ -5774,6 +5775,9 @@ def test_restaurant_members_can_view_paid_order_safely(
         "special_instructions",
         "created_at",
         "updated_at",
+        "paid_at",
+        "acceptance_deadline_at",
+        "cancellation_reason",
         "pickup_expires_at",
         "pickup_redeemed_at",
         "pickup_locked_until",
@@ -6048,6 +6052,9 @@ def test_restaurant_members_can_mark_eligible_orders_ready(
         "special_instructions",
         "created_at",
         "updated_at",
+        "paid_at",
+        "acceptance_deadline_at",
+        "cancellation_reason",
         "pickup_expires_at",
         "pickup_redeemed_at",
         "pickup_locked_until",

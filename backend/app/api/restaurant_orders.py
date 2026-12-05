@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -29,6 +29,7 @@ from app.models import (
     RestaurantStatus,
 )
 from app.services.db_concurrency import run_with_concurrency_retry
+from app.services.order_deadlines import acceptance_deadline
 from app.services.pickup_verification import (
     PickupCodeCryptoError,
     as_utc,
@@ -70,6 +71,9 @@ class RestaurantOrderResponse(BaseModel):
     special_instructions: Optional[str]
     created_at: datetime
     updated_at: datetime
+    paid_at: Optional[datetime] = None
+    acceptance_deadline_at: Optional[datetime] = None
+    cancellation_reason: Optional[str] = None
     pickup_expires_at: Optional[datetime] = None
     pickup_redeemed_at: Optional[datetime] = None
     pickup_locked_until: Optional[datetime] = None
@@ -116,6 +120,21 @@ _verified_successful_payment = (
     .exists()
 )
 
+_verified_refunded_payment = (
+    select(Payment.id)
+    .where(
+        Payment.order_id == Order.id,
+        Payment.provider == "razorpay",
+        Payment.status == PaymentStatus.REFUNDED.value,
+        Payment.provider_order_id.is_not(None),
+        Payment.provider_payment_id.is_not(None),
+        Payment.provider_amount == Payment.amount,
+        Payment.provider_currency == "INR",
+        Payment.currency == "INR",
+    )
+    .exists()
+)
+
 
 def _paid_order_statement(restaurant_id: UUID):
     return (
@@ -128,8 +147,17 @@ def _paid_order_statement(restaurant_id: UUID):
         .where(
             Order.restaurant_id == restaurant_id,
             Restaurant.status == RestaurantStatus.APPROVED.value,
-            Order.payment_status == PaymentStatus.SUCCESS.value,
-            _verified_successful_payment,
+            or_(
+                and_(
+                    Order.payment_status == PaymentStatus.SUCCESS.value,
+                    _verified_successful_payment,
+                ),
+                and_(
+                    Order.order_status == OrderStatus.CANCELLED.value,
+                    Order.payment_status == PaymentStatus.REFUNDED.value,
+                    _verified_refunded_payment,
+                ),
+            ),
         )
     )
 
@@ -139,8 +167,12 @@ def _set_no_store_headers(response: Response) -> None:
     response.headers["Pragma"] = "no-cache"
 
 
-def _order_response(order: Order) -> RestaurantOrderResponse:
+def _order_response(
+    order: Order,
+    settings: Settings | None = None,
+) -> RestaurantOrderResponse:
     verification = order.pickup_verification
+    resolved_settings = settings or get_settings()
     return RestaurantOrderResponse(
         id=order.id,
         order_number=order.order_number,
@@ -153,6 +185,9 @@ def _order_response(order: Order) -> RestaurantOrderResponse:
         special_instructions=order.special_instructions,
         created_at=order.created_at,
         updated_at=order.updated_at,
+        paid_at=order.paid_at,
+        acceptance_deadline_at=acceptance_deadline(order, resolved_settings),
+        cancellation_reason=order.cancellation_reason,
         pickup_expires_at=(
             verification.expires_at if verification is not None else None
         ),
@@ -283,6 +318,15 @@ def _transition_order(
                 detail="This order is not eligible for restaurant operations.",
             )
 
+        if new_status == OrderStatus.ACCEPTED:
+            resolved_settings = settings or get_settings()
+            deadline = acceptance_deadline(order, resolved_settings)
+            if deadline is not None and datetime.now(timezone.utc) >= deadline:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="This order acceptance window has expired and can no longer be accepted.",
+                )
+
         if new_status == OrderStatus.READY_FOR_PICKUP:
             if settings is None:
                 raise RuntimeError("Settings are required to generate a pickup code.")
@@ -354,7 +398,7 @@ def _transition_order(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The order status is temporarily unavailable.",
         )
-    return _order_response(order)
+    return _order_response(order, settings)
 
 
 def _raise_refund_service_error(error: RefundServiceError) -> NoReturn:
@@ -373,6 +417,7 @@ def list_restaurant_orders(
     order_status: Optional[OrderStatus] = Query(default=None),
     _membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> list[RestaurantOrderResponse]:
     _set_no_store_headers(response)
     statement = _paid_order_statement(restaurant_id)
@@ -386,7 +431,7 @@ def list_restaurant_orders(
         .limit(limit)
         .offset(offset)
     ).all()
-    return [_order_response(order) for order in orders]
+    return [_order_response(order, settings) for order in orders]
 
 
 @router.get("/{order_id}", response_model=RestaurantOrderResponse)
@@ -396,6 +441,7 @@ def get_restaurant_order(
     response: Response,
     _membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> RestaurantOrderResponse:
     _set_no_store_headers(response)
     order = db.scalar(
@@ -406,7 +452,7 @@ def get_restaurant_order(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Order not found.",
         )
-    return _order_response(order)
+    return _order_response(order, settings)
 
 
 @router.post("/{order_id}/accept", response_model=RestaurantOrderResponse)
@@ -416,6 +462,7 @@ def accept_restaurant_order(
     response: Response,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> RestaurantOrderResponse:
     _set_no_store_headers(response)
     return _transition_order(
@@ -425,6 +472,7 @@ def accept_restaurant_order(
         membership=membership,
         old_status=OrderStatus.PENDING_ACCEPTANCE,
         new_status=OrderStatus.ACCEPTED,
+        settings=settings,
     )
 
 
@@ -753,7 +801,7 @@ def reissue_restaurant_order_pickup_code(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The order status is temporarily unavailable.",
         )
-    return _order_response(order)
+    return _order_response(order, settings)
 
 
 @router.post(

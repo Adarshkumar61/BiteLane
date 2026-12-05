@@ -47,6 +47,7 @@ from app.models import (
     PickupVerificationEvent,
     Profile,
     Refund,
+    RefundSource,
     RefundStatus,
     RazorpayWebhookEvent,
     RazorpayWebhookOutcome,
@@ -56,12 +57,17 @@ from app.models import (
     RestaurantStatus,
     OrderStatusHistory,
 )
+from app.services.auto_cancel import (
+    cancel_overdue_order_by_id,
+    process_due_order_cancellations,
+)
 from app.services.pickup_verification import create_pickup_verification, decrypt_pickup_code
 from app.services.rate_limit import (
     pickup_reissue_rate_limiter,
     pickup_verify_rate_limiter,
 )
 from app.services.razorpay_client import RazorpayClient
+from app.services.refunds import claim_due_refund, process_due_refunds
 
 _DATABASE_NAME = "bitelane_test"
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -1509,3 +1515,322 @@ def test_concurrent_failed_pickup_attempts_cannot_exceed_limit(
         )
         assert completed.status_code == 200
         assert completed.json()["order_status"] == OrderStatus.COMPLETED.value
+
+
+@pytest.mark.parametrize(
+    "offset_seconds",
+    [299, 300, 305],
+    ids=["before-deadline", "at-deadline", "after-deadline"],
+)
+def test_concurrent_acceptance_vs_auto_cancellation_across_deadline_boundary(
+    postgres_database: PostgreSQLDatabase,
+    offset_seconds: int,
+) -> None:
+    seeded = _seed_refund_order(postgres_database)
+    now = datetime.now(timezone.utc)
+    settings = Settings(_env_file=None, order_acceptance_timeout_seconds=300)
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        assert order is not None
+        order.paid_at = now - timedelta(seconds=offset_seconds)
+        session.commit()
+
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        lambda _r: httpx.Response(502),
+    )
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[restaurant_orders_api.get_settings] = lambda: settings
+
+    barrier = Barrier(2)
+    outcomes: list[object] = []
+
+    def accept_worker() -> None:
+        with TestClient(app) as client:
+            barrier.wait(timeout=20)
+            resp = client.post(
+                f"/restaurants/{seeded.restaurant_id}/orders/{seeded.order_id}/accept"
+            )
+            outcomes.append(("accept", resp.status_code))
+
+    def cancel_worker() -> None:
+        with postgres_database.session_factory() as session:
+            barrier.wait(timeout=20)
+            result = cancel_overdue_order_by_id(
+                session, seeded.order_id, settings, now=datetime.now(timezone.utc)
+            )
+            outcomes.append(("cancel", result))
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        f1 = executor.submit(accept_worker)
+        f2 = executor.submit(cancel_worker)
+        f1.result(timeout=30)
+        f2.result(timeout=30)
+
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        history = session.scalars(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == seeded.order_id
+            )
+        ).all()
+        refunds = session.scalars(
+            select(Refund).where(Refund.order_id == seeded.order_id)
+        ).all()
+        assert order is not None
+        assert len(history) == 1
+        assert order.order_status in {
+            OrderStatus.ACCEPTED.value,
+            OrderStatus.CANCELLED.value,
+        }
+        if order.order_status == OrderStatus.ACCEPTED.value:
+            assert refunds == []
+        else:
+            assert len(refunds) == 1
+            assert refunds[0].source == RefundSource.AUTO_CANCEL_TIMEOUT.value
+
+
+def test_two_workers_claim_overdue_orders_and_due_refunds_exactly_once(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        razorpay_key_id=_TEST_KEY_ID,
+        razorpay_key_secret=_TEST_KEY_SECRET,
+        order_acceptance_timeout_seconds=300,
+        worker_batch_size=10,
+    )
+    seeded_orders = [_seed_refund_order(postgres_database) for _ in range(4)]
+    overdue_time = datetime.now(timezone.utc) - timedelta(minutes=10)
+    with postgres_database.session_factory() as session:
+        for item in seeded_orders:
+            order = session.get(Order, item.order_id)
+            assert order is not None
+            order.paid_at = overdue_time
+        session.commit()
+
+    cancel_barrier = Barrier(2)
+
+    def run_cancel_worker():
+        cancel_barrier.wait(timeout=20)
+        return process_due_order_cancellations(
+            postgres_database.session_factory,
+            settings,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        f1 = executor.submit(run_cancel_worker)
+        f2 = executor.submit(run_cancel_worker)
+        s1 = f1.result(timeout=30)
+        s2 = f2.result(timeout=30)
+
+    assert s1.cancelled_count + s2.cancelled_count == 4
+    with postgres_database.session_factory() as session:
+        refunds = session.scalars(select(Refund)).all()
+        assert len(refunds) == 4
+        refund_ids = [r.id for r in refunds]
+
+    # Now two refund workers race to claim the same pending refunds concurrently.
+    seen_keys: list[str] = []
+    seen_lock = Lock()
+
+    def refund_handler(request: httpx.Request) -> httpx.Response:
+        with seen_lock:
+            seen_keys.append(request.headers["X-Refund-Idempotency"])
+        return httpx.Response(
+            200,
+            json={
+                "id": f"rfnd_{uuid4().hex[:14]}",
+                "payment_id": request.url.path.split("/")[-2],
+                "amount": 1000,
+                "currency": "INR",
+                "status": "processed",
+            },
+        )
+
+    refund_barrier = Barrier(2)
+
+    def run_refund_worker() -> int:
+        refund_barrier.wait(timeout=20)
+        return process_due_refunds(
+            postgres_database.session_factory,
+            settings,
+            lambda: RazorpayClient(
+                _TEST_KEY_ID,
+                _TEST_KEY_SECRET,
+                transport=httpx.MockTransport(refund_handler),
+            ),
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        r1 = executor.submit(run_refund_worker)
+        r2 = executor.submit(run_refund_worker)
+        total_processed = r1.result(timeout=30) + r2.result(timeout=30)
+
+    assert total_processed == 4
+    assert len(seen_keys) == 4
+    assert len(set(seen_keys)) == 4
+    with postgres_database.session_factory() as session:
+        all_refunds = session.scalars(select(Refund).where(Refund.id.in_(refund_ids))).all()
+        assert all(r.status == RefundStatus.PROCESSED.value for r in all_refunds)
+        reversals = session.scalars(
+            select(CommissionLedger).where(
+                CommissionLedger.entry_type == "commission_reversal"
+            )
+        ).all()
+        assert len(reversals) == 4
+
+
+def test_concurrent_refund_webhook_vs_worker_finalize_preserves_single_reversal(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_refund_order(postgres_database)
+    settings = Settings(
+        _env_file=None,
+        razorpay_key_id=_TEST_KEY_ID,
+        razorpay_key_secret=_TEST_KEY_SECRET,
+        razorpay_webhook_secret=_TEST_WEBHOOK_SECRET,
+        order_acceptance_timeout_seconds=300,
+    )
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        assert order is not None
+        order.paid_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+        session.commit()
+    assert (
+        process_due_order_cancellations(
+            postgres_database.session_factory, settings
+        ).cancelled_count
+        == 1
+    )
+
+    refund_id_str = f"rfnd_{uuid4().hex[:14]}"
+    provider_started = Event()
+    allow_worker_finish = Event()
+
+    def slow_provider(request: httpx.Request) -> httpx.Response:
+        provider_started.set()
+        assert allow_worker_finish.wait(timeout=20)
+        return httpx.Response(
+            200,
+            json={
+                "id": refund_id_str,
+                "payment_id": seeded.provider_payment_id,
+                "amount": 1000,
+                "currency": "INR",
+                "status": "processed",
+            },
+        )
+
+    app = _create_refund_app(postgres_database, seeded, lambda _r: httpx.Response(500))
+    app.dependency_overrides[webhooks_api.get_settings] = lambda: settings
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        worker_future = executor.submit(
+            lambda: process_due_refunds(
+                postgres_database.session_factory,
+                settings,
+                lambda: RazorpayClient(
+                    _TEST_KEY_ID,
+                    _TEST_KEY_SECRET,
+                    transport=httpx.MockTransport(slow_provider),
+                ),
+            )
+        )
+        assert provider_started.wait(timeout=20)
+        with TestClient(app) as client:
+            wh1 = _post_webhook(
+                client,
+                json.dumps(
+                    {
+                        "entity": "event",
+                        "event": "refund.processed",
+                        "payload": {
+                            "refund": {
+                                "entity": {
+                                    "id": refund_id_str,
+                                    "payment_id": seeded.provider_payment_id,
+                                    "amount": 1000,
+                                    "currency": "INR",
+                                    "status": "processed",
+                                }
+                            }
+                        },
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8"),
+                f"evt_{uuid4().hex}",
+            )
+            assert wh1.status_code == 200
+            allow_worker_finish.set()
+            worker_future.result(timeout=30)
+
+            wh2 = _post_webhook(
+                client,
+                json.dumps(
+                    {
+                        "entity": "event",
+                        "event": "refund.processed",
+                        "payload": {
+                            "refund": {
+                                "entity": {
+                                    "id": refund_id_str,
+                                    "payment_id": seeded.provider_payment_id,
+                                    "amount": 1000,
+                                    "currency": "INR",
+                                    "status": "processed",
+                                }
+                            }
+                        },
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8"),
+                f"evt_{uuid4().hex}",
+            )
+            assert wh2.status_code == 200
+
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        payment = session.get(Payment, seeded.payment_id)
+        refund = session.scalar(select(Refund).where(Refund.order_id == seeded.order_id))
+        reversals = session.scalars(
+            select(CommissionLedger).where(
+                CommissionLedger.order_id == seeded.order_id,
+                CommissionLedger.entry_type == "commission_reversal",
+            )
+        ).all()
+        assert order is not None and payment is not None and refund is not None
+        assert order.order_status == OrderStatus.CANCELLED.value
+        assert order.payment_status == PaymentStatus.REFUNDED.value
+        assert payment.status == PaymentStatus.REFUNDED.value
+        assert refund.status == RefundStatus.PROCESSED.value
+        assert len(reversals) == 1
+
+
+def test_postgres_explain_uses_auto_cancel_and_due_refund_indexes(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    with postgres_database.session_factory() as session:
+        session.execute(text("SET LOCAL enable_seqscan = off"))
+        orders_plan = session.execute(
+            text(
+                f'EXPLAIN (FORMAT JSON) SELECT id FROM "{postgres_database.schema}".orders '
+                "WHERE order_status = 'pending_acceptance' "
+                "AND payment_status = 'success' "
+                "AND paid_at IS NOT NULL "
+                "AND paid_at <= :cutoff "
+                "ORDER BY paid_at ASC LIMIT 25"
+            ),
+            {"cutoff": datetime.now(timezone.utc)},
+        ).scalar_one()
+        assert "ix_orders_auto_cancel_due" in json.dumps(orders_plan)
+
+        refunds_plan = session.execute(
+            text(
+                f'EXPLAIN (FORMAT JSON) SELECT id FROM "{postgres_database.schema}".refunds '
+                "WHERE status = 'pending' "
+                "ORDER BY next_attempt_at ASC LIMIT 25"
+            )
+        ).scalar_one()
+        assert "ix_refunds_pending_due" in json.dumps(refunds_plan)

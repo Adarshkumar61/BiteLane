@@ -46,6 +46,14 @@ class Settings(BaseSettings):
     )
     max_request_body_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
 
+    order_acceptance_timeout_seconds: int = Field(default=300, ge=30, le=3600)
+    worker_poll_interval_seconds: float = Field(default=1.0, ge=0.2, le=30.0)
+    worker_batch_size: int = Field(default=25, ge=1, le=200)
+    worker_lease_seconds: int = Field(default=60, ge=10, le=600)
+    refund_retry_max_attempts: int = Field(default=5, ge=1, le=20)
+    refund_retry_base_delay_seconds: int = Field(default=5, ge=1, le=300)
+    refund_retry_max_delay_seconds: int = Field(default=300, ge=5, le=3600)
+
     @property
     def cors_origin_list(self) -> List[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

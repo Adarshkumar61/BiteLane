@@ -26,6 +26,14 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
+Background cancellation and refund worker (separate process):
+
+```powershell
+cd backend
+.\.venv\Scripts\Activate.ps1
+python -m app.worker
+```
+
 Health check: `http://127.0.0.1:8000/health`
 
 ## Documentation

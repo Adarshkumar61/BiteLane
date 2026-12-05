@@ -864,6 +864,8 @@ def verify_payment_attempt(
 
     payment.status = PaymentStatus.SUCCESS.value
     order.payment_status = PaymentStatus.SUCCESS.value
+    if order.paid_at is None:
+        order.paid_at = utc_now()
     db.add(
         CommissionLedger(
             order_id=order.id,

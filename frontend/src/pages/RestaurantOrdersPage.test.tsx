@@ -388,4 +388,50 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
       ),
     ).toBeInTheDocument()
   })
+
+  it('disables acceptance once deadline passes and shows non-actionable cancelled banner', async () => {
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('owner')])
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+      makeRestaurantOrder({
+        order_status: 'pending_acceptance',
+        paid_at: '2020-01-01T10:00:00.000Z',
+        acceptance_deadline_at: '2020-01-01T10:05:00.000Z',
+      }),
+    ])
+
+    renderRestaurantOrdersPage()
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /Acceptance window expired on/,
+    )
+    expect(
+      screen.getByRole('button', { name: 'Accept order' }),
+    ).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Reject & refund' }),
+    ).toBeDisabled()
+
+    cleanup()
+
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+      makeRestaurantOrder({
+        order_status: 'cancelled',
+        cancellation_reason:
+          'Order automatically cancelled because the restaurant did not accept within the time limit.',
+      }),
+    ])
+
+    renderRestaurantOrdersPage()
+
+    expect(await screen.findByText('Cancelled')).toBeInTheDocument()
+    expect(
+      screen.getByText(/Order automatically cancelled/),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Accept order' }),
+    ).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Verify & complete pickup' }),
+    ).toBeNull()
+  })
 })

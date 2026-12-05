@@ -30,6 +30,7 @@ from app.models import (
     PickupVerificationEvent,
     Profile,
     Refund,
+    RefundSource,
     RefundStatus,
     Restaurant,
 )
@@ -701,3 +702,62 @@ def test_pickup_verification_constraints_enforce_nonblank_and_nonnegative(
         with pytest.raises(IntegrityError):
             db_session.commit()
         db_session.rollback()
+
+
+def test_phase_f_refund_system_source_and_lease_constraints(
+    db_session: Session,
+) -> None:
+    user_id, _restaurant, order, payment = _create_refund_parents(db_session)
+    order_id = order.id
+    payment_id = payment.id
+    db_session.get_bind().commit()
+
+    # Non-system refunds require a human initiator.
+    db_session.add(
+        Refund(
+            payment_id=payment_id,
+            order_id=order_id,
+            amount=Decimal("10.00"),
+            reason="Missing actor",
+            source=RefundSource.RESTAURANT_REJECTION.value,
+            initiated_by=None,
+            provider_idempotency_key="blref_missing_actor",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
+
+    # Unpaired lease fields are rejected.
+    db_session.add(
+        Refund(
+            payment_id=payment_id,
+            order_id=order_id,
+            amount=Decimal("10.00"),
+            reason="Unpaired lease",
+            source=RefundSource.AUTO_CANCEL_TIMEOUT.value,
+            initiated_by=None,
+            lease_token=uuid4(),
+            lease_expires_at=None,
+            provider_idempotency_key="blref_unpaired_lease",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
+
+    # System auto-cancel refunds allow initiated_by=None cleanly.
+    system_refund = Refund(
+        payment_id=payment_id,
+        order_id=order_id,
+        amount=Decimal("10.00"),
+        reason="Auto-cancel timeout",
+        source=RefundSource.AUTO_CANCEL_TIMEOUT.value,
+        initiated_by=None,
+        provider_idempotency_key="blref_valid_system",
+        attempt_count=0,
+    )
+    db_session.add(system_refund)
+    db_session.commit()
+    assert system_refund.admin is None
+    assert system_refund.source == RefundSource.AUTO_CANCEL_TIMEOUT.value

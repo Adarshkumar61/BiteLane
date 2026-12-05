@@ -65,7 +65,7 @@ export function RestaurantOrdersPage() {
   useEffect(() => {
     const intervalId = window.setInterval(() => {
       setNowMs(Date.now())
-    }, 30_000)
+    }, 5_000)
     return () => window.clearInterval(intervalId)
   }, [])
 
@@ -192,6 +192,14 @@ export function RestaurantOrdersPage() {
     runAction({ kind: 'reject', orderId, reason: trimmed })
   }
 
+  const acceptanceDeadlineMs = activeOrder?.acceptance_deadline_at
+    ? new Date(activeOrder.acceptance_deadline_at).getTime()
+    : null
+  const isAcceptanceExpired = Boolean(
+    activeOrder?.order_status === 'pending_acceptance' &&
+      acceptanceDeadlineMs &&
+      acceptanceDeadlineMs <= nowMs,
+  )
   const isPickupDisabled = Boolean(activeOrder?.pickup_disabled_at)
   const canReissuePickupCode =
     membership?.role === 'owner' || membership?.role === 'manager'
@@ -411,9 +419,25 @@ export function RestaurantOrdersPage() {
                     <div className="mt-6 border-t border-line pt-5">
                       {activeOrder.order_status === 'pending_acceptance' ? (
                         <div className="space-y-4">
+                          {activeOrder.acceptance_deadline_at ? (
+                            isAcceptanceExpired ? (
+                              <p className="text-sm text-red-700" role="alert">
+                                Acceptance window expired on{' '}
+                                {formatTimestamp(activeOrder.acceptance_deadline_at)}
+                                . This order can no longer be accepted and will
+                                be cancelled automatically.
+                              </p>
+                            ) : (
+                              <p className="text-xs text-ink-muted">
+                                Accept by{' '}
+                                {formatTimestamp(activeOrder.acceptance_deadline_at)}{' '}
+                                to prevent automatic cancellation.
+                              </p>
+                            )
+                          ) : null}
                           <div className="flex flex-wrap gap-3">
                             <Button
-                              disabled={mutation.isPending}
+                              disabled={mutation.isPending || isAcceptanceExpired}
                               onClick={() =>
                                 runAction({ kind: 'accept', orderId: activeOrder.id })
                               }
@@ -422,7 +446,7 @@ export function RestaurantOrdersPage() {
                             </Button>
                             <Button
                               variant="ghost"
-                              disabled={mutation.isPending}
+                              disabled={mutation.isPending || isAcceptanceExpired}
                               onClick={() => {
                                 setRejectingOrderId(activeOrder.id)
                                 mutation.reset()
@@ -598,6 +622,17 @@ export function RestaurantOrdersPage() {
                             </p>
                           ) : null}
                         </form>
+                      ) : activeOrder.order_status === 'cancelled' ? (
+                        <div
+                          className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-950"
+                          role="status"
+                        >
+                          <p className="font-semibold">Cancelled</p>
+                          <p className="mt-1">
+                            {activeOrder.cancellation_reason ??
+                              'Automatically cancelled because the restaurant acceptance deadline elapsed.'}
+                          </p>
+                        </div>
                       ) : activeOrder.order_status === 'completed' ? (
                         <div
                           className="rounded-xl border border-green-300 bg-green-50 p-4 text-sm text-green-950"

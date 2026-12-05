@@ -513,6 +513,8 @@ def _process_payment_event(
     payment.provider_currency = details.currency
     payment.status = PaymentStatus.SUCCESS.value
     order.payment_status = PaymentStatus.SUCCESS.value
+    if order.paid_at is None:
+        order.paid_at = _as_utc(now)
     db.add(
         CommissionLedger(
             order_id=order.id,
@@ -659,7 +661,8 @@ def _process_refund_event(
     ):
         return RazorpayWebhookOutcome.IGNORED, "refund_already_failed"
     if (
-        order.order_status != OrderStatus.REJECTED.value
+        order.order_status
+        not in {OrderStatus.REJECTED.value, OrderStatus.CANCELLED.value}
         or payment.status
         not in {PaymentStatus.SUCCESS.value, PaymentStatus.REFUNDED.value}
         or order.payment_status
@@ -667,6 +670,9 @@ def _process_refund_event(
     ):
         refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
         refund.provider_error_code = "refund_state_mismatch"
+        refund.lease_token = None
+        refund.lease_expires_at = None
+        refund.next_attempt_at = None
         return (
             RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
             "refund_state_mismatch",
@@ -681,6 +687,9 @@ def _process_refund_event(
             return RazorpayWebhookOutcome.PROCESSED, None
         refund.status = RefundStatus.FAILED.value
         refund.provider_error_code = "provider_refund_failed"
+        refund.lease_token = None
+        refund.lease_expires_at = None
+        refund.next_attempt_at = None
         return RazorpayWebhookOutcome.PROCESSED, None
 
     completed, reason = finalize_processed_refund(
@@ -694,6 +703,9 @@ def _process_refund_event(
     if not completed:
         refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
         refund.provider_error_code = reason
+        refund.lease_token = None
+        refund.lease_expires_at = None
+        refund.next_attempt_at = None
         return (
             RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
             reason,

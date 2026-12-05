@@ -327,4 +327,77 @@ describe('CustomerOrdersPage tracking and pickup code experience', () => {
     expect(screen.getByText(/Pickup verified on/)).toBeInTheDocument()
     expect(fetchMyOrderPickupCode).not.toHaveBeenCalled()
   })
+
+  it('shows paid confirmation deadline and automatic cancellation plus refund states accurately', async () => {
+    const pendingPaidOrder = makeOrder({
+      order_status: 'pending_acceptance',
+      payment_status: 'success',
+      paid_at: '2026-12-05T10:00:00.000Z',
+      acceptance_deadline_at: '2099-12-05T10:05:00.000Z',
+    })
+    const cancelledPendingRefund = makeOrder({
+      id: 'order-2',
+      order_number: 'BL-102',
+      order_status: 'cancelled',
+      payment_status: 'success',
+      cancellation_reason:
+        'Order automatically cancelled because the restaurant did not accept within the time limit.',
+      refund: {
+        status: 'pending',
+        source: 'auto_cancel_timeout',
+        amount: '120.00',
+        currency: 'INR',
+        reason: 'Timeout cancellation refund',
+        created_at: '2026-12-05T10:05:00.000Z',
+        processed_at: null,
+      },
+    })
+    const cancelledReconciliation = makeOrder({
+      id: 'order-3',
+      order_number: 'BL-103',
+      order_status: 'cancelled',
+      payment_status: 'reconciliation_required',
+      refund: {
+        status: 'reconciliation_required',
+        source: 'auto_cancel_timeout',
+        amount: '120.00',
+        currency: 'INR',
+        reason: 'Timeout cancellation refund',
+        created_at: '2026-12-05T10:05:00.000Z',
+        processed_at: null,
+      },
+    })
+
+    vi.mocked(fetchMyOrders).mockResolvedValue([pendingPaidOrder])
+    vi.mocked(fetchOrder).mockResolvedValue(pendingPaidOrder)
+
+    renderCustomerOrdersPage()
+
+    expect(
+      await screen.findByText(/Payment confirmed · Waiting for restaurant acceptance/),
+    ).toBeInTheDocument()
+    expect(screen.getByText(/Confirm by/)).toBeInTheDocument()
+
+    cleanup()
+
+    vi.mocked(fetchMyOrders).mockResolvedValue([cancelledPendingRefund])
+    vi.mocked(fetchOrder).mockResolvedValue(cancelledPendingRefund)
+    renderCustomerOrdersPage('/orders/order-2')
+
+    expect(await screen.findByText('Order cancelled')).toBeInTheDocument()
+    expect(
+      screen.getByText(/Refund processing: ₹120\.00/),
+    ).toBeInTheDocument()
+
+    cleanup()
+
+    vi.mocked(fetchMyOrders).mockResolvedValue([cancelledReconciliation])
+    vi.mocked(fetchOrder).mockResolvedValue(cancelledReconciliation)
+    renderCustomerOrdersPage('/orders/order-3')
+
+    expect(
+      await screen.findByText(/Refund needs support review: ₹120\.00/),
+    ).toBeInTheDocument()
+    expect(screen.getByText(/Share order BL-103/)).toBeInTheDocument()
+  })
 })

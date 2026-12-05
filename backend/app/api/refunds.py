@@ -12,6 +12,7 @@ from app.db.session import get_db
 from app.models import (
     Profile,
     Refund,
+    RefundSource,
 )
 from app.services.refunds import (
     RefundServiceError,
@@ -42,6 +43,7 @@ class RefundResponse(BaseModel):
     currency: str
     status: str
     reason: str
+    source: str
     provider_status: str | None
     created_at: datetime
     processed_at: datetime | None
@@ -56,6 +58,7 @@ def _refund_response(refund: Refund) -> RefundResponse:
         currency=refund.currency,
         status=refund.status,
         reason=refund.reason,
+        source=refund.source,
         provider_status=refund.provider_status,
         created_at=refund.created_at,
         processed_at=refund.processed_at,
@@ -82,6 +85,7 @@ def create_order_refund(
             order_id=order_id,
             initiated_by=admin.id,
             reason=refund_request.reason,
+            source=RefundSource.ADMIN_MANUAL,
         )
     except RefundServiceError as error:
         raise HTTPException(

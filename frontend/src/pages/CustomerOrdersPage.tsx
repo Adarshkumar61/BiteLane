@@ -31,6 +31,13 @@ function formatTimestamp(iso: string): string {
   })
 }
 
+function formatRemainingTime(targetMs: number, nowMs: number): string {
+  const remainingSeconds = Math.max(0, Math.ceil((targetMs - nowMs) / 1000))
+  const minutes = Math.floor(remainingSeconds / 60)
+  const seconds = remainingSeconds % 60
+  return `${minutes}m ${String(seconds).padStart(2, '0')}s`
+}
+
 function formatLocationType(type: CustomerOrder['order_location_type']): string {
   if (type === 'campus') {
     return 'Campus pickup'
@@ -54,7 +61,7 @@ export function CustomerOrdersPage() {
   useEffect(() => {
     const intervalId = window.setInterval(() => {
       setNowMs(Date.now())
-    }, 30_000)
+    }, 5_000)
     return () => {
       window.clearInterval(intervalId)
       refreshAbortRef.current?.abort()
@@ -107,6 +114,12 @@ export function CustomerOrdersPage() {
     retry: false,
   })
 
+  const acceptanceDeadlineMs = activeOrder?.acceptance_deadline_at
+    ? new Date(activeOrder.acceptance_deadline_at).getTime()
+    : null
+  const isAcceptanceDeadlinePassed = Boolean(
+    acceptanceDeadlineMs && acceptanceDeadlineMs <= nowMs,
+  )
   const isCodeDisabled = Boolean(
     pickupCodeQuery.data?.disabled ?? activeOrder?.pickup_code_disabled,
   )
@@ -384,8 +397,60 @@ export function CustomerOrdersPage() {
                         : 'Your pickup has been verified and completed.'}
                     </p>
                   </div>
-                ) : activeOrder.order_status === 'pending_acceptance' ||
-                  activeOrder.order_status === 'accepted' ||
+                ) : activeOrder.order_status === 'cancelled' ? (
+                  <div
+                    className="mt-5 rounded-2xl border border-red-200 bg-red-50 p-4 text-red-950"
+                    role="status"
+                  >
+                    <p className="font-semibold">Order cancelled</p>
+                    <p className="mt-1 text-sm">
+                      {activeOrder.cancellation_reason ??
+                        'Order automatically cancelled because the restaurant did not confirm within the acceptance window.'}
+                    </p>
+                  </div>
+                ) : activeOrder.order_status === 'pending_acceptance' ? (
+                  <div className="mt-5 space-y-3">
+                    {activeOrder.payment_status === 'success' ? (
+                      <div
+                        className="rounded-2xl border border-line bg-paper p-4"
+                        role="status"
+                      >
+                        <p className="text-sm font-semibold text-ink">
+                          Payment confirmed · Waiting for restaurant acceptance
+                        </p>
+                        {activeOrder.acceptance_deadline_at ? (
+                          isAcceptanceDeadlinePassed ? (
+                            <p className="mt-1 text-xs text-ink-muted">
+                              Restaurant confirmation deadline (
+                              {formatTimestamp(activeOrder.acceptance_deadline_at)}
+                              ) has elapsed. Pending automatic cancellation and
+                              refund update.
+                            </p>
+                          ) : (
+                            <p className="mt-1 text-xs text-ink-muted">
+                              Confirm by{' '}
+                              {formatTimestamp(activeOrder.acceptance_deadline_at)}{' '}
+                              {acceptanceDeadlineMs
+                                ? `(${formatRemainingTime(acceptanceDeadlineMs, nowMs)} remaining)`
+                                : ''}
+                              . If not accepted in time, a full refund starts
+                              automatically.
+                            </p>
+                          )
+                        ) : (
+                          <p className="mt-1 text-xs text-ink-muted">
+                            Your payment is verified. Waiting for the restaurant
+                            to confirm your order.
+                          </p>
+                        )}
+                      </div>
+                    ) : null}
+                    <p className="rounded-xl border border-line bg-paper px-4 py-3 text-sm text-ink-muted">
+                      Your four-digit pickup code will appear here once the
+                      restaurant marks your order ready for pickup.
+                    </p>
+                  </div>
+                ) : activeOrder.order_status === 'accepted' ||
                   activeOrder.order_status === 'preparing' ? (
                   <p className="mt-5 rounded-xl border border-line bg-paper px-4 py-3 text-sm text-ink-muted">
                     Your four-digit pickup code will appear here once the
@@ -413,12 +478,43 @@ export function CustomerOrdersPage() {
                 </div>
 
                 {activeOrder.refund ? (
-                  <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
-                    <p className="font-semibold capitalize">
-                      Refund {activeOrder.refund.status.replaceAll('_', ' ')}:{' '}
-                      {formatRupees(activeOrder.refund.amount)}
+                  <div
+                    className={`mt-4 rounded-xl border p-4 text-sm ${
+                      activeOrder.refund.status === 'processed'
+                        ? 'border-green-300 bg-green-50 text-green-950'
+                        : activeOrder.refund.status === 'failed' ||
+                            activeOrder.refund.status === 'reconciliation_required'
+                          ? 'border-red-200 bg-red-50 text-red-950'
+                          : 'border-amber-300 bg-amber-50 text-amber-950'
+                    }`}
+                    role="status"
+                  >
+                    <p className="font-semibold">
+                      {activeOrder.refund.status === 'processed'
+                        ? `Refund completed: ${formatRupees(activeOrder.refund.amount)}`
+                        : activeOrder.refund.status === 'pending'
+                          ? `Refund processing: ${formatRupees(activeOrder.refund.amount)}`
+                          : `Refund needs support review: ${formatRupees(activeOrder.refund.amount)}`}
                     </p>
                     <p className="mt-1">{activeOrder.refund.reason}</p>
+                    {activeOrder.refund.status === 'processed' &&
+                    activeOrder.refund.processed_at ? (
+                      <p className="mt-1 text-xs">
+                        Processed on{' '}
+                        {formatTimestamp(activeOrder.refund.processed_at)}.
+                      </p>
+                    ) : activeOrder.refund.status === 'pending' ? (
+                      <p className="mt-1 text-xs">
+                        Full refund is underway and will complete once confirmed
+                        by the payment provider.
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-xs">
+                        Your payment record is safe, and our support team has
+                        flagged this refund for review. Share order{' '}
+                        {activeOrder.order_number} if you need assistance.
+                      </p>
+                    )}
                   </div>
                 ) : null}
 

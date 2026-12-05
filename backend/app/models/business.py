@@ -90,6 +90,12 @@ class RefundStatus(str, Enum):
     RECONCILIATION_REQUIRED = "reconciliation_required"
 
 
+class RefundSource(str, Enum):
+    RESTAURANT_REJECTION = "restaurant_rejection"
+    AUTO_CANCEL_TIMEOUT = "auto_cancel_timeout"
+    ADMIN_MANUAL = "admin_manual"
+
+
 class PaymentProvider(str, Enum):
     RAZORPAY = "razorpay"
 
@@ -355,6 +361,20 @@ class Order(TimestampMixin, Base):
             "payment_status",
             "created_at",
         ),
+        Index(
+            "ix_orders_auto_cancel_due",
+            "paid_at",
+            postgresql_where=text(
+                "order_status = 'pending_acceptance' "
+                "AND payment_status = 'success' "
+                "AND paid_at IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "order_status = 'pending_acceptance' "
+                "AND payment_status = 'success' "
+                "AND paid_at IS NOT NULL"
+            ),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -390,6 +410,9 @@ class Order(TimestampMixin, Base):
     order_location_type: Mapped[Optional[str]] = mapped_column(String(16))
     customer_location: Mapped[Optional[str]] = mapped_column(String(500))
     special_instructions: Mapped[Optional[str]] = mapped_column(String)
+    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    cancellation_reason: Mapped[Optional[str]] = mapped_column(String(500))
+    reconciliation_reason: Mapped[Optional[str]] = mapped_column(String(128))
 
     customer: Mapped[Profile] = relationship(
         back_populates="customer_orders",
@@ -560,6 +583,23 @@ class Refund(TimestampMixin, Base):
             "provider_error_code IS NULL OR length(provider_error_code) <= 64",
             name="ck_refunds_provider_error_code_length",
         ),
+        CheckConstraint(
+            "source IN ('restaurant_rejection', 'auto_cancel_timeout', 'admin_manual')",
+            name="ck_refunds_source",
+        ),
+        CheckConstraint(
+            "(initiated_by IS NOT NULL) OR (source = 'auto_cancel_timeout')",
+            name="ck_refunds_actor_or_system_source",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_refunds_attempt_count_nonnegative",
+        ),
+        CheckConstraint(
+            "(lease_token IS NULL AND lease_expires_at IS NULL) "
+            "OR (lease_token IS NOT NULL AND lease_expires_at IS NOT NULL)",
+            name="ck_refunds_lease_fields_paired",
+        ),
         UniqueConstraint("payment_id", name="uq_refunds_payment_id"),
         UniqueConstraint("provider_refund_id", name="uq_refunds_provider_refund_id"),
         UniqueConstraint(
@@ -568,6 +608,13 @@ class Refund(TimestampMixin, Base):
         ),
         Index("ix_refunds_order_id", "order_id"),
         Index("ix_refunds_status", "status"),
+        Index(
+            "ix_refunds_pending_due",
+            "next_attempt_at",
+            "lease_expires_at",
+            postgresql_where=text("status = 'pending'"),
+            sqlite_where=text("status = 'pending'"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -603,24 +650,40 @@ class Refund(TimestampMixin, Base):
         default=RefundStatus.PENDING.value,
         server_default=RefundStatus.PENDING.value,
     )
+    source: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=RefundSource.RESTAURANT_REJECTION.value,
+        server_default=RefundSource.RESTAURANT_REJECTION.value,
+    )
     reason: Mapped[str] = mapped_column(String(500), nullable=False)
-    initiated_by: Mapped[UUID] = mapped_column(
+    initiated_by: Mapped[Optional[UUID]] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey(
             "profiles.id",
             name="fk_refunds_initiated_by_profiles",
             ondelete="RESTRICT",
         ),
-        nullable=False,
+        nullable=True,
     )
     provider_idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
     provider_status: Mapped[Optional[str]] = mapped_column(String(32))
     provider_error_code: Mapped[Optional[str]] = mapped_column(String(64))
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    last_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    lease_token: Mapped[Optional[UUID]] = mapped_column(Uuid(as_uuid=True))
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     processed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
     order: Mapped[Order] = relationship(back_populates="refunds")
     payment: Mapped[Payment] = relationship(back_populates="refund")
-    admin: Mapped[Profile] = relationship()
+    admin: Mapped[Optional[Profile]] = relationship()
 
 
 class RazorpayWebhookEvent(Base):
