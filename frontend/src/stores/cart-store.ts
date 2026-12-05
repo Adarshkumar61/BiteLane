@@ -26,7 +26,23 @@ export type CheckoutProgress = {
   paymentId: string | null
 }
 
-type AddItemResult = 'added' | 'different-restaurant' | 'quantity-limit'
+type AddItemResult =
+  | 'added'
+  | 'different-restaurant'
+  | 'quantity-limit'
+  | 'checkout-locked'
+
+export function isCheckoutCartLocked(
+  checkout: Pick<CheckoutProgress, 'orderId' | 'orderIdempotencyKey'>,
+  itemCount?: number,
+): boolean {
+  const hasOrderStarted = Boolean(
+    checkout.orderId || checkout.orderIdempotencyKey,
+  )
+  return itemCount === undefined
+    ? hasOrderStarted
+    : itemCount > 0 && hasOrderStarted
+}
 
 type CartStore = CartData & {
   addItem: (restaurantSlug: string, menuItemId: string) => AddItemResult
@@ -63,6 +79,9 @@ export const useCartStore = create<CartStore>()(
       checkout: emptyCheckoutProgress(),
       addItem: (restaurantSlug, menuItemId) => {
         const current = get()
+        if (isCheckoutCartLocked(current.checkout, current.items.length)) {
+          return 'checkout-locked'
+        }
         if (
           current.restaurantSlug !== null &&
           current.restaurantSlug !== restaurantSlug
@@ -91,6 +110,10 @@ export const useCartStore = create<CartStore>()(
         return 'added'
       },
       replaceCartWithItem: (restaurantSlug, menuItemId) => {
+        const current = get()
+        if (isCheckoutCartLocked(current.checkout, current.items.length)) {
+          return
+        }
         set({
           restaurantSlug,
           items: [{ menuItemId, quantity: 1 }],
@@ -105,15 +128,23 @@ export const useCartStore = create<CartStore>()(
         ) {
           return
         }
-        set((state) => ({
-          checkout: emptyCheckoutProgress(),
-          items: state.items.map((item) =>
-            item.menuItemId === menuItemId ? { ...item, quantity } : item,
-          ),
-        }))
+        set((state) => {
+          if (isCheckoutCartLocked(state.checkout, state.items.length)) {
+            return state
+          }
+          return {
+            checkout: emptyCheckoutProgress(),
+            items: state.items.map((item) =>
+              item.menuItemId === menuItemId ? { ...item, quantity } : item,
+            ),
+          }
+        })
       },
       removeItem: (menuItemId) => {
         set((state) => {
+          if (isCheckoutCartLocked(state.checkout, state.items.length)) {
+            return state
+          }
           const items = state.items.filter(
             (item) => item.menuItemId !== menuItemId,
           )
@@ -125,10 +156,15 @@ export const useCartStore = create<CartStore>()(
         })
       },
       clearCart: () =>
-        set({
-          restaurantSlug: null,
-          items: [],
-          checkout: emptyCheckoutProgress(),
+        set((state) => {
+          if (isCheckoutCartLocked(state.checkout, state.items.length)) {
+            return state
+          }
+          return {
+            restaurantSlug: null,
+            items: [],
+            checkout: emptyCheckoutProgress(),
+          }
         }),
       clearPurchasedCart: () =>
         set({

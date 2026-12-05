@@ -22,7 +22,7 @@ import {
   type RazorpayPaymentFailure,
 } from '@/lib/razorpay-checkout'
 import { amountToPaise, formatPaise, formatRupees } from '@/lib/money'
-import { useCartStore } from '@/stores/cart-store'
+import { isCheckoutCartLocked, useCartStore } from '@/stores/cart-store'
 import type {
   CheckoutVerification,
   OrderLocationType,
@@ -276,9 +276,8 @@ export function CartPage() {
       trimmedLocation.length > 0 &&
       trimmedLocation.length <= MAX_CUSTOMER_LOCATION_LENGTH,
   )
-  const locationLocked = Boolean(
-    checkout.orderId || checkout.orderIdempotencyKey,
-  )
+  const cartLocked = isCheckoutCartLocked(checkout, items.length)
+  const locationLocked = cartLocked
 
   function selectLocationType(nextType: OrderLocationType): void {
     if (locationLocked) {
@@ -499,7 +498,15 @@ export function CartPage() {
             </h1>
           </div>
           {items.length > 0 ? (
-            <Button variant="ghost" disabled={checkoutBusy} onClick={clearCart}>
+            <Button
+              variant="ghost"
+              disabled={checkoutBusy || cartLocked}
+              onClick={() => {
+                if (!checkoutBusy && !cartLocked) {
+                  clearCart()
+                }
+              }}
+            >
               Clear cart
             </Button>
           ) : null}
@@ -568,6 +575,14 @@ export function CartPage() {
               <p className="mb-4 text-sm text-ink-muted">
                 Restaurant: {menuQuery.data?.restaurant.name ?? restaurantSlug}
               </p>
+              {cartLocked ? (
+                <p
+                  className="mb-4 rounded-xl border border-line bg-card px-4 py-3 text-sm text-ink-muted"
+                  role="status"
+                >
+                  Cart items are locked while an order request or payment is in progress.
+                </p>
+              ) : null}
               <ul className="divide-y divide-line rounded-2xl border border-line bg-card">
                 {cartItems.map((cartItem) => (
                   <li
@@ -598,13 +613,15 @@ export function CartPage() {
                         aria-label={`Decrease quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
                         variant="ghost"
                         className="h-9 w-9 px-0 py-0"
-                        disabled={checkoutBusy || cartItem.quantity <= 1}
-                        onClick={() =>
-                          setQuantity(
-                            cartItem.menuItemId,
-                            cartItem.quantity - 1,
-                          )
-                        }
+                        disabled={checkoutBusy || cartLocked || cartItem.quantity <= 1}
+                        onClick={() => {
+                          if (!checkoutBusy && !cartLocked) {
+                            setQuantity(
+                              cartItem.menuItemId,
+                              cartItem.quantity - 1,
+                            )
+                          }
+                        }}
                       >
                         −
                       </Button>
@@ -615,13 +632,15 @@ export function CartPage() {
                         aria-label={`Increase quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
                         variant="ghost"
                         className="h-9 w-9 px-0 py-0"
-                        disabled={checkoutBusy || cartItem.quantity >= 99}
-                        onClick={() =>
-                          setQuantity(
-                            cartItem.menuItemId,
-                            cartItem.quantity + 1,
-                          )
-                        }
+                        disabled={checkoutBusy || cartLocked || cartItem.quantity >= 99}
+                        onClick={() => {
+                          if (!checkoutBusy && !cartLocked) {
+                            setQuantity(
+                              cartItem.menuItemId,
+                              cartItem.quantity + 1,
+                            )
+                          }
+                        }}
                       >
                         +
                       </Button>
@@ -639,8 +658,12 @@ export function CartPage() {
                       <Button
                         variant="ghost"
                         className="px-3 py-2"
-                        disabled={checkoutBusy}
-                        onClick={() => removeItem(cartItem.menuItemId)}
+                        disabled={checkoutBusy || cartLocked}
+                        onClick={() => {
+                          if (!checkoutBusy && !cartLocked) {
+                            removeItem(cartItem.menuItemId)
+                          }
+                        }}
                       >
                         Remove
                       </Button>

@@ -4,7 +4,36 @@ import { useCartStore } from '@/stores/cart-store'
 describe('useCartStore persistence and migration', () => {
   beforeEach(() => {
     localStorage.clear()
+    useCartStore.getState().resetCheckout()
     useCartStore.getState().clearCart()
+  })
+
+  it('locks cart mutations once order checkout starts and unlocks after clearPurchasedCart', () => {
+    const store = useCartStore.getState()
+    expect(store.addItem('campus-cafe', 'item-1')).toBe('added')
+    store.setQuantity('item-1', 2)
+    expect(useCartStore.getState().items).toEqual([{ menuItemId: 'item-1', quantity: 2 }])
+
+    store.setCheckoutProgress({
+      ownerId: 'user-1',
+      orderIdempotencyKey: 'order-key-1',
+      orderId: 'order-1',
+    })
+
+    expect(useCartStore.getState().addItem('campus-cafe', 'item-2')).toBe('checkout-locked')
+    useCartStore.getState().replaceCartWithItem('other-cafe', 'item-3')
+    useCartStore.getState().setQuantity('item-1', 5)
+    useCartStore.getState().removeItem('item-1')
+    useCartStore.getState().clearCart()
+
+    expect(useCartStore.getState().items).toEqual([{ menuItemId: 'item-1', quantity: 2 }])
+    expect(useCartStore.getState().checkout.orderId).toBe('order-1')
+    expect(useCartStore.getState().checkout.orderIdempotencyKey).toBe('order-key-1')
+
+    useCartStore.getState().clearPurchasedCart()
+    expect(useCartStore.getState().items).toEqual([])
+    expect(useCartStore.getState().addItem('other-cafe', 'item-3')).toBe('added')
+    expect(useCartStore.getState().checkout.orderId).toBeNull()
   })
 
   it('migrates persisted v2 cart checkout without losing items or checkout progress', async () => {

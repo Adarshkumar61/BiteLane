@@ -28,7 +28,9 @@ export function PublicRestaurantPage() {
   function addMenuItem(item: PublicMenuItem) {
     setCartMessage(null)
     const result = addItem(slug, item.id)
-    if (result === 'different-restaurant') {
+    if (result === 'checkout-locked') {
+      setCartMessage('Finish your current checkout in your cart before modifying items.')
+    } else if (result === 'different-restaurant') {
       setPendingReplacement(item)
     } else if (result === 'quantity-limit') {
       setCartMessage('The maximum quantity for an item is 99.')
