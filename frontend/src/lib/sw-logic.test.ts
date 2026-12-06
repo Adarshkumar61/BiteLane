@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { parsePushPayload, sanitizeNotificationPath } from '@/lib/sw-logic'
+import { isSameOriginUrl, parsePushPayload, sanitizeNotificationPath } from '@/lib/sw-logic'
 
 const ORIGIN = 'https://bitelane.app'
+
+describe('isSameOriginUrl', () => {
+  it('matches exact origin and rejects prefix-spoofed origins', () => {
+    expect(isSameOriginUrl('https://bitelane.app/orders/123', ORIGIN)).toBe(true)
+    expect(isSameOriginUrl('https://bitelane.app.evil.com/orders', ORIGIN)).toBe(false)
+    expect(isSameOriginUrl('http://bitelane.app/orders', ORIGIN)).toBe(false)
+    expect(isSameOriginUrl('not-a-valid-url', ORIGIN)).toBe(false)
+  })
+})
 
 describe('sanitizeNotificationPath', () => {
   it('accepts safe internal order and restaurant paths', () => {

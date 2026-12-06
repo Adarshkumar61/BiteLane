@@ -155,4 +155,102 @@ describe('PushNotificationSettings', () => {
       await screen.findByText(/Add to Home Screen/i),
     ).toBeInTheDocument()
   })
+
+  it('unsubscribes and re-subscribes when existing subscription VAPID key does not match server key', async () => {
+    const staleKey = new Uint8Array([4, ...Array(64).fill(9)]).buffer
+    const freshKey = new Uint8Array([4, ...Array(64).fill(1)]).buffer
+    const auth = new Uint8Array(Array(16).fill(2)).buffer
+    const staleUnsubscribe = vi.fn(async () => true)
+    const staleSub = {
+      endpoint: 'https://fcm.googleapis.com/fcm/send/old-device',
+      options: { applicationServerKey: staleKey },
+      getKey: (name: 'p256dh' | 'auth') => (name === 'p256dh' ? staleKey : auth),
+      unsubscribe: staleUnsubscribe,
+    }
+    const freshSub = {
+      endpoint: 'https://fcm.googleapis.com/fcm/send/rotated-device',
+      options: { applicationServerKey: freshKey },
+      getKey: (name: 'p256dh' | 'auth') => (name === 'p256dh' ? freshKey : auth),
+      unsubscribe: vi.fn(async () => true),
+    }
+
+    let currentSub: typeof staleSub | typeof freshSub = staleSub
+    const pushManager = {
+      getSubscription: vi.fn(async () => currentSub),
+      subscribe: vi.fn(async () => {
+        currentSub = freshSub
+        return freshSub
+      }),
+    }
+
+    vi.stubGlobal('PushManager', function PushManager() {})
+    vi.stubGlobal('Notification', {
+      permission: 'granted',
+      requestPermission: vi.fn(async () => 'granted' as NotificationPermission),
+    })
+    Object.defineProperty(window.navigator, 'serviceWorker', {
+      configurable: true,
+      value: {
+        getRegistration: vi.fn(async () => ({ pushManager })),
+        ready: Promise.resolve({ pushManager }),
+      },
+    })
+
+    renderPushSettings('customer')
+
+    const turnOffButton = await screen.findByRole('button', {
+      name: 'Turn off on this device',
+    })
+    expect(turnOffButton).toBeInTheDocument()
+
+    // Simulate user disabling then re-enabling after VAPID key rotation, or direct re-subscribe via helper.
+    const { subscribeCurrentDevicePush } = await import('@/lib/notifications')
+    const newSubPayload = await subscribeCurrentDevicePush('BTestVapidPublicKey')
+    expect(staleUnsubscribe).toHaveBeenCalledTimes(1)
+    expect(pushManager.subscribe).toHaveBeenCalledTimes(1)
+    expect(newSubPayload.status).toBe('subscribed')
+    expect(registerPushSubscription).toHaveBeenCalledWith(
+      expect.objectContaining({
+        endpoint: 'https://fcm.googleapis.com/fcm/send/rotated-device',
+      }),
+    )
+  })
+
+  it('shows offline error message instead of subscribing when offline', async () => {
+    const pushManager = {
+      getSubscription: vi.fn(async () => null),
+      subscribe: vi.fn(),
+    }
+    vi.stubGlobal('PushManager', function PushManager() {})
+    vi.stubGlobal('Notification', {
+      permission: 'granted',
+      requestPermission: vi.fn(),
+    })
+    Object.defineProperty(window.navigator, 'onLine', {
+      configurable: true,
+      value: false,
+    })
+    Object.defineProperty(window.navigator, 'serviceWorker', {
+      configurable: true,
+      value: {
+        getRegistration: vi.fn(async () => ({ pushManager })),
+        ready: Promise.resolve({ pushManager }),
+      },
+    })
+
+    try {
+      renderPushSettings('customer')
+      const enableButton = await screen.findByRole('button', {
+        name: 'Enable notifications',
+      })
+      await userEvent.click(enableButton)
+      expect(await screen.findByText(/appear to be offline/i)).toBeInTheDocument()
+      expect(pushManager.subscribe).not.toHaveBeenCalled()
+    } finally {
+      Object.defineProperty(window.navigator, 'onLine', {
+        configurable: true,
+        value: true,
+      })
+    }
+  })
 })

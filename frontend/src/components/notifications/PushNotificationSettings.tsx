@@ -70,6 +70,13 @@ export function PushNotificationSettings({ context }: PushNotificationSettingsPr
     if (busy || !vapidPublicKey) {
       return
     }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setErrorMessage(
+        'You appear to be offline. Reconnect to the internet before enabling notifications.',
+      )
+      setStatusMessage(null)
+      return
+    }
     setBusy(true)
     setErrorMessage(null)
     setStatusMessage(null)

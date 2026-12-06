@@ -325,8 +325,12 @@ export function RestaurantOrdersPage() {
                       Repeating in-app sound alerts play while this orders page stays open and unmuted. Enable push notifications below for alerts when the tab is closed.
                     </p>
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    {orderAlert.autoplayBlocked ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!orderAlert.audioSupported ? (
+                      <span className="text-xs text-ink-muted">
+                        Audio alerts unavailable in this browser
+                      </span>
+                    ) : orderAlert.autoplayBlocked ? (
                       <Button
                         type="button"
                         onClick={() => orderAlert.enableAndPlaySound()}
@@ -352,14 +356,18 @@ export function RestaurantOrdersPage() {
                         ? 'Reconnecting live order updates…'
                         : 'Live updates pause when offline'}
                   </span>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    className="px-3 py-1 text-xs"
-                    onClick={() => orderAlert.toggleMute()}
-                  >
-                    {orderAlert.muted ? 'Unmute sound alerts' : 'Mute sound alerts'}
-                  </Button>
+                  {orderAlert.audioSupported ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      className="px-3 py-1 text-xs"
+                      onClick={() => orderAlert.toggleMute()}
+                    >
+                      {orderAlert.muted ? 'Unmute sound alerts' : 'Mute sound alerts'}
+                    </Button>
+                  ) : (
+                    <span>Audio alerts unavailable in this browser</span>
+                  )}
                 </div>
               )}
 

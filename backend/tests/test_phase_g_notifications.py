@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import socket
+import ssl
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -11,6 +12,8 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pywebpush import WebPushException
@@ -26,7 +29,7 @@ from app.auth.dependencies import (
     get_current_profile,
     get_customer_profile,
 )
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, validate_notification_settings
 from app.db.base import Base
 from app.db.session import get_db
 from app.models import (
@@ -48,7 +51,12 @@ from app.models import (
 )
 from app.services.notifications import (
     HttpSupabaseRealtimeBroadcaster,
+    PyWebPushSender,
+    _DispatchOutcome,
+    claim_due_notification_delivery,
     process_due_notifications,
+    prune_stale_notification_records,
+    record_notification_outcome,
 )
 from app.services.push_security import (
     PushCryptoError,
@@ -57,6 +65,8 @@ from app.services.push_security import (
     decrypt_push_field,
     encrypt_push_field,
     hash_push_endpoint,
+    is_allowed_push_hostname,
+    sanitize_user_agent,
     validate_push_endpoint_url,
     validate_push_keys,
 )
@@ -367,7 +377,8 @@ def test_push_subscription_api_upsert_reassign_limit_and_revoke(phase_g_env) -> 
 
     status_resp = client.get("/push/status")
     assert status_resp.status_code == 200
-    assert status_resp.headers["cache-control"] == "no-store"
+    assert status_resp.headers["cache-control"] == "no-store, private"
+    assert status_resp.headers["pragma"] == "no-cache"
     assert status_resp.json() == {
         "push_configured": True,
         "vapid_public_key": "BTestVapidPublicKey",
@@ -385,7 +396,8 @@ def test_push_subscription_api_upsert_reassign_limit_and_revoke(phase_g_env) -> 
         },
     )
     assert create_resp.status_code == 201
-    assert create_resp.headers["cache-control"] == "no-store"
+    assert create_resp.headers["cache-control"] == "no-store, private"
+    assert create_resp.headers["pragma"] == "no-cache"
     body = create_resp.json()
     assert set(body.keys()) == {"id", "is_active", "content_encoding", "created_at", "last_seen_at"}
     assert endpoint_1 not in create_resp.text
@@ -803,3 +815,498 @@ def test_http_realtime_broadcaster_sends_private_true_payload() -> None:
             }
         ]
     }
+
+
+def test_ssrf_blocks_mixed_dns_ipv4_mapped_and_allowlist_spoofs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def mixed_getaddrinfo(host: str, port: int, type: int = 0):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.12", 443)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", mixed_getaddrinfo)
+    with pytest.raises(PushEndpointValidationError) as mixed_exc:
+        validate_push_endpoint_url("https://fcm.googleapis.com/fcm/send/abc", resolve_dns=True)
+    assert mixed_exc.value.retryable is False
+
+    for mapped_ip in ("https://[::ffff:127.0.0.1]/send", "https://[::ffff:169.254.169.254]/latest"):
+        with pytest.raises(PushEndpointValidationError):
+            validate_push_endpoint_url(mapped_ip, resolve_dns=False)
+
+    settings = Settings(_env_file=None)
+    patterns = settings.push_allowed_host_pattern_list
+    assert is_allowed_push_hostname("fcm.googleapis.com", patterns) is True
+    assert is_allowed_push_hostname("api.sandbox.push.apple.com", patterns) is True
+    assert is_allowed_push_hostname("evil-fcm.googleapis.com", patterns) is False
+    assert is_allowed_push_hostname("evilapple.com", patterns) is False
+    assert is_allowed_push_hostname("attacker.example.com", patterns) is False
+
+    with pytest.raises(PushEndpointValidationError) as allowlist_exc:
+        validate_push_endpoint_url(
+            "https://evil-fcm.googleapis.com/fcm/send/abc",
+            resolve_dns=False,
+            allowed_host_patterns=patterns,
+        )
+    assert allowlist_exc.value.retryable is False
+
+    wildcard_settings = Settings(_env_file=None, push_allowed_host_patterns="*")
+    assert wildcard_settings.push_allowed_host_pattern_list == ()
+    validated_custom = validate_push_endpoint_url(
+        "https://custom-push.example.org/hook",
+        resolve_dns=False,
+        allowed_host_patterns=wildcard_settings.push_allowed_host_pattern_list,
+    )
+    assert validated_custom.hostname == "custom-push.example.org"
+
+
+def test_safe_push_session_dns_rebinding_pinned_ip_and_sni(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dns_calls: list[str] = []
+
+    def rebinding_getaddrinfo(host: str, port: int, type: int = 0):
+        dns_calls.append(host)
+        if len(dns_calls) == 1:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        # Second lookup would return loopback if re-resolved by an unpinned stack.
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))]
+
+    connected_targets: list[tuple[str, int]] = []
+    fake_peer_ip = "93.184.216.34"
+
+    class _FakeSocket:
+        def __init__(self, family: int, socktype: int, proto: int) -> None:
+            self.family = family
+            self.socktype = socktype
+            self.proto = proto
+            self.closed = False
+
+        def setsockopt(self, *args: Any) -> None:
+            pass
+
+        def settimeout(self, timeout: float | None) -> None:
+            pass
+
+        def bind(self, addr: Any) -> None:
+            pass
+
+        def connect(self, sockaddr: tuple[Any, ...]) -> None:
+            connected_targets.append((str(sockaddr[0]), int(sockaddr[1])))
+
+        def getpeername(self) -> tuple[str, int]:
+            return (fake_peer_ip, 443)
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebinding_getaddrinfo)
+    monkeypatch.setattr(socket, "socket", _FakeSocket)
+
+    session = SafePushRequestsSession(timeout_seconds=5.0, resolve_dns=True)
+    try:
+        adapter = session.get_adapter("https://fcm.googleapis.com/fcm/send/abc")
+        pool = adapter.get_connection_with_tls_context(
+            request=type("_Req", (), {"url": "https://fcm.googleapis.com/fcm/send/abc"})(),
+            verify=True,
+        )
+        conn = pool._new_conn()
+        assert conn.host == "fcm.googleapis.com"
+        assert conn.cert_reqs in ("CERT_REQUIRED", ssl.CERT_REQUIRED)
+
+        # Exercise pinned socket creation inside SafePushRequestsSession context
+        from app.services import push_security
+
+        captured_sni_hosts: list[str] = []
+
+        def fake_connect(self_conn) -> None:
+            sock = self_conn._new_conn()
+            captured_sni_hosts.append(self_conn.host)
+            sock.close()
+            raise RuntimeError("stop-before-tls-handshake")
+
+        monkeypatch.setattr(push_security._PinnedPushHTTPSConnection, "connect", fake_connect)
+        with pytest.raises(RuntimeError, match="stop-before-tls-handshake"):
+            session.post("https://fcm.googleapis.com/fcm/send/abc", data=b"{}")
+
+        assert len(dns_calls) == 1
+        assert connected_targets == [("93.184.216.34", 443)]
+        assert captured_sni_hosts == ["fcm.googleapis.com"]
+
+        # Verify peer IP defense-in-depth check fails closed if OS peer mismatches public IP.
+        fake_peer_ip = "127.0.0.1"
+        dns_calls.clear()
+        with pytest.raises(PushEndpointValidationError, match="Connected peer IP failed"):
+            session.post("https://fcm.googleapis.com/fcm/send/abc", data=b"{}")
+    finally:
+        session.close()
+
+
+def test_safe_push_session_blocks_proxy_bypass_and_insecure_verify(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:8888")
+    session = SafePushRequestsSession(timeout_seconds=5.0, resolve_dns=False)
+    try:
+        assert session.trust_env is False
+        assert session.proxies == {}
+        with pytest.raises(PushEndpointValidationError, match="Custom proxies are forbidden"):
+            session.request(
+                "POST",
+                "https://fcm.googleapis.com/fcm/send/abc",
+                proxies={"https": "http://127.0.0.1:8888"},
+            )
+        with pytest.raises(PushEndpointValidationError, match="Disabling TLS verification is forbidden"):
+            session.request(
+                "POST",
+                "https://fcm.googleapis.com/fcm/send/abc",
+                verify=False,
+            )
+    finally:
+        session.close()
+
+
+def test_pywebpush_integration_uses_pinned_safe_push_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vapid_key = ec.generate_private_key(ec.SECP256R1())
+    vapid_priv_b64 = (
+        base64.urlsafe_b64encode(vapid_key.private_numbers().private_value.to_bytes(32, "big"))
+        .decode("ascii")
+        .rstrip("=")
+    )
+    receiver_key = ec.generate_private_key(ec.SECP256R1())
+    receiver_pub_b64 = (
+        base64.urlsafe_b64encode(
+            receiver_key.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+
+    dns_calls: list[str] = []
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: (
+            dns_calls.append(host)
+            or [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        ),
+    )
+
+    sender = PyWebPushSender(
+        vapid_private_key=vapid_priv_b64,
+        vapid_subject="mailto:alerts@bitelane.test",
+        timeout_seconds=5.0,
+        resolve_dns=True,
+        allowed_host_patterns=("fcm.googleapis.com",),
+    )
+
+    captured_requests: list[tuple[str, str, dict[str, Any], bytes]] = []
+    orig_request = SafePushRequestsSession.__mro__[1].request
+
+    def fake_super_request(self, method: str, url: str, *args: Any, **kwargs: Any):
+        assert self.trust_env is False
+        resp = httpx.Response(status_code=201, content=b"")
+        headers = {k.lower(): v for k, v in (kwargs.get("headers") or {}).items()}
+        captured_requests.append((method, url, headers, kwargs.get("data") or b""))
+
+        class _RequestsResp:
+            status_code = resp.status_code
+            text = ""
+            content = b""
+            headers: dict[str, str] = {}
+            is_redirect = False
+            is_permanent_redirect = False
+
+            def close(self) -> None:
+                pass
+
+        return _RequestsResp()
+
+    monkeypatch.setattr(SafePushRequestsSession.__mro__[1], "request", fake_super_request)
+    assert orig_request is not None
+    status = sender.send(
+        subscription_info={
+            "endpoint": "https://fcm.googleapis.com/fcm/send/real-sub",
+            "keys": {"p256dh": receiver_pub_b64, "auth": _VALID_AUTH},
+        },
+        data=json.dumps({"event_id": "evt-1", "title": "Paid", "body": "New order"}),
+        content_encoding="aes128gcm",
+        ttl=300,
+    )
+    assert status == 201
+    assert len(dns_calls) == 1
+    assert len(captured_requests) == 1
+    method, url, req_headers, req_body = captured_requests[0]
+    assert method == "POST"
+    assert url == "https://fcm.googleapis.com/fcm/send/real-sub"
+    assert "authorization" in req_headers
+    assert req_headers.get("content-encoding") == "aes128gcm"
+    assert len(req_body) > 0
+
+
+def test_validate_notification_settings_and_headers_security(phase_g_env) -> None:
+    session_factory, _ = phase_g_env
+
+    # Fail closed in production when key missing, secret reused, VAPID partial, bad subject, or non-HTTPS Supabase.
+    with pytest.raises(RuntimeError, match="PUSH_SUBSCRIPTION_ENCRYPTION_KEY must be configured"):
+        validate_notification_settings(
+            Settings(_env_file=None, app_env="production", push_subscription_encryption_key=None)
+        )
+
+    with pytest.raises(RuntimeError, match="must differ from PICKUP_CODE_SECRET"):
+        validate_notification_settings(
+            Settings(
+                _env_file=None,
+                app_env="development",
+                pickup_code_secret="same-secret",
+                push_subscription_encryption_key="same-secret",
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="Incomplete VAPID configuration"):
+        validate_notification_settings(
+            Settings(
+                _env_file=None,
+                app_env="production",
+                push_subscription_encryption_key="prod-key",
+                vapid_public_key="BPubOnly",
+                vapid_private_key=None,
+                vapid_subject="mailto:a@b.com",
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="VAPID_SUBJECT"):
+        validate_notification_settings(
+            Settings(
+                _env_file=None,
+                app_env="development",
+                push_subscription_encryption_key="dev-key",
+                vapid_public_key="pub",
+                vapid_private_key="priv",
+                vapid_subject="invalid-subject",
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="HTTPS in production"):
+        validate_notification_settings(
+            Settings(
+                _env_file=None,
+                app_env="production",
+                push_subscription_encryption_key="prod-key",
+                supabase_url="http://insecure.supabase.co",
+            )
+        )
+
+    assert sanitize_user_agent("Chrome/125\r\nEvil-Header: 1\x00\tSafari") == "Chrome/125 Evil-Header: 1 Safari"
+
+    # API cache-control headers + sanitized User-Agent + 503 crypto unavailable behavior.
+    user_id = uuid4()
+    with session_factory() as db:
+        db.add(Profile(id=user_id, role="customer", email="u@test.local"))
+        db.commit()
+
+    broken_prod = Settings(
+        _env_file=None,
+        app_env="production",
+        push_subscription_encryption_key=None,
+        pickup_code_secret="pickup",
+    )
+    app = FastAPI()
+    app.include_router(push_api.router)
+
+    def override_db():
+        with session_factory() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_settings] = lambda: broken_prod
+    app.dependency_overrides[get_current_profile] = lambda: Profile(id=user_id, role="customer")
+    with TestClient(app) as client:
+        status_resp = client.get("/push/status")
+        assert status_resp.status_code == 200
+        assert status_resp.json()["push_configured"] is False
+        assert "no-store" in status_resp.headers.get("cache-control", "")
+        assert "private" in status_resp.headers.get("cache-control", "")
+        assert status_resp.headers.get("pragma") == "no-cache"
+
+
+def test_worker_channel_filtering_lease_guard_and_retention(phase_g_env) -> None:
+    session_factory, base_settings = phase_g_env
+    realtime_only_settings = base_settings.model_copy(
+        update={
+            "vapid_public_key": None,
+            "vapid_private_key": None,
+            "notification_batch_size": 1,
+            "notification_retention_days": 30,
+            "push_revoked_retention_days": 90,
+        }
+    )
+    now = datetime(2026, 12, 5, 14, 0, 0, tzinfo=timezone.utc)
+
+    with session_factory() as db:
+        customer, owner, staff, restaurant, order, _ = _seed_order_graph(
+            db,
+            order_status=OrderStatus.PENDING_ACCEPTANCE.value,
+            payment_status=PaymentStatus.SUCCESS.value,
+            paid_at=now - timedelta(seconds=10),
+        )
+        old_outbox = NotificationOutbox(
+            id=uuid4(),
+            event_type=NotificationEventType.ORDER_PAID.value,
+            dedup_key="starve-test",
+            order_id=order.id,
+            restaurant_id=restaurant.id,
+            customer_id=customer.id,
+            topic=f"restaurant:{restaurant.id}",
+            payload_json=json.dumps({"event_id": "evt-starve", "order_id": str(order.id)}),
+            created_at=now - timedelta(minutes=5),
+        )
+        db.add(old_outbox)
+        db.flush()
+
+        # 3 unconfigured push deliveries queued earlier than 1 realtime delivery.
+        for idx in range(3):
+            db.add(
+                NotificationDelivery(
+                    outbox_id=old_outbox.id,
+                    channel=NotificationChannel.PUSH.value,
+                    target_key=f"sub:{idx}",
+                    status=NotificationDeliveryStatus.PENDING.value,
+                    attempt_count=0,
+                    next_attempt_at=now - timedelta(minutes=4, seconds=idx),
+                )
+            )
+        rt_delivery = NotificationDelivery(
+            outbox_id=old_outbox.id,
+            channel=NotificationChannel.REALTIME.value,
+            target_key=f"restaurant:{restaurant.id}",
+            status=NotificationDeliveryStatus.PENDING.value,
+            attempt_count=0,
+            next_attempt_at=now - timedelta(minutes=1),
+        )
+        db.add(rt_delivery)
+
+        # Seed old terminal rows + active/recent rows to verify bounded retention pruning.
+        stale_outbox = NotificationOutbox(
+            id=uuid4(),
+            event_type=NotificationEventType.ORDER_PAID.value,
+            dedup_key="stale-outbox",
+            order_id=order.id,
+            restaurant_id=restaurant.id,
+            customer_id=customer.id,
+            topic="restaurant:old",
+            payload_json=json.dumps({"event_id": "evt-old"}),
+            created_at=now - timedelta(days=45),
+        )
+        db.add(stale_outbox)
+        db.flush()
+        db.add(
+            NotificationDelivery(
+                outbox_id=stale_outbox.id,
+                channel=NotificationChannel.REALTIME.value,
+                target_key="restaurant:old",
+                status=NotificationDeliveryStatus.SENT.value,
+                attempt_count=1,
+                next_attempt_at=now - timedelta(days=45),
+                updated_at=now - timedelta(days=45),
+                sent_at=now - timedelta(days=45),
+            )
+        )
+        revoked_old_sub = _save_push_subscription(
+            db,
+            user_id=owner.id,
+            endpoint="https://fcm.googleapis.com/fcm/send/old-revoked",
+            settings=realtime_only_settings,
+            is_active=False,
+        )
+        revoked_old_sub.revoked_at = now - timedelta(days=100)
+        revoked_old_sub.updated_at = now - timedelta(days=100)
+        db.commit()
+        rt_delivery_id = rt_delivery.id
+        stale_outbox_id = stale_outbox.id
+        old_outbox_id = old_outbox.id
+        restaurant_id = restaurant.id
+        order_id = order.id
+        customer_id = customer.id
+
+    sent_topics: list[str] = []
+
+    class _MockRT:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def broadcast(self, *, topic: str, event: str, payload: dict[str, Any]) -> int:
+            sent_topics.append(topic)
+            return 202
+
+        def close(self) -> None:
+            pass
+
+    summary = process_due_notifications(
+        session_factory,
+        realtime_only_settings,
+        realtime_broadcaster_factory=_MockRT,
+        now=now,
+    )
+    # Anti-starvation: batch_size=1 picked configured realtime immediately instead of starving on 3 unconfigured push rows.
+    assert summary.scanned_count == 1
+    assert summary.sent_count == 1
+    assert sent_topics == [f"restaurant:{restaurant_id}"]
+
+    # Stale lease token guard: attempting to record a retry/send with wrong lease_token must no-op.
+    with session_factory() as db:
+        job, reason = claim_due_notification_delivery(
+            db,
+            rt_delivery_id,
+            realtime_only_settings,
+            now=now + timedelta(seconds=1),
+            realtime_configured=True,
+            push_configured=False,
+        )
+        assert job is None
+        assert reason == "skipped"
+        delivery = db.get(NotificationDelivery, rt_delivery_id)
+        assert delivery is not None and delivery.status == NotificationDeliveryStatus.SENT.value
+        from app.services.notifications import ClaimedNotificationJob
+
+        stale_job = ClaimedNotificationJob(
+            delivery_id=rt_delivery_id,
+            outbox_id=old_outbox_id,
+            channel=NotificationChannel.PUSH.value,
+            event_type=NotificationEventType.ORDER_PAID.value,
+            topic="sub:0",
+            order_id=order_id,
+            restaurant_id=restaurant_id,
+            customer_id=customer_id,
+            payload={},
+            lease_token=uuid4(),
+        )
+        assert (
+            record_notification_outcome(
+                db,
+                stale_job,
+                _DispatchOutcome(success=False, http_status=500, error_code="err", retryable=True),
+                realtime_only_settings,
+                now=now + timedelta(seconds=2),
+            )
+            == "stale"
+        )
+        db.rollback()
+
+    deleted_outbox, deleted_subs = prune_stale_notification_records(
+        session_factory,
+        realtime_only_settings,
+        now=now,
+    )
+    assert deleted_outbox == 1
+    assert deleted_subs == 1
+    with session_factory() as db:
+        assert db.get(NotificationOutbox, stale_outbox_id) is None
+        assert db.get(NotificationDelivery, rt_delivery_id) is not None

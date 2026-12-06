@@ -19,6 +19,7 @@ from app.services.push_security import (
     encrypt_push_field,
     hash_push_endpoint,
     require_push_crypto_ready,
+    sanitize_user_agent,
     validate_push_endpoint_url,
     validate_push_keys,
 )
@@ -29,6 +30,11 @@ from app.services.rate_limit import (
 )
 
 router = APIRouter(prefix="/push", tags=["push"])
+
+
+def _set_no_store_headers(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
 
 
 class PushSubscriptionKeysIn(BaseModel):
@@ -48,13 +54,8 @@ class PushSubscriptionCreate(BaseModel):
 
     @field_validator("user_agent")
     @classmethod
-    def sanitize_user_agent(cls, value: Optional[str]) -> Optional[str]:
-        if value is None:
-            return None
-        cleaned = " ".join(value.split())
-        if not cleaned:
-            return None
-        return cleaned[:256]
+    def normalize_user_agent(cls, value: Optional[str]) -> Optional[str]:
+        return sanitize_user_agent(value)
 
 
 class PushSubscriptionSummaryResponse(BaseModel):
@@ -89,15 +90,22 @@ def get_push_status(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> PushStatusResponse:
-    response.headers["Cache-Control"] = "no-store"
+    _set_no_store_headers(response)
     active_count = db.scalar(
         select(func.count(PushSubscription.id)).where(
             PushSubscription.user_id == profile.id,
             PushSubscription.is_active.is_(True),
         )
     )
+    crypto_ready = True
+    try:
+        require_push_crypto_ready(settings)
+    except PushCryptoError:
+        crypto_ready = False
+
     push_configured = bool(
-        settings.vapid_public_key
+        crypto_ready
+        and settings.vapid_public_key
         and settings.vapid_private_key
         and settings.vapid_subject
     )
@@ -121,7 +129,7 @@ def upsert_push_subscription(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> PushSubscriptionSummaryResponse:
-    response.headers["Cache-Control"] = "no-store"
+    _set_no_store_headers(response)
     client_ip = client_ip_from_request(request)
     push_subscribe_rate_limiter.check(
         f"{profile.id}:{client_ip}",
@@ -131,7 +139,11 @@ def upsert_push_subscription(
     )
 
     try:
-        validated_endpoint = validate_push_endpoint_url(payload.endpoint, resolve_dns=False)
+        validated_endpoint = validate_push_endpoint_url(
+            payload.endpoint,
+            resolve_dns=False,
+            allowed_host_patterns=settings.push_allowed_host_pattern_list,
+        )
         p256dh, auth = validate_push_keys(
             p256dh=payload.keys.p256dh,
             auth=payload.keys.auth,
@@ -190,12 +202,15 @@ def upsert_push_subscription(
             elif row.is_active:
                 own_active_count += 1
 
+        effective_ua = payload.user_agent or sanitize_user_agent(
+            request.headers.get("user-agent")
+        )
         if own_existing is not None:
             own_existing.endpoint_ciphertext = endpoint_ciphertext
             own_existing.p256dh_ciphertext = p256dh_ciphertext
             own_existing.auth_ciphertext = auth_ciphertext
             own_existing.content_encoding = payload.content_encoding
-            own_existing.user_agent = payload.user_agent or request.headers.get("user-agent", "")[:256] or None
+            own_existing.user_agent = effective_ua
             own_existing.is_active = True
             own_existing.revoked_at = None
             own_existing.revoke_reason = None
@@ -215,7 +230,7 @@ def upsert_push_subscription(
                 p256dh_ciphertext=p256dh_ciphertext,
                 auth_ciphertext=auth_ciphertext,
                 content_encoding=payload.content_encoding,
-                user_agent=payload.user_agent or request.headers.get("user-agent", "")[:256] or None,
+                user_agent=effective_ua,
                 is_active=True,
                 revoked_at=None,
                 revoke_reason=None,
@@ -254,7 +269,7 @@ def revoke_push_subscriptions(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> PushUnsubscribeResponse:
-    response.headers["Cache-Control"] = "no-store"
+    _set_no_store_headers(response)
     client_ip = client_ip_from_request(request)
     push_unsubscribe_rate_limiter.check(
         f"{profile.id}:{client_ip}",
@@ -274,7 +289,11 @@ def revoke_push_subscriptions(
     endpoint_hash: str | None = None
     if raw_endpoint is not None and not revoke_all:
         try:
-            validated = validate_push_endpoint_url(raw_endpoint, resolve_dns=False)
+            validated = validate_push_endpoint_url(
+                raw_endpoint,
+                resolve_dns=False,
+                allowed_host_patterns=settings.push_allowed_host_pattern_list,
+            )
             require_push_crypto_ready(settings)
             endpoint_hash = hash_push_endpoint(validated.normalized_url, settings)
         except PushEndpointValidationError as error:

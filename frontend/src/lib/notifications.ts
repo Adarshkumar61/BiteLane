@@ -121,12 +121,40 @@ export async function subscribeCurrentDevicePush(
     return { status: 'dismissed' }
   }
 
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('You appear to be offline. Reconnect to the internet and try again.')
+  }
+
   const registration = await navigator.serviceWorker.ready
+  const expectedKeyBytes = urlBase64ToUint8Array(vapidPublicKey.trim())
+  const sameApplicationServerKey = (
+    existingKey: ArrayBuffer | null | undefined,
+    expectedKey: Uint8Array,
+  ): boolean => {
+    if (!existingKey || existingKey.byteLength !== expectedKey.byteLength) {
+      return false
+    }
+    const actualBytes = new Uint8Array(existingKey)
+    for (let index = 0; index < actualBytes.length; index += 1) {
+      if (actualBytes[index] !== expectedKey[index]) {
+        return false
+      }
+    }
+    return true
+  }
+
   let subscription = await registration.pushManager.getSubscription()
+  if (subscription) {
+    const existingKey = subscription.options?.applicationServerKey
+    if (existingKey && !sameApplicationServerKey(existingKey, expectedKeyBytes)) {
+      await subscription.unsubscribe()
+      subscription = null
+    }
+  }
   if (!subscription) {
     subscription = await registration.pushManager.subscribe({
       userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(vapidPublicKey.trim()),
+      applicationServerKey: expectedKeyBytes,
     })
   }
 

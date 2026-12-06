@@ -7,6 +7,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 PLATFORM_COMMISSION_RATE = Decimal("0.05")
+DEFAULT_PUSH_ALLOWED_HOST_PATTERNS = (
+    "fcm.googleapis.com,"
+    "android.googleapis.com,"
+    "updates.push.services.mozilla.com,"
+    "push.services.mozilla.com,"
+    "web.push.apple.com,"
+    ".push.apple.com,"
+    ".notify.windows.com,"
+    "push.api.opera.com"
+)
 
 
 class Settings(BaseSettings):
@@ -68,14 +78,80 @@ class Settings(BaseSettings):
     push_unsubscribe_rate_limit_max: int = Field(default=20, ge=1, le=200)
     push_http_timeout_seconds: float = Field(default=10.0, ge=1.0, le=30.0)
     realtime_http_timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
+    push_allowed_host_patterns: str = DEFAULT_PUSH_ALLOWED_HOST_PATTERNS
+    notification_retention_days: int = Field(default=30, ge=1, le=365)
+    push_revoked_retention_days: int = Field(default=90, ge=1, le=365)
 
     @property
     def cors_origin_list(self) -> List[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
     @property
+    def push_allowed_host_pattern_list(self) -> tuple[str, ...]:
+        raw = (self.push_allowed_host_patterns or "").strip()
+        if not raw or raw == "*":
+            return ()
+        return tuple(
+            pattern.strip().lower()
+            for pattern in raw.split(",")
+            if pattern.strip()
+        )
+
+    @property
     def is_production(self) -> bool:
         return self.app_env.lower() in {"prod", "production"}
+
+
+def validate_notification_settings(settings: Settings) -> list[str]:
+    """Validate notification encryption, VAPID, and Realtime transport settings.
+
+    Raises RuntimeError on invalid production secrets or partial configuration so
+    misconfigured production services fail closed at startup; returns actionable
+    warning strings in non-production environments.
+    """
+    warnings: list[str] = []
+    enc_key = (settings.push_subscription_encryption_key or "").strip()
+    pickup_secret = (settings.pickup_code_secret or "").strip()
+
+    if enc_key and pickup_secret and enc_key == pickup_secret:
+        raise RuntimeError(
+            "PUSH_SUBSCRIPTION_ENCRYPTION_KEY must differ from PICKUP_CODE_SECRET."
+        )
+
+    vapid_fields = (
+        bool((settings.vapid_public_key or "").strip()),
+        bool((settings.vapid_private_key or "").strip()),
+        bool((settings.vapid_subject or "").strip()),
+    )
+    if any(vapid_fields) and not all(vapid_fields):
+        msg = (
+            "Incomplete VAPID configuration: VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, "
+            "and VAPID_SUBJECT must all be set together."
+        )
+        if settings.is_production:
+            raise RuntimeError(msg)
+        warnings.append(msg)
+
+    vapid_subject = (settings.vapid_subject or "").strip()
+    if vapid_subject and not (
+        vapid_subject.startswith("mailto:") or vapid_subject.startswith("https://")
+    ):
+        raise RuntimeError("VAPID_SUBJECT must start with 'mailto:' or 'https://'.")
+
+    if settings.is_production:
+        if not enc_key:
+            raise RuntimeError(
+                "PUSH_SUBSCRIPTION_ENCRYPTION_KEY must be configured in production."
+            )
+        supabase_url = (settings.supabase_url or "").strip().lower()
+        if supabase_url and not supabase_url.startswith("https://"):
+            raise RuntimeError("SUPABASE_URL must use HTTPS in production.")
+    elif not enc_key:
+        warnings.append(
+            "PUSH_SUBSCRIPTION_ENCRYPTION_KEY is unset; using non-production fallback key."
+        )
+
+    return warnings
 
 
 @lru_cache

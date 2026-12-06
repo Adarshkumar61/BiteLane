@@ -1,15 +1,23 @@
 import base64
 import binascii
+import contextvars
 import hashlib
 import hmac
 import ipaddress
 import socket
+import sys
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import requests
 from cryptography.fernet import Fernet, InvalidToken
+from requests.adapters import BaseAdapter, HTTPAdapter
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
+from urllib3.util import connection as urllib3_connection
 
 from app.core.config import Settings
 
@@ -43,6 +51,11 @@ _NON_PUBLIC_V6_NETWORKS = (
     ipaddress.ip_network("2001:db8::/32"),
 )
 
+_SocketTarget = tuple[int, int, int, tuple[Any, ...]]
+_pinned_push_targets: contextvars.ContextVar[dict[str, tuple[_SocketTarget, ...]] | None] = (
+    contextvars.ContextVar("bitelane_pinned_push_targets", default=None)
+)
+
 
 class PushCryptoError(RuntimeError):
     """Raised when push subscription encryption keys or ciphertexts fail validation."""
@@ -62,6 +75,37 @@ class ValidatedPushEndpoint:
     hostname: str
     port: int
     resolved_ips: tuple[str, ...]
+    resolved_targets: tuple[_SocketTarget, ...] = ()
+
+
+def sanitize_user_agent(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = " ".join(ch_word for ch_word in value.replace("\x00", " ").split())
+    if not cleaned:
+        return None
+    return cleaned[:256]
+
+
+def is_allowed_push_hostname(hostname: str, allowed_patterns: tuple[str, ...]) -> bool:
+    """Match hostname strictly by exact equality or dot-prefixed domain label suffix."""
+    if not allowed_patterns:
+        return True
+    normalized_host = hostname.lower().rstrip(".")
+    for raw_pattern in allowed_patterns:
+        pattern = raw_pattern.strip().lower().rstrip(".")
+        if not pattern:
+            continue
+        if pattern.startswith("."):
+            suffix = pattern
+            if (
+                normalized_host.endswith(suffix)
+                and len(normalized_host) > len(suffix)
+            ):
+                return True
+        elif normalized_host == pattern:
+            return True
+    return False
 
 
 def _derive_push_keys(settings: Settings) -> tuple[bytes, bytes]:
@@ -72,6 +116,12 @@ def _derive_push_keys(settings: Settings) -> tuple[bytes, bytes]:
                 "PUSH_SUBSCRIPTION_ENCRYPTION_KEY must be configured in production."
             )
         raw_secret = _NON_PROD_PUSH_FALLBACK_SEED
+
+    pickup_secret = (settings.pickup_code_secret or "").strip()
+    if pickup_secret and raw_secret == pickup_secret:
+        raise PushCryptoError(
+            "PUSH_SUBSCRIPTION_ENCRYPTION_KEY must differ from PICKUP_CODE_SECRET."
+        )
 
     master = hashlib.sha256(raw_secret.encode("utf-8")).digest()
     hash_key = hmac.new(master, _HASH_DOMAIN, hashlib.sha256).digest()
@@ -200,6 +250,7 @@ def validate_push_endpoint_url(
     endpoint: str,
     *,
     resolve_dns: bool = False,
+    allowed_host_patterns: tuple[str, ...] = (),
 ) -> ValidatedPushEndpoint:
     trimmed = endpoint.strip()
     if not trimmed or len(trimmed) > 2048:
@@ -241,7 +292,14 @@ def validate_push_endpoint_url(
             "Push endpoint hostname is not a permitted public domain."
         )
 
+    if not is_allowed_push_hostname(hostname, allowed_host_patterns):
+        raise PushEndpointValidationError(
+            "Push endpoint hostname is not in the permitted Web Push provider allowlist."
+        )
+
     resolved_ips: list[str] = []
+    resolved_targets: list[_SocketTarget] = []
+    seen_targets: set[tuple[int, str, int]] = set()
     if resolve_dns:
         try:
             addrinfo = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
@@ -252,7 +310,7 @@ def validate_push_endpoint_url(
             ) from error
 
         for entry in addrinfo:
-            sockaddr = entry[4]
+            family, socktype, proto, _canonname, sockaddr = entry
             if not sockaddr:
                 continue
             ip_str = str(sockaddr[0])
@@ -263,8 +321,12 @@ def validate_push_endpoint_url(
                 )
             if ip_str not in resolved_ips:
                 resolved_ips.append(ip_str)
+            dedup_target = (int(family), ip_str, int(sockaddr[1]))
+            if dedup_target not in seen_targets:
+                seen_targets.add(dedup_target)
+                resolved_targets.append((int(family), int(socktype), int(proto), sockaddr))
 
-        if not resolved_ips:
+        if not resolved_ips or not resolved_targets:
             raise PushEndpointValidationError(
                 "Push endpoint hostname returned no usable public IP addresses.",
                 retryable=True,
@@ -275,23 +337,150 @@ def validate_push_endpoint_url(
         hostname=hostname,
         port=port,
         resolved_ips=tuple(resolved_ips),
+        resolved_targets=tuple(resolved_targets),
     )
 
 
-class SafePushRequestsSession(requests.Session):
-    """Requests session blocking redirects and non-public SSRF destinations."""
+class _BlockedSchemeAdapter(BaseAdapter):
+    """Blocks non-HTTPS schemes before any socket activity."""
 
-    def __init__(self, *, timeout_seconds: float, resolve_dns: bool = True) -> None:
+    def send(self, request, *args, **kwargs):  # type: ignore[override]
+        raise PushEndpointValidationError("Push endpoint URL must use HTTPS.")
+
+    def close(self) -> None:
+        return None
+
+
+class _PinnedPushHTTPSConnection(HTTPSConnection):
+    """HTTPS connection connecting strictly to pre-validated public IPs without re-resolving DNS.
+
+    Preserves `self.host` for HTTP Host, TLS SNI, and certificate hostname verification.
+    """
+
+    def _new_conn(self) -> socket.socket:
+        pinned_map = _pinned_push_targets.get()
+        hostname = (self.host or "").lower().rstrip(".")
+        if not pinned_map or hostname not in pinned_map:
+            raise PushEndpointValidationError(
+                "Refusing outbound push connection without verified DNS-pinned IPs."
+            )
+
+        targets = pinned_map[hostname]
+        last_error: OSError | None = None
+        for family, socktype, proto, sockaddr in targets:
+            candidate_ip = str(sockaddr[0])
+            if not is_public_unicast_ip(candidate_ip):
+                raise PushEndpointValidationError(
+                    "Pinned push target IP is not a public unicast address."
+                )
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                if self.socket_options:
+                    urllib3_connection._set_socket_options(sock, self.socket_options)
+                if self.timeout is not None:
+                    sock.settimeout(self.timeout)
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect(sockaddr)
+                peer_addr = sock.getpeername()
+                if not peer_addr or not is_public_unicast_ip(str(peer_addr[0])):
+                    raise PushEndpointValidationError(
+                        "Connected peer IP failed public unicast verification."
+                    )
+                sys.audit("http.client.connect", self, self.host, self.port)
+                return sock
+            except PushEndpointValidationError:
+                if sock is not None:
+                    sock.close()
+                raise
+            except socket.timeout as error:
+                if sock is not None:
+                    sock.close()
+                last_error = error
+            except OSError as error:
+                if sock is not None:
+                    sock.close()
+                last_error = error
+
+        if isinstance(last_error, socket.timeout):
+            raise ConnectTimeoutError(
+                self,
+                f"Connection to {self.host} timed out. (connect timeout={self.timeout})",
+            ) from last_error
+        raise NewConnectionError(
+            self,
+            f"Failed to establish pinned push connection to {self.host}: {last_error}",
+        ) from last_error
+
+
+class _PinnedPushHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _PinnedPushHTTPSConnection
+
+
+class _PinnedPushHTTPAdapter(HTTPAdapter):
+    """HTTPAdapter mounting `_PinnedPushHTTPSConnectionPool` for DNS-rebinding immunity."""
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs) -> None:
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        self.poolmanager.pool_classes_by_scheme = {
+            **self.poolmanager.pool_classes_by_scheme,
+            "https": _PinnedPushHTTPSConnectionPool,
+        }
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):  # type: ignore[override]
+        raise PushEndpointValidationError("Proxies are forbidden for outbound push requests.")
+
+
+class SafePushRequestsSession(requests.Session):
+    """Requests session enforcing single-lookup DNS pinning, strict TLS, and no redirects/proxies."""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float,
+        resolve_dns: bool = True,
+        allowed_host_patterns: tuple[str, ...] = (),
+        pin_connections: bool | None = None,
+    ) -> None:
         super().__init__()
+        self.trust_env = False
+        self.proxies = {}
         self.max_redirects = 0
         self._timeout_seconds = timeout_seconds
         self._resolve_dns = resolve_dns
+        self._allowed_host_patterns = allowed_host_patterns
+        self._pin_connections = resolve_dns if pin_connections is None else pin_connections
+
+        self.mount("http://", _BlockedSchemeAdapter())
+        if self._pin_connections:
+            self.mount("https://", _PinnedPushHTTPAdapter(pool_connections=1, pool_maxsize=1))
 
     def request(self, method: str, url: str, *args, **kwargs):  # type: ignore[override]
-        validate_push_endpoint_url(url, resolve_dns=self._resolve_dns)
+        if kwargs.get("verify") is False:
+            raise PushEndpointValidationError("Disabling TLS verification is forbidden.")
+        if kwargs.get("proxies"):
+            raise PushEndpointValidationError("Custom proxies are forbidden for push delivery.")
+
+        validated = validate_push_endpoint_url(
+            url,
+            resolve_dns=self._resolve_dns,
+            allowed_host_patterns=self._allowed_host_patterns,
+        )
         kwargs["allow_redirects"] = False
+        kwargs["proxies"] = {}
+        kwargs.setdefault("verify", True)
         kwargs.setdefault("timeout", self._timeout_seconds)
-        response = super().request(method, url, *args, **kwargs)
+
+        token = None
+        if self._pin_connections:
+            token = _pinned_push_targets.set({validated.hostname: validated.resolved_targets})
+        try:
+            response = super().request(method, url, *args, **kwargs)
+        finally:
+            if token is not None:
+                _pinned_push_targets.reset(token)
+
         if 300 <= response.status_code < 400 or response.is_redirect or response.is_permanent_redirect:
             response.close()
             raise PushEndpointValidationError(

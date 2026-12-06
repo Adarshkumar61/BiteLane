@@ -12,6 +12,14 @@ export type NormalizedPushPayload = {
 const DEFAULT_FALLBACK_URL = '/orders'
 const ALLOWED_ROUTE_PREFIXES = ['/orders', '/restaurants', '/app']
 
+export function isSameOriginUrl(rawUrl: string, origin: string): boolean {
+  try {
+    return new URL(rawUrl).origin === origin
+  } catch {
+    return false
+  }
+}
+
 export function sanitizeNotificationPath(rawUrl: unknown, origin: string): string {
   if (typeof rawUrl !== 'string') {
     return DEFAULT_FALLBACK_URL

@@ -10,7 +10,7 @@ from threading import Event
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, validate_notification_settings
 from app.core.logging import configure_logging
 from app.db.session import get_engine
 from app.services.auto_cancel import process_due_order_cancellations
@@ -19,6 +19,7 @@ from app.services.notifications import (
     RealtimeBroadcaster,
     WebPushSender,
     process_due_notifications,
+    prune_stale_notification_records,
 )
 from app.services.razorpay_client import RazorpayClient
 from app.services.refunds import process_due_refunds
@@ -54,6 +55,7 @@ def run_worker_tick(
     realtime_broadcaster_factory: Callable[[], RealtimeBroadcaster] | None = None,
     webpush_sender_factory: Callable[[], WebPushSender] | None = None,
     now: datetime | None = None,
+    stop_event: Event | None = None,
 ) -> WorkerTickSummary:
     current_time = now or datetime.now(timezone.utc)
     cancel_summary = process_due_order_cancellations(
@@ -97,6 +99,7 @@ def run_worker_tick(
             realtime_broadcaster_factory=realtime_broadcaster_factory,
             webpush_sender_factory=webpush_sender_factory,
             now=current_time,
+            stop_event=stop_event,
         )
     except SQLAlchemyError:
         raise
@@ -131,6 +134,8 @@ def run_worker_loop(
 ) -> None:
     shutdown = stop_event or Event()
     configure_logging(settings)
+    for warning in validate_notification_settings(settings):
+        logger.warning(warning)
     factory = session_factory or _build_session_factory()
     logger.info(
         "BiteLane worker starting",
@@ -156,7 +161,27 @@ def run_worker_loop(
                 factory,
                 settings,
                 razorpay_factory=razorpay_factory,
+                stop_event=shutdown,
             )
+            if ticks % 300 == 0 and not shutdown.is_set():
+                try:
+                    pruned_outbox, pruned_subs = prune_stale_notification_records(
+                        factory,
+                        settings,
+                    )
+                    if pruned_outbox > 0 or pruned_subs > 0:
+                        logger.info(
+                            "Pruned expired notification records",
+                            extra={
+                                "pruned_outbox": pruned_outbox,
+                                "pruned_push_subscriptions": pruned_subs,
+                            },
+                        )
+                except Exception as prune_error:
+                    logger.warning(
+                        "Notification retention cleanup failed",
+                        extra={"error_type": type(prune_error).__name__},
+                    )
             consecutive_db_failures = 0
             if summary.refund_dispatch_skipped and not warned_missing_razorpay:
                 warned_missing_razorpay = True

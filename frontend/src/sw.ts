@@ -7,7 +7,7 @@ import {
   precacheAndRoute,
 } from 'workbox-precaching'
 import { NavigationRoute, registerRoute } from 'workbox-routing'
-import { parsePushPayload, sanitizeNotificationPath } from './lib/sw-logic'
+import { isSameOriginUrl, parsePushPayload, sanitizeNotificationPath } from './lib/sw-logic'
 
 declare let self: ServiceWorkerGlobalScope & {
   __WB_MANIFEST: Array<{ url: string; revision: string | null }>
@@ -63,7 +63,7 @@ self.addEventListener('notificationclick', (event) => {
       .matchAll({ type: 'window', includeUncontrolled: true })
       .then(async (windowClients) => {
         for (const client of windowClients) {
-          if (client.url.startsWith(self.location.origin)) {
+          if (isSameOriginUrl(client.url, self.location.origin)) {
             if ('navigate' in client && client.url !== targetHref) {
               try {
                 await client.navigate(targetHref)

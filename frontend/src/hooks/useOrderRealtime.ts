@@ -32,7 +32,7 @@ export function useOrderRealtime({
 
   const [socketState, setSocketState] = useState<{
     topic: string
-    status: Exclude<RealtimeConnectionState, 'unavailable' | 'disconnected'>
+    status: Exclude<RealtimeConnectionState, 'unavailable'>
   } | null>(null)
 
   const onEventRef = useRef(onEvent)
@@ -105,6 +105,10 @@ export function useOrderRealtime({
         }
         if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
           setSocketState({ topic: activeTopic, status: 'reconnecting' })
+          return
+        }
+        if (status === 'CLOSED') {
+          setSocketState({ topic: activeTopic, status: 'disconnected' })
         }
       })
 
@@ -114,6 +118,23 @@ export function useOrderRealtime({
       void client.removeChannel(channel)
     }
   }, [client, activeTopic, eventName])
+
+  useEffect(() => {
+    if (
+      !activeTopic ||
+      !socketState ||
+      socketState.topic !== activeTopic ||
+      (socketState.status !== 'reconnecting' && socketState.status !== 'disconnected')
+    ) {
+      return
+    }
+    const timerId = window.setInterval(() => {
+      onEventRef.current(undefined)
+    }, 15_000)
+    return () => {
+      window.clearInterval(timerId)
+    }
+  }, [activeTopic, socketState])
 
   if (!client) {
     return 'unavailable'

@@ -137,4 +137,55 @@ describe('useOrderRealtime', () => {
     unmount()
     expect(mockState.removeChannel).toHaveBeenCalledTimes(2)
   })
+
+  it('transitions CLOSED to disconnected and triggers periodic fallback resync while disconnected or reconnecting', () => {
+    vi.useFakeTimers()
+    try {
+      const onEvent = vi.fn()
+      const { result, unmount } = renderHook(() =>
+        useOrderRealtime({
+          topic: 'customer:u-1',
+          eventName: 'order.ready_for_pickup',
+          accessToken: 'jwt-1',
+          enabled: true,
+          onEvent,
+        }),
+      )
+
+      const ch = mockState.channels[0]
+      act(() => {
+        ch.statusHandler?.('SUBSCRIBED')
+      })
+      expect(result.current).toBe('connected')
+      expect(onEvent).not.toHaveBeenCalled()
+
+      act(() => {
+        ch.statusHandler?.('CLOSED')
+      })
+      expect(result.current).toBe('disconnected')
+      expect(onEvent).not.toHaveBeenCalled()
+
+      act(() => {
+        vi.advanceTimersByTime(15_000)
+      })
+      expect(onEvent).toHaveBeenCalledTimes(1)
+      expect(onEvent).toHaveBeenCalledWith(undefined)
+
+      act(() => {
+        ch.statusHandler?.('SUBSCRIBED')
+      })
+      expect(result.current).toBe('connected')
+      expect(onEvent).toHaveBeenCalledTimes(2)
+
+      act(() => {
+        vi.advanceTimersByTime(30_000)
+      })
+      // Once connected again, periodic fallback polling stops (only reconnect sync fired).
+      expect(onEvent).toHaveBeenCalledTimes(2)
+
+      unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

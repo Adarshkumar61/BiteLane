@@ -13,7 +13,7 @@ import re
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from threading import Barrier
@@ -55,6 +55,7 @@ from app.models import (
 from app.services.notifications import (
     enqueue_order_paid_event,
     process_due_notifications,
+    prune_stale_notification_records,
 )
 from app.services.push_security import encrypt_push_field, hash_push_endpoint
 from app.services.razorpay_client import RazorpayClient
@@ -973,3 +974,169 @@ def test_migration_0011_postgres_rls_disabled_and_permission_error_paths(
             conn.exec_driver_sql(f'DROP ROLE IF EXISTS "{migrator_role}"')
             conn.exec_driver_sql(f'DROP ROLE IF EXISTS "{owner_role}"')
         engine.dispose()
+
+
+def test_postgres_channel_anti_starvation_and_retention_pruning(
+    pg_schema_db: PostgreSQLDatabase,
+) -> None:
+    """Verify PostgreSQL SKIP LOCKED channel filtering and bounded retention pruning."""
+    settings = Settings(
+        _env_file=None,
+        supabase_url="https://example.supabase.co",
+        supabase_service_role_key="svc-key",
+        push_subscription_encryption_key="pg-test-push-key",
+        vapid_public_key=None,
+        vapid_private_key=None,
+        notification_batch_size=1,
+        notification_lease_seconds=30,
+        notification_retention_days=30,
+        push_revoked_retention_days=90,
+    )
+    now = datetime(2026, 12, 5, 16, 0, 0, tzinfo=timezone.utc)
+    customer_id = uuid4()
+    owner_id = uuid4()
+    rest_id = uuid4()
+    order_id = uuid4()
+
+    with pg_schema_db.engine.begin() as conn:
+        conn.exec_driver_sql(
+            f'INSERT INTO "{pg_schema_db.schema}".users (id) VALUES (\'{customer_id}\'), (\'{owner_id}\')'
+        )
+
+    with pg_schema_db.session_factory() as db:
+        db.add_all(
+            [
+                Profile(id=customer_id, role="customer"),
+                Profile(id=owner_id, role="customer"),
+                Restaurant(
+                    id=rest_id,
+                    name="PG Prune Cafe",
+                    slug=f"pg-prune-{uuid4().hex[:6]}",
+                    status=RestaurantStatus.APPROVED.value,
+                ),
+            ]
+        )
+        db.flush()
+        db.add(
+            RestaurantMember(
+                restaurant_id=rest_id,
+                user_id=owner_id,
+                role=RestaurantMemberRole.OWNER.value,
+            )
+        )
+        order = Order(
+            id=order_id,
+            order_number="BL-PG-PRUNE",
+            customer_id=customer_id,
+            restaurant_id=rest_id,
+            subtotal=Decimal("100.00"),
+            commission_amount=Decimal("5.00"),
+            restaurant_amount=Decimal("95.00"),
+            total_amount=Decimal("100.00"),
+            order_status=OrderStatus.PENDING_ACCEPTANCE.value,
+            payment_status=PaymentStatus.SUCCESS.value,
+            paid_at=now,
+        )
+        db.add(order)
+        db.flush()
+
+        old_sub = PushSubscription(
+            user_id=owner_id,
+            endpoint_hash=hash_push_endpoint("https://fcm.googleapis.com/fcm/send/old", settings),
+            endpoint_ciphertext=encrypt_push_field(
+                owner_id, "endpoint", "https://fcm.googleapis.com/fcm/send/old", settings
+            ),
+            p256dh_ciphertext=encrypt_push_field(owner_id, "p256dh", "A" * 87, settings),
+            auth_ciphertext=encrypt_push_field(owner_id, "auth", "B" * 22, settings),
+            content_encoding="aes128gcm",
+            is_active=False,
+            revoke_reason="user_unsubscribed",
+            revoked_at=now - timedelta(days=95),
+            last_seen_at=now - timedelta(days=95),
+            updated_at=now - timedelta(days=95),
+        )
+        db.add(old_sub)
+
+        outbox = NotificationOutbox(
+            id=uuid4(),
+            event_type="order.paid",
+            dedup_key="pg-anti-starve",
+            order_id=order_id,
+            restaurant_id=rest_id,
+            customer_id=customer_id,
+            topic=f"restaurant:{rest_id}",
+            payload_json=json.dumps({"event_id": "evt-pg", "order_id": str(order_id)}),
+            created_at=now,
+        )
+        stale_outbox = NotificationOutbox(
+            id=uuid4(),
+            event_type="order.paid",
+            dedup_key="pg-stale-outbox",
+            order_id=order_id,
+            restaurant_id=rest_id,
+            customer_id=customer_id,
+            topic=f"restaurant:{rest_id}",
+            payload_json=json.dumps({"event_id": "evt-pg-stale"}),
+            created_at=now - timedelta(days=40),
+        )
+        db.add_all([outbox, stale_outbox])
+        db.flush()
+
+        db.add_all(
+            [
+                NotificationDelivery(
+                    outbox_id=outbox.id,
+                    channel="push",
+                    target_key="sub:unconfigured",
+                    status=NotificationDeliveryStatus.PENDING.value,
+                    next_attempt_at=now - timedelta(minutes=5),
+                ),
+                NotificationDelivery(
+                    outbox_id=outbox.id,
+                    channel="realtime",
+                    target_key=f"restaurant:{rest_id}",
+                    status=NotificationDeliveryStatus.PENDING.value,
+                    next_attempt_at=now,
+                ),
+                NotificationDelivery(
+                    outbox_id=stale_outbox.id,
+                    channel="realtime",
+                    target_key=f"restaurant:{rest_id}",
+                    status=NotificationDeliveryStatus.SENT.value,
+                    next_attempt_at=now - timedelta(days=40),
+                    sent_at=now - timedelta(days=40),
+                    updated_at=now - timedelta(days=40),
+                ),
+            ]
+        )
+        db.commit()
+        stale_outbox_id = stale_outbox.id
+
+    class _FakeRT:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def broadcast(self, *, topic: str, event: str, payload: dict) -> int:
+            return 202
+
+        def close(self) -> None:
+            pass
+
+    summary = process_due_notifications(
+        pg_schema_db.session_factory,
+        settings,
+        realtime_broadcaster_factory=_FakeRT,
+        now=now,
+    )
+    assert summary.scanned_count == 1
+    assert summary.sent_count == 1
+
+    deleted_outbox, deleted_subs = prune_stale_notification_records(
+        pg_schema_db.session_factory,
+        settings,
+        now=now,
+    )
+    assert deleted_outbox == 1
+    assert deleted_subs == 1
+    with pg_schema_db.session_factory() as db:
+        assert db.get(NotificationOutbox, stale_outbox_id) is None

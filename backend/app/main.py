@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.router import api_router
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_notification_settings
 from app.core.logging import configure_logging
 
 logger = logging.getLogger("bitelane")
@@ -103,6 +103,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     )
     if not settings.database_url:
         logger.info("DATABASE_URL is unset; skipping database engine creation")
+    for warning in validate_notification_settings(settings):
+        logger.warning(warning)
     yield
     logger.info("BiteLane API shutting down")
 

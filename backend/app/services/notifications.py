@@ -4,12 +4,13 @@ import random
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from threading import Event
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 import httpx
 from pywebpush import WebPushException, webpush
-from sqlalchemy import or_, select
+from sqlalchemy import delete, exists, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -125,6 +126,7 @@ class HttpSupabaseRealtimeBroadcaster:
         self._client = httpx.Client(
             timeout=timeout_seconds,
             follow_redirects=False,
+            trust_env=False,
             transport=transport,
         )
 
@@ -156,7 +158,7 @@ class HttpSupabaseRealtimeBroadcaster:
 
 
 class PyWebPushSender:
-    """Dispatches VAPID-signed Web Push notifications with SSRF & redirect protection."""
+    """Dispatches VAPID-signed Web Push notifications with DNS-pinned SSRF protection."""
 
     def __init__(
         self,
@@ -165,11 +167,13 @@ class PyWebPushSender:
         vapid_subject: str,
         timeout_seconds: float = 10.0,
         resolve_dns: bool = True,
+        allowed_host_patterns: tuple[str, ...] = (),
     ) -> None:
         self._vapid_private_key = vapid_private_key
         self._vapid_subject = vapid_subject
         self._timeout_seconds = timeout_seconds
         self._resolve_dns = resolve_dns
+        self._allowed_host_patterns = allowed_host_patterns
 
     def send(
         self,
@@ -179,11 +183,10 @@ class PyWebPushSender:
         content_encoding: str,
         ttl: int,
     ) -> int:
-        endpoint = str(subscription_info.get("endpoint") or "")
-        validate_push_endpoint_url(endpoint, resolve_dns=self._resolve_dns)
         session = SafePushRequestsSession(
             timeout_seconds=self._timeout_seconds,
             resolve_dns=self._resolve_dns,
+            allowed_host_patterns=self._allowed_host_patterns,
         )
         try:
             response = webpush(
@@ -288,6 +291,10 @@ def _enqueue_event_with_deliveries(
     current_time = as_utc(now)
     event_id = uuid4()
     payload = payload_builder(order, event_id)
+
+    # Flush caller-owned changes (e.g., CommissionLedger, Order status) first so any
+    # outer race IntegrityError propagates to the caller instead of getting caught below.
+    db.flush()
 
     try:
         with db.begin_nested():
@@ -585,7 +592,11 @@ def claim_due_notification_delivery(
                     sub.auth_ciphertext,
                     settings,
                 )
-                validate_push_endpoint_url(decrypted_endpoint, resolve_dns=False)
+                validate_push_endpoint_url(
+                    decrypted_endpoint,
+                    resolve_dns=False,
+                    allowed_host_patterns=settings.push_allowed_host_pattern_list,
+                )
                 content_encoding = sub.content_encoding
             except PushCryptoError:
                 delivery.status = NotificationDeliveryStatus.DEAD_LETTER.value
@@ -810,7 +821,11 @@ def record_notification_outcome(
             .where(NotificationDelivery.id == job.delivery_id)
             .with_for_update()
         )
-        if delivery is None or delivery.lease_token != job.lease_token:
+        if (
+            delivery is None
+            or delivery.status != NotificationDeliveryStatus.PENDING.value
+            or delivery.lease_token != job.lease_token
+        ):
             return "stale"
 
         sub = (
@@ -881,31 +896,73 @@ def process_due_notifications(
     realtime_broadcaster_factory: Callable[[], RealtimeBroadcaster] | None = None,
     webpush_sender_factory: Callable[[], WebPushSender] | None = None,
     now: datetime | None = None,
+    stop_event: Event | None = None,
 ) -> NotificationBatchSummary:
     """Poll due notification deliveries, execute external I/O outside locks, and persist results."""
     current_time = as_utc(now or datetime.now(timezone.utc))
+    realtime_configured = realtime_broadcaster_factory is not None or (
+        bool(settings.supabase_url) and bool(settings.supabase_service_role_key)
+    )
+    push_configured = webpush_sender_factory is not None or (
+        bool(settings.vapid_private_key) and bool(settings.vapid_subject)
+    )
+
+    enabled_channels: list[str] = []
+    if realtime_configured:
+        enabled_channels.append(NotificationChannel.REALTIME.value)
+    if push_configured:
+        enabled_channels.append(NotificationChannel.PUSH.value)
+
+    realtime_skipped = False
+    push_skipped = False
+
     with session_factory() as db:
-        candidate_ids = list(
-            db.scalars(
+        if not realtime_configured:
+            has_pending_realtime = db.scalar(
                 select(NotificationDelivery.id)
                 .where(
                     NotificationDelivery.status == NotificationDeliveryStatus.PENDING.value,
-                    or_(
-                        NotificationDelivery.next_attempt_at.is_(None),
-                        NotificationDelivery.next_attempt_at <= current_time,
-                    ),
-                    or_(
-                        NotificationDelivery.lease_expires_at.is_(None),
-                        NotificationDelivery.lease_expires_at <= current_time,
-                    ),
+                    NotificationDelivery.channel == NotificationChannel.REALTIME.value,
                 )
-                .order_by(
-                    NotificationDelivery.next_attempt_at.asc().nullsfirst(),
-                    NotificationDelivery.id,
+                .limit(1)
+            )
+            realtime_skipped = has_pending_realtime is not None
+        if not push_configured:
+            has_pending_push = db.scalar(
+                select(NotificationDelivery.id)
+                .where(
+                    NotificationDelivery.status == NotificationDeliveryStatus.PENDING.value,
+                    NotificationDelivery.channel == NotificationChannel.PUSH.value,
                 )
-                .limit(settings.notification_batch_size)
-            ).all()
-        )
+                .limit(1)
+            )
+            push_skipped = has_pending_push is not None
+
+        if not enabled_channels:
+            candidate_ids = []
+        else:
+            candidate_ids = list(
+                db.scalars(
+                    select(NotificationDelivery.id)
+                    .where(
+                        NotificationDelivery.status == NotificationDeliveryStatus.PENDING.value,
+                        NotificationDelivery.channel.in_(enabled_channels),
+                        or_(
+                            NotificationDelivery.next_attempt_at.is_(None),
+                            NotificationDelivery.next_attempt_at <= current_time,
+                        ),
+                        or_(
+                            NotificationDelivery.lease_expires_at.is_(None),
+                            NotificationDelivery.lease_expires_at <= current_time,
+                        ),
+                    )
+                    .order_by(
+                        NotificationDelivery.next_attempt_at.asc().nullsfirst(),
+                        NotificationDelivery.id,
+                    )
+                    .limit(settings.notification_batch_size)
+                ).all()
+            )
 
     if not candidate_ids:
         return NotificationBatchSummary(
@@ -914,16 +971,9 @@ def process_due_notifications(
             retried_count=0,
             dead_letter_count=0,
             obsolete_count=0,
-            realtime_skipped=False,
-            push_skipped=False,
+            realtime_skipped=realtime_skipped,
+            push_skipped=push_skipped,
         )
-
-    realtime_configured = realtime_broadcaster_factory is not None or (
-        bool(settings.supabase_url) and bool(settings.supabase_service_role_key)
-    )
-    push_configured = webpush_sender_factory is not None or (
-        bool(settings.vapid_private_key) and bool(settings.vapid_subject)
-    )
 
     if realtime_broadcaster_factory is None and realtime_configured:
         realtime_broadcaster_factory = lambda: HttpSupabaseRealtimeBroadcaster(
@@ -937,6 +987,7 @@ def process_due_notifications(
             vapid_subject=settings.vapid_subject or "",
             timeout_seconds=settings.push_http_timeout_seconds,
             resolve_dns=True,
+            allowed_host_patterns=settings.push_allowed_host_pattern_list,
         )
 
     broadcaster: RealtimeBroadcaster | None = (
@@ -950,11 +1001,11 @@ def process_due_notifications(
     retried_count = 0
     dead_letter_count = 0
     obsolete_count = 0
-    realtime_skipped = False
-    push_skipped = False
 
     try:
         for delivery_id in candidate_ids:
+            if stop_event is not None and stop_event.is_set():
+                break
             try:
                 with session_factory() as db:
                     job, claim_state = claim_due_notification_delivery(
@@ -984,13 +1035,14 @@ def process_due_notifications(
                     assert sender is not None
                     outcome = _dispatch_push(job, sender)
 
+                outcome_time = current_time if now is not None else datetime.now(timezone.utc)
                 with session_factory() as db:
                     result = record_notification_outcome(
                         db,
                         job,
                         outcome,
                         settings,
-                        now=datetime.now(timezone.utc),
+                        now=outcome_time,
                     )
                 if result == "sent":
                     sent_count += 1
@@ -1019,3 +1071,69 @@ def process_due_notifications(
         realtime_skipped=realtime_skipped,
         push_skipped=push_skipped,
     )
+
+
+def prune_stale_notification_records(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+    batch_limit: int = 100,
+) -> tuple[int, int]:
+    """Delete bounded batches of expired terminal outbox events and long-revoked push subscriptions."""
+    current_time = as_utc(now or datetime.now(timezone.utc))
+    outbox_cutoff = current_time - timedelta(days=settings.notification_retention_days)
+    push_cutoff = current_time - timedelta(days=settings.push_revoked_retention_days)
+    limit = max(1, min(batch_limit, 500))
+
+    deleted_outbox = 0
+    deleted_subs = 0
+    with session_factory() as db:
+        pending_exists = exists().where(
+            NotificationDelivery.outbox_id == NotificationOutbox.id,
+            NotificationDelivery.status == NotificationDeliveryStatus.PENDING.value,
+        )
+        old_outbox_ids = list(
+            db.scalars(
+                select(NotificationOutbox.id)
+                .where(
+                    NotificationOutbox.created_at <= outbox_cutoff,
+                    ~pending_exists,
+                )
+                .order_by(NotificationOutbox.created_at.asc(), NotificationOutbox.id)
+                .limit(limit)
+            ).all()
+        )
+        if old_outbox_ids:
+            outbox_res = db.execute(
+                delete(NotificationOutbox).where(NotificationOutbox.id.in_(old_outbox_ids))
+            )
+            deleted_outbox = int(outbox_res.rowcount or 0)
+
+        referenced_pending_sub = exists().where(
+            NotificationDelivery.push_subscription_id == PushSubscription.id,
+            NotificationDelivery.status == NotificationDeliveryStatus.PENDING.value,
+        )
+        old_sub_ids = list(
+            db.scalars(
+                select(PushSubscription.id)
+                .where(
+                    PushSubscription.is_active.is_(False),
+                    PushSubscription.revoked_at.is_not(None),
+                    PushSubscription.revoked_at <= push_cutoff,
+                    ~referenced_pending_sub,
+                )
+                .order_by(PushSubscription.revoked_at.asc(), PushSubscription.id)
+                .limit(limit)
+            ).all()
+        )
+        if old_sub_ids:
+            sub_res = db.execute(
+                delete(PushSubscription).where(PushSubscription.id.in_(old_sub_ids))
+            )
+            deleted_subs = int(sub_res.rowcount or 0)
+
+        if deleted_outbox or deleted_subs:
+            db.commit()
+
+    return deleted_outbox, deleted_subs

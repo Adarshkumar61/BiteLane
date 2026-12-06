@@ -877,8 +877,8 @@ def verify_payment_attempt(
             description="Fixed 5% commission after verified captured payment",
         )
     )
-    enqueue_order_paid_event(db, order, now=order.paid_at)
     try:
+        enqueue_order_paid_event(db, order, now=order.paid_at)
         db.commit()
     except IntegrityError:
         db.rollback()
