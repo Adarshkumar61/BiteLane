@@ -34,12 +34,12 @@ Privileged business operations for every role run through the FastAPI backend. T
 ## Authentication
 
 - Supabase Auth manages identity.
-- Customer signup and sign-in use a verified mobile number and six-digit SMS OTP, with India (+91) as the default.
-- Email is optional profile information and is not required as the customer login identifier.
-- Existing email/password accounts remain usable; customers verify/link a phone only after signing into that existing account.
-- Phone verification is derived from Supabase Auth, never from client-supplied profile metadata.
-- FastAPI is the business-logic authority for account-gated and other privileged business operations.
-- PostgreSQL is the source of truth for business data.
+- **Google OAuth is the only initial customer login and signup method** via the single **Continue with Google** action; both new and returning customers use **Continue with Google**.
+- Google handles authentication; customers never manually enter passwords, and SMS OTP / email OTP flows are disabled/not used so no SMS provider is required at launch.
+- First-time customers complete their profile after signing in by manually entering their full name, Indian mobile number, and required default profile location/address (`campus` or `outside`). Saved default profile location details do not replace the mandatory per-order Campus / Outside Campus pickup location snapshot (`order_location_type`, `customer_location`) required at checkout.
+- Manually entered mobile numbers remain **unverified** (`phone_verified = false`). Phone verification is never fabricated from a Google email address, user metadata, or manual mobile number entry; updating a mobile number clears stale verification state, and verified phone status may only come from Supabase Auth itself.
+- **Existing-account continuity and recovery:** BiteLane never silently merges separate `auth.users` accounts or transfers historical orders, refunds, restaurant memberships, or admin permissions based on matching email addresses or phone strings. Existing Google OAuth users (and accounts whose Supabase-verified email auto-links under Supabase Auth) keep their existing `auth.users.id`; disconnected **phone-OTP-only** accounts (customer, restaurant owner, manager, staff, or admin) without a linked Google identity or matching verified email cannot self-authenticate through **Continue with Google** out-of-the-box and require operator-verified, out-of-band identity linking via Supabase Auth Admin onto the existing `auth.users.id` before switching to Google sign-in.
+- FastAPI is the business-logic authority for account-gated and other privileged business operations (`GET /auth/me` and backend membership/status/role enforcement), and PostgreSQL is the source of truth for business data.
 
 Authentication, session-gated dashboards, and role enforcement are out of scope for Phase 1.
 
