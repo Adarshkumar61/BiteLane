@@ -48,6 +48,11 @@ def test_migration_0011_metadata_and_rls_clauses() -> None:
     assert "ix_notification_deliveries_pending_due" in source
     assert "bitelane_realtime_customer_select" in source
     assert "bitelane_realtime_restaurant_select" in source
+    assert "realtime.messages.extension = 'broadcast'" in source
+    assert "c.relrowsecurity" in source
+    assert "Cannot enable RLS on realtime.messages" in source
+    assert "lacks permission to replace or create Broadcast SELECT RLS policies" in source
+    assert "lacks permission to drop Realtime RLS policies" in source
     assert "FOR INSERT" not in source
 
 

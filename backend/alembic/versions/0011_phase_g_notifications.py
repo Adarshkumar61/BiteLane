@@ -224,7 +224,7 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(
             ["push_subscription_id"],
             ["push_subscriptions.id"],
-            name="fk_notification_deliveries_push_subscription_id_push_subscriptions",
+            name="fk_notification_deliveries_push_sub_id",
             ondelete="SET NULL",
         ),
         sa.PrimaryKeyConstraint("id", name="pk_notification_deliveries"),
@@ -279,23 +279,70 @@ def upgrade() -> None:
         op.execute(
             """
             DO $block$
+            DECLARE
+                v_messages_oid oid;
+                v_rls_enabled boolean;
+                v_owner_role name;
+                v_has_topic_fn boolean;
+                v_has_uid_fn boolean;
+                v_can_alter_owner boolean;
             BEGIN
-                IF to_regclass('realtime.messages') IS NOT NULL
-                   AND EXISTS (
-                       SELECT 1
-                       FROM pg_proc AS p
-                       INNER JOIN pg_namespace AS n ON n.oid = p.pronamespace
-                       WHERE n.nspname = 'realtime' AND p.proname = 'topic'
-                   )
-                   AND EXISTS (
-                       SELECT 1
-                       FROM pg_proc AS p
-                       INNER JOIN pg_namespace AS n ON n.oid = p.pronamespace
-                       WHERE n.nspname = 'auth' AND p.proname = 'uid'
-                   )
-                THEN
-                    ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+                SELECT
+                    c.oid,
+                    c.relrowsecurity,
+                    pg_get_userbyid(c.relowner)::name
+                INTO
+                    v_messages_oid,
+                    v_rls_enabled,
+                    v_owner_role
+                FROM pg_class AS c
+                INNER JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'realtime'
+                  AND c.relname = 'messages'
+                  AND c.relkind IN ('r', 'p');
 
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_proc AS p
+                    INNER JOIN pg_namespace AS n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'realtime' AND p.proname = 'topic'
+                ) INTO v_has_topic_fn;
+
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_proc AS p
+                    INNER JOIN pg_namespace AS n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'auth' AND p.proname = 'uid'
+                ) INTO v_has_uid_fn;
+
+                IF v_messages_oid IS NULL OR NOT v_has_topic_fn OR NOT v_has_uid_fn THEN
+                    RETURN;
+                END IF;
+
+                IF NOT COALESCE(v_rls_enabled, false) THEN
+                    SELECT (
+                        pg_has_role(current_user, v_owner_role, 'MEMBER')
+                        OR EXISTS (
+                            SELECT 1
+                            FROM pg_roles
+                            WHERE rolname = current_user
+                              AND rolsuper
+                        )
+                    ) INTO v_can_alter_owner;
+
+                    IF NOT COALESCE(v_can_alter_owner, false) THEN
+                        RAISE EXCEPTION
+                            'Cannot enable RLS on realtime.messages: role % is not a member of owner role %.',
+                            current_user,
+                            v_owner_role
+                            USING ERRCODE = '42501',
+                                  HINT = 'Enable RLS on realtime.messages using an owner or Supabase admin role before running migration 0011_phase_g_notifications.';
+                    END IF;
+
+                    ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+                END IF;
+
+                BEGIN
                     DROP POLICY IF EXISTS bitelane_realtime_customer_select
                         ON realtime.messages;
                     CREATE POLICY bitelane_realtime_customer_select
@@ -303,7 +350,8 @@ def upgrade() -> None:
                         FOR SELECT
                         TO authenticated
                         USING (
-                            (SELECT auth.uid()) IS NOT NULL
+                            realtime.messages.extension = 'broadcast'
+                            AND (SELECT auth.uid()) IS NOT NULL
                             AND realtime.topic() = ('customer:' || (SELECT auth.uid())::text)
                             AND EXISTS (
                                 SELECT 1
@@ -319,7 +367,8 @@ def upgrade() -> None:
                         FOR SELECT
                         TO authenticated
                         USING (
-                            (SELECT auth.uid()) IS NOT NULL
+                            realtime.messages.extension = 'broadcast'
+                            AND (SELECT auth.uid()) IS NOT NULL
                             AND EXISTS (
                                 SELECT 1
                                 FROM public.restaurant_members AS rm
@@ -331,7 +380,14 @@ def upgrade() -> None:
                                   AND realtime.topic() = ('restaurant:' || rm.restaurant_id::text)
                             )
                         );
-                END IF;
+                EXCEPTION
+                    WHEN insufficient_privilege THEN
+                        RAISE EXCEPTION
+                            'Role % lacks permission to replace or create Broadcast SELECT RLS policies on realtime.messages (table owner: %). Apply the realtime.messages SELECT policies using an owner or Supabase admin role.',
+                            current_user,
+                            v_owner_role
+                            USING ERRCODE = '42501';
+                END;
             END;
             $block$;
             """
@@ -343,13 +399,55 @@ def downgrade() -> None:
         op.execute(
             """
             DO $block$
+            DECLARE
+                v_messages_oid oid;
+                v_owner_role name;
+                v_has_policies boolean;
             BEGIN
-                IF to_regclass('realtime.messages') IS NOT NULL THEN
+                SELECT
+                    c.oid,
+                    pg_get_userbyid(c.relowner)::name
+                INTO
+                    v_messages_oid,
+                    v_owner_role
+                FROM pg_class AS c
+                INNER JOIN pg_namespace AS n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'realtime'
+                  AND c.relname = 'messages'
+                  AND c.relkind IN ('r', 'p');
+
+                IF v_messages_oid IS NULL THEN
+                    RETURN;
+                END IF;
+
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_policies
+                    WHERE schemaname = 'realtime'
+                      AND tablename = 'messages'
+                      AND policyname IN (
+                          'bitelane_realtime_customer_select',
+                          'bitelane_realtime_restaurant_select'
+                      )
+                ) INTO v_has_policies;
+
+                IF NOT COALESCE(v_has_policies, false) THEN
+                    RETURN;
+                END IF;
+
+                BEGIN
                     DROP POLICY IF EXISTS bitelane_realtime_restaurant_select
                         ON realtime.messages;
                     DROP POLICY IF EXISTS bitelane_realtime_customer_select
                         ON realtime.messages;
-                END IF;
+                EXCEPTION
+                    WHEN insufficient_privilege THEN
+                        RAISE EXCEPTION
+                            'Role % lacks permission to drop Realtime RLS policies on realtime.messages (table owner: %). Drop bitelane_realtime_customer_select and bitelane_realtime_restaurant_select using an owner or Supabase admin role before downgrading.',
+                            current_user,
+                            v_owner_role
+                            USING ERRCODE = '42501';
+                END;
             END;
             $block$;
             """
