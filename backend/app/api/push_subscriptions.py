@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_profile
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, validate_vapid_key_pair
 from app.db.session import get_db
 from app.models import Profile, PushSubscription
 from app.services.db_concurrency import run_with_concurrency_retry
@@ -109,6 +109,14 @@ def get_push_status(
         and settings.vapid_private_key
         and settings.vapid_subject
     )
+    if push_configured and settings.is_production:
+        try:
+            validate_vapid_key_pair(
+                settings.vapid_public_key or "",
+                settings.vapid_private_key or "",
+            )
+        except ValueError:
+            push_configured = False
     return PushStatusResponse(
         push_configured=push_configured,
         vapid_public_key=settings.vapid_public_key.strip() if push_configured and settings.vapid_public_key else None,

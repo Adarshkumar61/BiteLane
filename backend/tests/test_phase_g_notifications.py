@@ -35,6 +35,7 @@ from app.core.config import (
     get_settings,
     parse_push_allowed_host_patterns,
     validate_notification_settings,
+    validate_vapid_key_pair,
 )
 from app.db.base import Base
 from app.db.session import get_db
@@ -1678,3 +1679,257 @@ def test_push_allowlist_consistent_across_registration_and_outbound_dispatch(
     )
     assert status_code == 201
     assert captured_urls == [custom_endpoint]
+
+
+def test_vapid_key_pair_validation_and_prod_push_status_guard(phase_g_env) -> None:
+    session_factory, _ = phase_g_env
+    key_a = ec.generate_private_key(ec.SECP256R1())
+    pub_a = (
+        base64.urlsafe_b64encode(
+            key_a.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+    priv_a = (
+        base64.urlsafe_b64encode(key_a.private_numbers().private_value.to_bytes(32, "big"))
+        .decode("ascii")
+        .rstrip("=")
+    )
+    priv_a_pem = (
+        key_a.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        .decode("ascii")
+    )
+
+    key_b = ec.generate_private_key(ec.SECP256R1())
+    pub_b = (
+        base64.urlsafe_b64encode(
+            key_b.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+
+    # Matching raw & PEM pairs succeed cleanly.
+    validate_vapid_key_pair(pub_a, priv_a)
+    validate_vapid_key_pair(pub_a, priv_a_pem)
+    assert (
+        validate_notification_settings(
+            Settings(
+                _env_file=None,
+                app_env="production",
+                push_subscription_encryption_key="prod-enc-key",
+                pickup_code_secret="prod-pickup-key",
+                vapid_public_key=pub_a,
+                vapid_private_key=priv_a,
+                vapid_subject="mailto:alerts@bitelane.test",
+                supabase_url="https://example.supabase.co",
+            )
+        )
+        == []
+    )
+
+    # Mismatched or malformed VAPID keys fail closed in production, warn in development.
+    with pytest.raises(RuntimeError, match="does not match"):
+        validate_notification_settings(
+            Settings(
+                _env_file=None,
+                app_env="production",
+                push_subscription_encryption_key="prod-enc-key",
+                vapid_public_key=pub_b,
+                vapid_private_key=priv_a,
+                vapid_subject="mailto:alerts@bitelane.test",
+            )
+        )
+
+    dev_warnings = validate_notification_settings(
+        Settings(
+            _env_file=None,
+            app_env="development",
+            push_subscription_encryption_key="dev-enc-key",
+            vapid_public_key=pub_b,
+            vapid_private_key=priv_a,
+            vapid_subject="mailto:alerts@bitelane.test",
+        )
+    )
+    assert any("does not match" in warning for warning in dev_warnings)
+
+    # /push/status fails closed (push_configured=False, no key leaked) on mismatched prod VAPID keys.
+    user_id = uuid4()
+    with session_factory() as db:
+        db.add(Profile(id=user_id, role="customer", email="vapid-guard@test.local"))
+        db.commit()
+
+    bad_prod = Settings(
+        _env_file=None,
+        app_env="production",
+        push_subscription_encryption_key="prod-enc-key",
+        pickup_code_secret="prod-pickup-key",
+        vapid_public_key=pub_b,
+        vapid_private_key=priv_a,
+        vapid_subject="mailto:alerts@bitelane.test",
+    )
+    app = FastAPI()
+    app.include_router(push_api.router)
+    app.dependency_overrides[get_settings] = lambda: bad_prod
+    app.dependency_overrides[get_current_profile] = lambda: Profile(id=user_id, role="customer")
+    with session_factory() as db:
+        app.dependency_overrides[get_db] = lambda: db
+        with TestClient(app) as client:
+            resp = client.get("/push/status")
+            assert resp.status_code == 200
+            assert resp.json()["push_configured"] is False
+            assert resp.json()["vapid_public_key"] is None
+
+
+def test_disabled_profile_excluded_from_push_enqueue_and_dispatch_and_invalid_allowlist_isolated(
+    phase_g_env,
+) -> None:
+    session_factory, base_settings = phase_g_env
+    now = datetime(2026, 12, 5, 17, 0, 0, tzinfo=timezone.utc)
+
+    with session_factory() as db:
+        customer, owner, staff, restaurant, order, _ = _seed_order_graph(
+            db,
+            order_status=OrderStatus.PENDING_ACCEPTANCE.value,
+            payment_status=PaymentStatus.SUCCESS.value,
+            paid_at=now,
+        )
+        # Disable customer before enqueue; disable staff after enqueue.
+        customer.disabled_at = now
+        _save_push_subscription(
+            db,
+            user_id=customer.id,
+            endpoint="https://fcm.googleapis.com/fcm/send/disabled-cust",
+            settings=base_settings,
+        )
+        _save_push_subscription(
+            db,
+            user_id=owner.id,
+            endpoint="https://fcm.googleapis.com/fcm/send/active-owner",
+            settings=base_settings,
+        )
+        staff_sub = _save_push_subscription(
+            db,
+            user_id=staff.id,
+            endpoint="https://fcm.googleapis.com/fcm/send/to-disable-staff",
+            settings=base_settings,
+        )
+        outbox = NotificationOutbox(
+            id=uuid4(),
+            event_type=NotificationEventType.ORDER_PAID.value,
+            dedup_key="disabled-staff-suppression",
+            order_id=order.id,
+            restaurant_id=restaurant.id,
+            customer_id=customer.id,
+            topic=f"restaurant:{restaurant.id}",
+            payload_json=json.dumps({"event_id": "evt-dis", "order_id": str(order.id)}),
+            created_at=now,
+        )
+        db.add(outbox)
+        db.flush()
+        rt_delivery = NotificationDelivery(
+            outbox_id=outbox.id,
+            channel=NotificationChannel.REALTIME.value,
+            target_key=f"topic:restaurant:{restaurant.id}",
+            status=NotificationDeliveryStatus.PENDING.value,
+            next_attempt_at=now,
+        )
+        staff_delivery = NotificationDelivery(
+            outbox_id=outbox.id,
+            channel=NotificationChannel.PUSH.value,
+            push_subscription_id=staff_sub.id,
+            target_key=f"push:{staff_sub.id}",
+            status=NotificationDeliveryStatus.PENDING.value,
+            next_attempt_at=now,
+        )
+        db.add_all([rt_delivery, staff_delivery])
+        # Transition order to READY on a second order? Or test enqueue_order_ready_event on disabled customer directly:
+        ready_order = Order(
+            id=uuid4(),
+            order_number="BL-DIS-READY",
+            customer_id=customer.id,
+            restaurant_id=restaurant.id,
+            subtotal=Decimal("50.00"),
+            commission_amount=Decimal("2.50"),
+            restaurant_amount=Decimal("47.50"),
+            total_amount=Decimal("50.00"),
+            order_status=OrderStatus.READY_FOR_PICKUP.value,
+            payment_status=PaymentStatus.SUCCESS.value,
+            paid_at=now,
+        )
+        db.add(ready_order)
+        db.flush()
+        from app.services.notifications import enqueue_order_ready_event
+
+        ready_outbox = enqueue_order_ready_event(db, ready_order, now=now)
+        assert ready_outbox is not None
+        staff.disabled_at = now
+        db.commit()
+        ready_outbox_id = ready_outbox.id
+        staff_delivery_id = staff_delivery.id
+        rt_delivery_id = rt_delivery.id
+
+    with session_factory() as db:
+        ready_push_deliveries = db.scalars(
+            select(NotificationDelivery).where(
+                NotificationDelivery.outbox_id == ready_outbox_id,
+                NotificationDelivery.channel == NotificationChannel.PUSH.value,
+            )
+        ).all()
+        assert ready_push_deliveries == []
+
+    # Even with malformed PUSH_ALLOWED_HOST_PATTERNS, Realtime still dispatches while disabled staff push is suppressed.
+    rt_calls: list[str] = []
+
+    class _FakeRT:
+        def broadcast(self, *, topic: str, event: str, payload: dict[str, Any]) -> int:
+            rt_calls.append(topic)
+            return 202
+
+        def close(self) -> None:
+            pass
+
+    bad_push_settings = base_settings.model_copy(
+        update={"push_allowed_host_patterns": "*.bad-wildcard.com"}
+    )
+    summary = process_due_notifications(
+        session_factory,
+        bad_push_settings,
+        realtime_broadcaster_factory=_FakeRT,
+        now=now,
+    )
+    assert summary.realtime_skipped is False
+    assert summary.sent_count == 2  # both pending realtime events dispatched cleanly
+    assert len(rt_calls) == 2
+
+    # When push sender is enabled, disabled staff delivery resolves to obsolete ('user_disabled').
+    summary_push = process_due_notifications(
+        session_factory,
+        base_settings,
+        realtime_broadcaster_factory=_FakeRT,
+        webpush_sender_factory=lambda: type(
+            "_DummyPush",
+            (),
+            {"send": staticmethod(lambda **_kw: 201)},
+        )(),
+        now=now,
+    )
+    assert summary_push.obsolete_count == 1
+    with session_factory() as db:
+        refreshed_staff = db.get(NotificationDelivery, staff_delivery_id)
+        refreshed_rt = db.get(NotificationDelivery, rt_delivery_id)
+        assert refreshed_rt is not None and refreshed_rt.status == NotificationDeliveryStatus.SENT.value
+        assert refreshed_staff is not None
+        assert refreshed_staff.status == NotificationDeliveryStatus.OBSOLETE.value
+        assert refreshed_staff.last_error_code == "user_disabled"

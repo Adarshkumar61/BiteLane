@@ -1,3 +1,5 @@
+import base64
+import binascii
 import ipaddress
 import re
 import socket
@@ -5,8 +7,11 @@ from decimal import Decimal
 from functools import lru_cache
 from typing import List, Optional
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from py_vapid import Vapid02
 
 
 PLATFORM_COMMISSION_RATE = Decimal("0.05")
@@ -203,6 +208,53 @@ class Settings(BaseSettings):
         return self.app_env.lower() in {"prod", "production"}
 
 
+def validate_vapid_key_pair(public_key: str, private_key: str) -> None:
+    """Validate that VAPID public and private keys are valid matching ECDSA P-256 keys."""
+    pub_clean = public_key.strip()
+    priv_clean = private_key.strip()
+    if not pub_clean or not priv_clean:
+        raise ValueError("VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must not be empty.")
+
+    pub_padding = "=" * (-len(pub_clean) % 4)
+    try:
+        pub_bytes = base64.urlsafe_b64decode(pub_clean + pub_padding)
+    except (binascii.Error, ValueError) as error:
+        raise ValueError("VAPID_PUBLIC_KEY is not valid base64url.") from error
+
+    if len(pub_bytes) != 65 or pub_bytes[0] != 0x04:
+        raise ValueError(
+            "VAPID_PUBLIC_KEY must be a 65-byte uncompressed P-256 public key."
+        )
+    try:
+        ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), pub_bytes)
+    except ValueError as error:
+        raise ValueError("VAPID_PUBLIC_KEY is not a valid P-256 EC public point.") from error
+
+    try:
+        if "BEGIN" in priv_clean:
+            normalized_pem = priv_clean.replace("\\n", "\n").encode("utf-8")
+            loaded_priv = serialization.load_pem_private_key(normalized_pem, password=None)
+            if not isinstance(loaded_priv, ec.EllipticCurvePrivateKey) or not isinstance(
+                loaded_priv.curve, ec.SECP256R1
+            ):
+                raise ValueError("VAPID_PRIVATE_KEY must be an ECDSA P-256 private key.")
+            derived_pub = loaded_priv.public_key()
+        else:
+            vapid = Vapid02.from_string(priv_clean)
+            derived_pub = vapid.public_key
+    except ValueError:
+        raise
+    except Exception as error:
+        raise ValueError("VAPID_PRIVATE_KEY could not be parsed as an ECDSA P-256 key.") from error
+
+    derived_bytes = derived_pub.public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+    if derived_bytes != pub_bytes:
+        raise ValueError("VAPID_PUBLIC_KEY does not match VAPID_PRIVATE_KEY.")
+
+
 def validate_notification_settings(settings: Settings) -> list[str]:
     """Validate notification encryption, VAPID, and Realtime transport settings.
 
@@ -238,6 +290,17 @@ def validate_notification_settings(settings: Settings) -> list[str]:
         vapid_subject.startswith("mailto:") or vapid_subject.startswith("https://")
     ):
         raise RuntimeError("VAPID_SUBJECT must start with 'mailto:' or 'https://'.")
+
+    if all(vapid_fields):
+        try:
+            validate_vapid_key_pair(
+                settings.vapid_public_key or "",
+                settings.vapid_private_key or "",
+            )
+        except ValueError as error:
+            if settings.is_production:
+                raise RuntimeError(str(error)) from error
+            warnings.append(str(error))
 
     if settings.is_production:
         if not enc_key:

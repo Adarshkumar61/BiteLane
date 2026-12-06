@@ -286,6 +286,7 @@ def upgrade() -> None:
                 v_has_topic_fn boolean;
                 v_has_uid_fn boolean;
                 v_can_alter_owner boolean;
+                v_preapplied_count integer;
             BEGIN
                 SELECT
                     c.oid,
@@ -319,17 +320,17 @@ def upgrade() -> None:
                     RETURN;
                 END IF;
 
-                IF NOT COALESCE(v_rls_enabled, false) THEN
-                    SELECT (
-                        pg_has_role(current_user, v_owner_role, 'MEMBER')
-                        OR EXISTS (
-                            SELECT 1
-                            FROM pg_roles
-                            WHERE rolname = current_user
-                              AND rolsuper
-                        )
-                    ) INTO v_can_alter_owner;
+                SELECT (
+                    pg_has_role(current_user, v_owner_role, 'MEMBER')
+                    OR EXISTS (
+                        SELECT 1
+                        FROM pg_roles
+                        WHERE rolname = current_user
+                          AND rolsuper
+                    )
+                ) INTO v_can_alter_owner;
 
+                IF NOT COALESCE(v_rls_enabled, false) THEN
                     IF NOT COALESCE(v_can_alter_owner, false) THEN
                         RAISE EXCEPTION
                             'Cannot enable RLS on realtime.messages: role % is not a member of owner role %.',
@@ -340,6 +341,23 @@ def upgrade() -> None:
                     END IF;
 
                     ALTER TABLE realtime.messages ENABLE ROW LEVEL SECURITY;
+                END IF;
+
+                IF NOT COALESCE(v_can_alter_owner, false) THEN
+                    SELECT COUNT(*)
+                    INTO v_preapplied_count
+                    FROM pg_policies
+                    WHERE schemaname = 'realtime'
+                      AND tablename = 'messages'
+                      AND cmd = 'SELECT'
+                      AND policyname IN (
+                          'bitelane_realtime_customer_select',
+                          'bitelane_realtime_restaurant_select'
+                      );
+
+                    IF v_preapplied_count = 2 THEN
+                        RETURN;
+                    END IF;
                 END IF;
 
                 BEGIN

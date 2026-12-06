@@ -965,6 +965,29 @@ def test_migration_0011_postgres_rls_disabled_and_permission_error_paths(
                 """
             ).scalar_one()
             assert rls_after is True
+
+        # Case 4: RLS and both policies already pre-applied by owner_role -> non-owner migrator succeeds cleanly.
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'DROP TABLE "{pub_schema}".notification_deliveries')
+            conn.exec_driver_sql(f'DROP TABLE "{pub_schema}".notification_outbox')
+            conn.exec_driver_sql(f'DROP TABLE "{pub_schema}".push_subscriptions')
+            conn.exec_driver_sql(f'GRANT CREATE ON SCHEMA "{pub_schema}" TO "{migrator_role}"')
+            conn.exec_driver_sql(
+                f'GRANT REFERENCES ON "{pub_schema}".profiles, "{pub_schema}".restaurants, "{pub_schema}".orders TO "{migrator_role}"'
+            )
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{migrator_role}"')
+            conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+            _run_0011_in_isolated_schemas(
+                conn,
+                direction="upgrade",
+                public_schema=pub_schema,
+                realtime_schema=rt_schema,
+                auth_schema=auth_schema,
+                authenticated_role=auth_role,
+                monkeypatch=monkeypatch,
+            )
+            conn.exec_driver_sql("RESET ROLE")
+            assert "push_subscriptions" in set(inspect(conn).get_table_names(schema=pub_schema))
     finally:
         with engine.begin() as conn:
             conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{pub_schema}" CASCADE')

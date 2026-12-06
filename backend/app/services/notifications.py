@@ -24,6 +24,7 @@ from app.models import (
     Order,
     OrderStatus,
     PaymentStatus,
+    Profile,
     PushSubscription,
     Restaurant,
     RestaurantMember,
@@ -364,6 +365,10 @@ def enqueue_order_paid_event(
         db.scalars(
             select(PushSubscription.id)
             .join(
+                Profile,
+                Profile.id == PushSubscription.user_id,
+            )
+            .join(
                 RestaurantMember,
                 RestaurantMember.user_id == PushSubscription.user_id,
             )
@@ -374,6 +379,7 @@ def enqueue_order_paid_event(
             .where(
                 RestaurantMember.restaurant_id == order.restaurant_id,
                 Restaurant.status == RestaurantStatus.APPROVED.value,
+                Profile.disabled_at.is_(None),
                 PushSubscription.is_active.is_(True),
             )
             .order_by(PushSubscription.id)
@@ -411,8 +417,13 @@ def enqueue_order_ready_event(
     push_sub_ids = list(
         db.scalars(
             select(PushSubscription.id)
+            .join(
+                Profile,
+                Profile.id == PushSubscription.user_id,
+            )
             .where(
                 PushSubscription.user_id == order.customer_id,
+                Profile.disabled_at.is_(None),
                 PushSubscription.is_active.is_(True),
             )
             .order_by(PushSubscription.id)
@@ -453,6 +464,14 @@ def _check_delivery_relevance(
     if delivery.channel == NotificationChannel.PUSH.value:
         if sub is None or not sub.is_active:
             return "subscription_inactive"
+        is_disabled_user = db.scalar(
+            select(Profile.id).where(
+                Profile.id == sub.user_id,
+                Profile.disabled_at.is_not(None),
+            )
+        )
+        if is_disabled_user is not None:
+            return "user_disabled"
         if outbox.event_type == NotificationEventType.ORDER_PAID.value:
             membership_id = db.scalar(
                 select(RestaurantMember.id)
@@ -605,7 +624,7 @@ def claim_due_notification_delivery(
                 delivery.next_attempt_at = None
                 db.commit()
                 return None, "dead_letter"
-            except PushEndpointValidationError:
+            except (PushEndpointValidationError, ValueError):
                 delivery.status = NotificationDeliveryStatus.DEAD_LETTER.value
                 delivery.last_error_code = "invalid_push_endpoint"
                 _clear_delivery_lease(delivery)
@@ -903,8 +922,21 @@ def process_due_notifications(
     realtime_configured = realtime_broadcaster_factory is not None or (
         bool(settings.supabase_url) and bool(settings.supabase_service_role_key)
     )
+    allowed_push_patterns: tuple[str, ...] | None = None
+    push_allowlist_valid = True
+    if webpush_sender_factory is None:
+        try:
+            allowed_push_patterns = settings.push_allowed_host_pattern_list
+        except ValueError as error:
+            push_allowlist_valid = False
+            logger.warning(
+                "Invalid PUSH_ALLOWED_HOST_PATTERNS configuration; skipping push dispatch",
+                extra={"error_type": type(error).__name__},
+            )
     push_configured = webpush_sender_factory is not None or (
-        bool(settings.vapid_private_key) and bool(settings.vapid_subject)
+        push_allowlist_valid
+        and bool(settings.vapid_private_key)
+        and bool(settings.vapid_subject)
     )
 
     enabled_channels: list[str] = []
@@ -982,12 +1014,13 @@ def process_due_notifications(
             timeout_seconds=settings.realtime_http_timeout_seconds,
         )
     if webpush_sender_factory is None and push_configured:
+        assert allowed_push_patterns is not None
         webpush_sender_factory = lambda: PyWebPushSender(
             vapid_private_key=settings.vapid_private_key or "",
             vapid_subject=settings.vapid_subject or "",
             timeout_seconds=settings.push_http_timeout_seconds,
             resolve_dns=True,
-            allowed_host_patterns=settings.push_allowed_host_pattern_list,
+            allowed_host_patterns=allowed_push_patterns,
         )
 
     broadcaster: RealtimeBroadcaster | None = (
