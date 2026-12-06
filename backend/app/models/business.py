@@ -127,6 +127,20 @@ class Profile(TimestampMixin, Base):
     __tablename__ = "profiles"
     __table_args__ = (
         CheckConstraint("role IN ('customer', 'admin')", name="ck_profiles_role"),
+        CheckConstraint(
+            "default_location_type IS NULL OR default_location_type IN ('campus', 'outside')",
+            name="ck_profiles_default_location_type",
+        ),
+        CheckConstraint(
+            "default_location IS NULL OR "
+            "(length(trim(default_location)) > 0 AND length(default_location) <= 500)",
+            name="ck_profiles_default_location_nonblank",
+        ),
+        CheckConstraint(
+            "(default_location_type IS NULL AND default_location IS NULL) OR "
+            "(default_location_type IS NOT NULL AND default_location IS NOT NULL)",
+            name="ck_profiles_location_fields_paired",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -139,6 +153,10 @@ class Profile(TimestampMixin, Base):
     phone: Mapped[Optional[str]] = mapped_column(String(32))
     verified_phone: Mapped[Optional[str]] = mapped_column(String(32))
     phone_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    default_location_type: Mapped[Optional[str]] = mapped_column(String(16))
+    default_location: Mapped[Optional[str]] = mapped_column(String(500))
+    profile_completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    disabled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     role: Mapped[str] = mapped_column(
         String(16),
         nullable=False,

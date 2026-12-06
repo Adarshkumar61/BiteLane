@@ -64,14 +64,9 @@ export function SiteHeader() {
                 </Link>
               </>
             ) : (
-              <>
-                <Link to="/login" className="px-3 py-2 text-sm font-semibold">
-                  Sign in
-                </Link>
-                <Link to="/signup" className={buttonClassName('primary', 'px-4 py-2')}>
-                  Sign up
-                </Link>
-              </>
+              <Link to="/login" className={buttonClassName('primary', 'px-4 py-2')}>
+                Sign in
+              </Link>
             )
           ) : null}
           <button

@@ -76,6 +76,7 @@ from app.services.rate_limit import (
     pickup_code_read_rate_limiter,
     pickup_reissue_rate_limiter,
     pickup_verify_rate_limiter,
+    profile_update_rate_limiter,
 )
 from app.services.razorpay_client import RazorpayClient
 
@@ -85,6 +86,7 @@ def reset_rate_limiters() -> None:
     pickup_code_read_rate_limiter.reset()
     pickup_verify_rate_limiter.reset()
     pickup_reissue_rate_limiter.reset()
+    profile_update_rate_limiter.reset()
 
 SUPABASE_URL = "https://example-project.supabase.co"
 SUPABASE_ISSUER = f"{SUPABASE_URL}/auth/v1"
@@ -305,8 +307,14 @@ def test_valid_access_token_returns_database_profile(
         "full_name": None,
         "email": None,
         "phone": None,
+        "phone_verified": False,
         "verified_phone": None,
         "phone_verified_at": None,
+        "default_location_type": None,
+        "default_location": None,
+        "profile_completed": False,
+        "profile_completed_at": None,
+        "has_restaurant_access": False,
         "role": "customer",
     }
 
@@ -7396,3 +7404,428 @@ def test_main_app_security_headers_and_request_size_limit(
             headers={"Content-Type": "application/json"},
         )
         assert oversized.status_code == 413
+
+
+def test_google_oauth_profile_completion_unverified_phone_and_idempotency(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    profile = add_profile(db_session, user_id)
+    profile.full_name = "Asha Rao"
+    profile.email = "asha@example.com"
+    db_session.commit()
+
+    # Client-supplied verified flags or roles must never grant completion before DB save.
+    spoof_token = token_factory(
+        user_id,
+        additional_claims={"phone_verified": True, "user_metadata": {"role": "admin"}},
+    )
+    me_before = client.get("/auth/me", headers=bearer(spoof_token))
+    assert me_before.status_code == 200
+    assert me_before.json()["profile_completed"] is False
+    assert me_before.json()["phone_verified"] is False
+    assert me_before.json()["role"] == "customer"
+
+    # Invalid Indian mobile numbers and blank fields are rejected.
+    for bad_phone in ("1234567890", "98765", "+14155551234", "98765abcde"):
+        bad_resp = client.put(
+            "/auth/me/profile",
+            headers=bearer(spoof_token),
+            json={
+                "full_name": "Asha Rao",
+                "phone": bad_phone,
+                "default_location_type": "campus",
+                "default_location": "Main Gate",
+            },
+        )
+        assert bad_resp.status_code == 422
+
+    # Valid completion normalizes Indian mobile to +91 without marking it OTP-verified.
+    complete_resp = client.put(
+        "/auth/me/profile",
+        headers=bearer(spoof_token),
+        json={
+            "full_name": "  Asha   Rao  ",
+            "phone": "098765-43210",
+            "default_location_type": "campus",
+            "default_location": "Hostel 4 Gate",
+        },
+    )
+    assert complete_resp.status_code == 200
+    assert complete_resp.headers["cache-control"] == "no-store, private"
+    assert complete_resp.headers["pragma"] == "no-cache"
+    body = complete_resp.json()
+    assert body["full_name"] == "Asha Rao"
+    assert body["phone"] == "+919876543210"
+    assert body["phone_verified"] is False
+    assert body["verified_phone"] is None
+    assert body["phone_verified_at"] is None
+    assert body["default_location_type"] == "campus"
+    assert body["default_location"] == "Hostel 4 Gate"
+    assert body["profile_completed"] is True
+    first_completed_at = body["profile_completed_at"]
+    assert first_completed_at is not None
+    assert body["role"] == "customer"
+
+    # Repeated submission (e.g. callback retry or double submit) stays idempotent and keeps 1 profile.
+    repeat_resp = client.put(
+        "/auth/me/profile",
+        headers=bearer(spoof_token),
+        json={
+            "full_name": "Asha Rao",
+            "phone": "+91 98765 43210",
+            "default_location_type": "campus",
+            "default_location": "Hostel 4 Gate",
+        },
+    )
+    assert repeat_resp.status_code == 200
+    assert repeat_resp.json()["profile_completed_at"] == first_completed_at
+    assert len(db_session.scalars(select(Profile)).all()) == 1
+
+    # User can self-update phone/address via PATCH; phone remains unverified.
+    patch_resp = client.patch(
+        "/auth/me/profile",
+        headers=bearer(spoof_token),
+        json={
+            "phone": "9123456789",
+            "default_location_type": "outside",
+            "default_location": "Opposite East Gate",
+        },
+    )
+    assert patch_resp.status_code == 200
+    patch_body = patch_resp.json()
+    assert patch_body["phone"] == "+919123456789"
+    assert patch_body["phone_verified"] is False
+    assert patch_body["default_location_type"] == "outside"
+    assert patch_body["default_location"] == "Opposite East Gate"
+
+
+def test_profile_completion_rejects_privilege_escalation_idor_and_rate_limits(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api import auth as auth_api
+
+    user_a = uuid4()
+    user_b = uuid4()
+    add_profile(db_session, user_a, role="customer")
+    profile_b = add_profile(db_session, user_b, role="customer")
+    profile_b.full_name = "Other Customer"
+    profile_b.phone = "+919988776655"
+    db_session.commit()
+
+    token_a = token_factory(user_a)
+
+    # Extra/privileged fields (role, verified flags, disabled_at, id) are rejected strictly.
+    for forbidden_payload in (
+        {
+            "full_name": "User A",
+            "phone": "9876543210",
+            "default_location_type": "campus",
+            "default_location": "Main Gate",
+            "role": "admin",
+        },
+        {
+            "full_name": "User A",
+            "phone": "9876543210",
+            "default_location_type": "campus",
+            "default_location": "Main Gate",
+            "phone_verified": True,
+        },
+        {
+            "full_name": "User A",
+            "phone": "9876543210",
+            "default_location_type": "campus",
+            "default_location": "Main Gate",
+            "verified_phone": "+919876543210",
+        },
+        {
+            "full_name": "User A",
+            "phone": "9876543210",
+            "default_location_type": "campus",
+            "default_location": "Main Gate",
+            "id": str(user_b),
+        },
+        {
+            "full_name": "User A",
+            "phone": "9876543210",
+            "default_location_type": "campus",
+            "default_location": "Main Gate",
+            "disabled_at": None,
+        },
+    ):
+        resp = client.put("/auth/me/profile", headers=bearer(token_a), json=forbidden_payload)
+        assert resp.status_code == 422
+
+    # Paired location required on partial PATCH.
+    unpaired_patch = client.patch(
+        "/auth/me/profile",
+        headers=bearer(token_a),
+        json={"default_location_type": "outside"},
+    )
+    assert unpaired_patch.status_code == 422
+
+    # Rate limit triggers 429 cleanly.
+    tight_settings = Settings(supabase_url=SUPABASE_URL, profile_update_rate_limit_max=2)
+    client.app.dependency_overrides[get_settings] = lambda: tight_settings
+    monkeypatch.setattr(auth_api, "get_settings", lambda: tight_settings)
+    try:
+        for _ in range(2):
+            ok = client.put(
+                "/auth/me/profile",
+                headers=bearer(token_a),
+                json={
+                    "full_name": "User A",
+                    "phone": "9876543210",
+                    "default_location_type": "campus",
+                    "default_location": "Library",
+                },
+            )
+            assert ok.status_code == 200
+
+        throttled = client.put(
+            "/auth/me/profile",
+            headers=bearer(token_a),
+            json={
+                "full_name": "User A",
+                "phone": "9876543210",
+                "default_location_type": "campus",
+                "default_location": "Library",
+            },
+        )
+        assert throttled.status_code == 429
+        assert "retry-after" in throttled.headers
+    finally:
+        client.app.dependency_overrides.pop(get_settings, None)
+
+    # User B's record remains untouched (no cross-user overwrite / IDOR).
+    db_session.expire_all()
+    refreshed_b = db_session.get(Profile, user_b)
+    assert refreshed_b is not None
+    assert refreshed_b.phone == "+919988776655"
+    assert refreshed_b.full_name == "Other Customer"
+
+
+def test_matching_email_separation_disabled_account_block_and_role_preservation(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    existing_user = uuid4()
+    other_same_email_user = uuid4()
+    owner_id = uuid4()
+    admin_id = uuid4()
+    suspended_user = uuid4()
+
+    existing_profile = add_profile(db_session, existing_user, role="customer")
+    existing_profile.email = "shared@example.com"
+    existing_profile.full_name = "Original Owner"
+    existing_profile.verified_phone = "+919876543210"
+    existing_profile.phone_verified_at = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+
+    # Separate Supabase UUID even if email string matches -> must never merge or inherit data.
+    separate_profile = add_profile(db_session, other_same_email_user, role="customer")
+    separate_profile.email = "shared@example.com"
+
+    owner_profile = add_profile(db_session, owner_id, role="customer")
+    owner_profile.email = "owner@example.com"
+    restaurant = add_restaurant_member(db_session, owner_id, role=RestaurantMemberRole.OWNER.value)
+
+    admin_profile = add_profile(db_session, admin_id, role="admin")
+    admin_profile.email = "admin@example.com"
+
+    sus_profile = add_profile(db_session, suspended_user, role="customer")
+    sus_profile.disabled_at = datetime(2026, 12, 5, 8, 0, tzinfo=timezone.utc)
+
+    # Create a historical order for existing_user.
+    historical_order = Order(
+        id=uuid4(),
+        order_number="BL-HIST-1",
+        customer_id=existing_user,
+        restaurant_id=restaurant.id,
+        subtotal=Decimal("150.00"),
+        commission_amount=Decimal("7.50"),
+        restaurant_amount=Decimal("142.50"),
+        total_amount=Decimal("150.00"),
+        order_status=OrderStatus.COMPLETED.value,
+        payment_status=PaymentStatus.SUCCESS.value,
+        order_location_type=OrderLocationType.CAMPUS.value,
+        customer_location="Hostel 2",
+    )
+    db_session.add(historical_order)
+    db_session.commit()
+
+    # 1. Existing user keeps order history and historical OTP-verified status until phone changed.
+    assert client.get(f"/orders/{historical_order.id}", headers=bearer(token_factory(existing_user))).status_code == 200
+    # Other UUID with matching email does NOT get existing_user's orders or profile data.
+    assert client.get(f"/orders/{historical_order.id}", headers=bearer(token_factory(other_same_email_user))).status_code == 404
+
+    # Updating to a DIFFERENT manual phone clears legacy OTP verified status cleanly.
+    updated_existing = client.put(
+        "/auth/me/profile",
+        headers=bearer(token_factory(existing_user)),
+        json={
+            "full_name": "Original Owner",
+            "phone": "9999988888",
+            "default_location_type": "campus",
+            "default_location": "Main Gate",
+        },
+    )
+    assert updated_existing.status_code == 200
+    assert updated_existing.json()["phone"] == "+919999988888"
+    assert updated_existing.json()["phone_verified"] is False
+    assert updated_existing.json()["verified_phone"] is None
+
+    # 2. Restaurant owner, manager, staff report has_restaurant_access=True; admin keeps role='admin'.
+    manager_id = uuid4()
+    staff_id = uuid4()
+    add_profile(db_session, manager_id, role="customer")
+    add_profile(db_session, staff_id, role="customer")
+    db_session.add_all(
+        [
+            RestaurantMember(
+                restaurant_id=restaurant.id,
+                user_id=manager_id,
+                role=RestaurantMemberRole.MANAGER.value,
+            ),
+            RestaurantMember(
+                restaurant_id=restaurant.id,
+                user_id=staff_id,
+                role=RestaurantMemberRole.STAFF.value,
+            ),
+        ]
+    )
+    db_session.commit()
+
+    for member_uid in (owner_id, manager_id, staff_id):
+        me_member = client.get("/auth/me", headers=bearer(token_factory(member_uid)))
+        assert me_member.status_code == 200
+        assert me_member.json()["has_restaurant_access"] is True
+        assert me_member.json()["role"] == "customer"
+        assert client.get(f"/test/restaurants/{restaurant.id}", headers=bearer(token_factory(member_uid))).status_code == 200
+
+    me_admin = client.get("/auth/me", headers=bearer(token_factory(admin_id)))
+    assert me_admin.status_code == 200
+    assert me_admin.json()["role"] == "admin"
+    assert me_admin.json()["profile_completed"] is True
+    assert client.get("/test/admin", headers=bearer(token_factory(admin_id))).status_code == 200
+    assert client.get("/test/admin", headers=bearer(token_factory(existing_user))).status_code == 403
+
+    # 3. Suspended/disabled user is blocked from /auth/me, profile updates, and customer routes.
+    sus_token = token_factory(suspended_user)
+    assert client.get("/auth/me", headers=bearer(sus_token)).status_code == 403
+    assert client.put(
+        "/auth/me/profile",
+        headers=bearer(sus_token),
+        json={
+            "full_name": "Blocked User",
+            "phone": "9876543210",
+            "default_location_type": "campus",
+            "default_location": "Main Gate",
+        },
+    ).status_code == 403
+    assert client.get("/test/customer", headers=bearer(sus_token)).status_code == 403
+
+
+def test_restaurant_access_flag_and_backend_enforcement_across_statuses(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    non_member_id = uuid4()
+    add_profile(db_session, non_member_id, role="customer")
+    assert (
+        client.get("/auth/me", headers=bearer(token_factory(non_member_id))).json()[
+            "has_restaurant_access"
+        ]
+        is False
+    )
+
+    # Approved restaurant -> has_restaurant_access=True and operational endpoint returns 200.
+    approved_owner = uuid4()
+    add_profile(db_session, approved_owner, role="customer")
+    approved_rest = add_restaurant_member(
+        db_session,
+        approved_owner,
+        role=RestaurantMemberRole.OWNER.value,
+        restaurant_status=RestaurantStatus.APPROVED.value,
+    )
+    assert (
+        client.get("/auth/me", headers=bearer(token_factory(approved_owner))).json()[
+            "has_restaurant_access"
+        ]
+        is True
+    )
+    assert (
+        client.get(
+            f"/restaurants/{approved_rest.id}",
+            headers=bearer(token_factory(approved_owner)),
+        ).status_code
+        == 200
+    )
+
+    # Non-member cannot access approved restaurant even with forged client claims.
+    assert (
+        client.get(
+            f"/restaurants/{approved_rest.id}",
+            headers=bearer(
+                token_factory(
+                    non_member_id,
+                    additional_claims={"user_metadata": {"has_restaurant_access": True}},
+                )
+            ),
+        ).status_code
+        == 404
+    )
+
+    # Pending, rejected, and suspended restaurants must NOT set has_restaurant_access=True or allow ops.
+    for blocked_status in (
+        RestaurantStatus.PENDING.value,
+        RestaurantStatus.REJECTED.value,
+        RestaurantStatus.SUSPENDED.value,
+    ):
+        uid = uuid4()
+        add_profile(db_session, uid, role="customer")
+        blocked_rest = add_restaurant_member(
+            db_session,
+            uid,
+            role=RestaurantMemberRole.MANAGER.value,
+            restaurant_status=blocked_status,
+        )
+        me_resp = client.get("/auth/me", headers=bearer(token_factory(uid)))
+        assert me_resp.status_code == 200
+        assert me_resp.json()["has_restaurant_access"] is False
+        op_resp = client.get(
+            f"/restaurants/{blocked_rest.id}",
+            headers=bearer(token_factory(uid)),
+        )
+        assert op_resp.status_code == 403
+
+    # Revoking (deleting) membership removes both has_restaurant_access and backend route access.
+    membership = db_session.scalar(
+        select(RestaurantMember).where(
+            RestaurantMember.restaurant_id == approved_rest.id,
+            RestaurantMember.user_id == approved_owner,
+        )
+    )
+    assert membership is not None
+    db_session.delete(membership)
+    db_session.commit()
+
+    assert (
+        client.get("/auth/me", headers=bearer(token_factory(approved_owner))).json()[
+            "has_restaurant_access"
+        ]
+        is False
+    )
+    assert (
+        client.get(
+            f"/restaurants/{approved_rest.id}",
+            headers=bearer(token_factory(approved_owner)),
+        ).status_code
+        == 404
+    )

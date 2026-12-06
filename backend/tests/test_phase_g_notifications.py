@@ -29,7 +29,13 @@ from app.auth.dependencies import (
     get_current_profile,
     get_customer_profile,
 )
-from app.core.config import Settings, get_settings, validate_notification_settings
+from app.core.config import (
+    PUSH_ALLOWLIST_WILDCARD,
+    Settings,
+    get_settings,
+    parse_push_allowed_host_patterns,
+    validate_notification_settings,
+)
 from app.db.base import Base
 from app.db.session import get_db
 from app.models import (
@@ -852,7 +858,7 @@ def test_ssrf_blocks_mixed_dns_ipv4_mapped_and_allowlist_spoofs(
     assert allowlist_exc.value.retryable is False
 
     wildcard_settings = Settings(_env_file=None, push_allowed_host_patterns="*")
-    assert wildcard_settings.push_allowed_host_pattern_list == ()
+    assert wildcard_settings.push_allowed_host_pattern_list == (PUSH_ALLOWLIST_WILDCARD,)
     validated_custom = validate_push_endpoint_url(
         "https://custom-push.example.org/hook",
         resolve_dns=False,
@@ -1310,3 +1316,365 @@ def test_worker_channel_filtering_lease_guard_and_retention(phase_g_env) -> None
     with session_factory() as db:
         assert db.get(NotificationOutbox, stale_outbox_id) is None
         assert db.get(NotificationDelivery, rt_delivery_id) is not None
+
+
+@pytest.mark.parametrize(
+    "bad_pattern_config",
+    [
+        "*.apple.com",
+        "*apple.com",
+        "fcm.googleapis.com*",
+        "*,fcm.googleapis.com",
+        "fcm.googleapis.com,*",
+        "*,",
+        ",",
+        "fcm.googleapis.com,",
+        "fcm.googleapis.com,,android.googleapis.com",
+        "https://fcm.googleapis.com",
+        "fcm.googleapis.com:443",
+        "fcm.googleapis.com/send",
+        "user@fcm.googleapis.com",
+        ".com",
+        "com",
+        ".",
+        "..apple.com",
+        "fcm..googleapis.com",
+        "fcm.googleapis.com.",
+        "-bad.example.com",
+        "bad-.example.com",
+        "localhost",
+        ".localhost",
+        ".local",
+        "push.internal",
+        "metadata.google.internal",
+        "127.0.0.1",
+        "192.168.1.1",
+    ],
+)
+def test_push_allowlist_rejects_malformed_and_unsafe_patterns(bad_pattern_config: str) -> None:
+    with pytest.raises(ValueError):
+        parse_push_allowed_host_patterns(bad_pattern_config)
+
+    bad_settings = Settings(
+        _env_file=None,
+        app_env="production",
+        push_subscription_encryption_key="prod-push-key",
+        push_allowed_host_patterns=bad_pattern_config,
+    )
+    with pytest.raises(RuntimeError):
+        validate_notification_settings(bad_settings)
+
+    bad_dev_settings = Settings(
+        _env_file=None,
+        app_env="development",
+        push_allowed_host_patterns=bad_pattern_config,
+    )
+    with pytest.raises(RuntimeError):
+        validate_notification_settings(bad_dev_settings)
+
+
+def test_push_allowlist_empty_whitespace_wildcard_defaults_and_lookalikes() -> None:
+    # Missing env uses default supported provider allowlist.
+    default_settings = Settings(_env_file=None)
+    default_patterns = default_settings.push_allowed_host_pattern_list
+    for allowed_host in (
+        "fcm.googleapis.com",
+        "android.googleapis.com",
+        "updates.push.services.mozilla.com",
+        "push.services.mozilla.com",
+        "web.push.apple.com",
+        "api.push.apple.com",
+        "api.sandbox.push.apple.com",
+        "wns2-bl2p.notify.windows.com",
+        "push.api.opera.com",
+    ):
+        assert is_allowed_push_hostname(allowed_host, default_patterns) is True
+
+    # Dot-prefixed suffix does not match the apex without explicit exact entry and blocks lookalikes.
+    suffix_only = parse_push_allowed_host_patterns(".push.apple.com, fcm.googleapis.com")
+    assert suffix_only == (".push.apple.com", "fcm.googleapis.com")
+    assert is_allowed_push_hostname("api.push.apple.com", suffix_only) is True
+    assert is_allowed_push_hostname("sub.api.push.apple.com", suffix_only) is True
+    assert is_allowed_push_hostname("push.apple.com", suffix_only) is False
+    assert is_allowed_push_hostname("sub.fcm.googleapis.com", suffix_only) is False
+    for lookalike in (
+        "evil-push.apple.com",
+        "evilpush.apple.com",
+        "push.apple.com.evil.com",
+        "evil-fcm.googleapis.com",
+        "fcm.googleapis.com.evil.com",
+        "evilapple.com",
+        ".push.apple.com",
+        "",
+    ):
+        assert is_allowed_push_hostname(lookalike, suffix_only) is False
+
+    # Direct malformed tuple passed to is_allowed_push_hostname fails loudly.
+    with pytest.raises(PushEndpointValidationError):
+        is_allowed_push_hostname("api.apple.com", ("*.apple.com",))
+    with pytest.raises(PushEndpointValidationError):
+        is_allowed_push_hostname("custom.example.com", ("*", "fcm.googleapis.com"))
+
+    # Empty and whitespace-only allowlists fail closed everywhere.
+    for empty_raw in ("", "   \t\n "):
+        empty_settings = Settings(
+            _env_file=None,
+            app_env="production",
+            push_subscription_encryption_key="prod-push-key",
+            push_allowed_host_patterns=empty_raw,
+        )
+        assert empty_settings.push_allowed_host_pattern_list == ()
+        assert is_allowed_push_hostname("fcm.googleapis.com", ()) is False
+        with pytest.raises(PushEndpointValidationError):
+            validate_push_endpoint_url(
+                "https://fcm.googleapis.com/fcm/send/abc",
+                resolve_dns=False,
+                allowed_host_patterns=empty_settings.push_allowed_host_pattern_list,
+            )
+        with SafePushRequestsSession(
+            timeout_seconds=5.0,
+            resolve_dns=False,
+            allowed_host_patterns=empty_settings.push_allowed_host_pattern_list,
+        ) as session:
+            with pytest.raises(PushEndpointValidationError, match="allowlist"):
+                session.post("https://fcm.googleapis.com/fcm/send/abc")
+        with pytest.raises(RuntimeError, match="PUSH_ALLOWED_HOST_PATTERNS is empty"):
+            validate_notification_settings(empty_settings)
+
+        dev_empty = empty_settings.model_copy(update={"app_env": "development"})
+        dev_warnings = validate_notification_settings(dev_empty)
+        assert any("PUSH_ALLOWED_HOST_PATTERNS is empty" in w for w in dev_warnings)
+
+    # Deliberate '*' opt-out allows arbitrary valid public HTTPS hostnames.
+    explicit_opt_out = Settings(
+        _env_file=None,
+        app_env="production",
+        push_subscription_encryption_key="prod-push-key",
+        push_allowed_host_patterns=" * ",
+    )
+    assert explicit_opt_out.push_allowed_host_pattern_list == (PUSH_ALLOWLIST_WILDCARD,)
+    assert validate_notification_settings(explicit_opt_out) == []
+    assert is_allowed_push_hostname("custom-relay.example.org", explicit_opt_out.push_allowed_host_pattern_list) is True
+
+
+def test_push_allowlist_consistent_across_registration_and_outbound_dispatch(
+    phase_g_env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_factory, base_settings = phase_g_env
+    now = datetime(2026, 12, 5, 15, 0, 0, tzinfo=timezone.utc)
+
+    with session_factory() as db:
+        customer, owner, _, restaurant, order, _ = _seed_order_graph(
+            db,
+            order_status=OrderStatus.PENDING_ACCEPTANCE.value,
+            payment_status=PaymentStatus.SUCCESS.value,
+            paid_at=now - timedelta(seconds=5),
+        )
+        db.commit()
+        owner_id = owner.id
+        customer_id = customer.id
+        restaurant_id = restaurant.id
+        order_id = order.id
+
+    def build_client(custom_settings: Settings) -> TestClient:
+        app = FastAPI()
+        app.include_router(push_api.router)
+
+        def override_db():
+            with session_factory() as db:
+                yield db
+
+        app.dependency_overrides[get_db] = override_db
+        app.dependency_overrides[get_settings] = lambda: custom_settings
+        app.dependency_overrides[get_current_profile] = lambda: Profile(id=owner_id, role="customer")
+        return TestClient(app)
+
+    # 1. Empty allowlist rejects registration (422), even for FCM.
+    empty_settings = base_settings.model_copy(
+        update={"push_allowed_host_patterns": "   ", "supabase_url": None, "supabase_service_role_key": None}
+    )
+    with build_client(empty_settings) as client:
+        denied_empty = client.post(
+            "/push/subscriptions",
+            json={
+                "endpoint": "https://fcm.googleapis.com/fcm/send/empty-denied",
+                "keys": {"p256dh": _VALID_P256DH, "auth": _VALID_AUTH},
+            },
+        )
+        assert denied_empty.status_code == 422
+        assert "allowlist" in denied_empty.json()["detail"].lower()
+
+    # 2. Malformed allowlist returns 503 on subscription endpoints instead of silently allowing or 500ing.
+    malformed_settings = base_settings.model_copy(update={"push_allowed_host_patterns": "*.googleapis.com"})
+    with build_client(malformed_settings) as client:
+        bad_cfg = client.post(
+            "/push/subscriptions",
+            json={
+                "endpoint": "https://fcm.googleapis.com/fcm/send/bad-cfg",
+                "keys": {"p256dh": _VALID_P256DH, "auth": _VALID_AUTH},
+            },
+        )
+        assert bad_cfg.status_code == 503
+
+    # 3. Pre-existing FCM subscription is blocked at dispatch when allowlist becomes empty -> dead_letter with zero sends.
+    with session_factory() as db:
+        sub = _save_push_subscription(
+            db,
+            user_id=owner_id,
+            endpoint="https://fcm.googleapis.com/fcm/send/dispatch-blocked",
+            settings=base_settings,
+        )
+        outbox = NotificationOutbox(
+            id=uuid4(),
+            event_type=NotificationEventType.ORDER_PAID.value,
+            dedup_key="allowlist-empty-dispatch",
+            order_id=order_id,
+            restaurant_id=restaurant_id,
+            customer_id=customer_id,
+            topic=f"restaurant:{restaurant_id}",
+            payload_json=json.dumps({"event_id": "evt-block", "order_id": str(order_id)}),
+            created_at=now,
+        )
+        db.add(outbox)
+        db.flush()
+        delivery = NotificationDelivery(
+            outbox_id=outbox.id,
+            channel=NotificationChannel.PUSH.value,
+            push_subscription_id=sub.id,
+            target_key=f"push:{sub.id}",
+            status=NotificationDeliveryStatus.PENDING.value,
+            next_attempt_at=now,
+        )
+        db.add(delivery)
+        db.commit()
+        delivery_id = delivery.id
+
+    sender_calls = 0
+
+    class _CountingSender:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def send(self, **_kwargs) -> int:
+            nonlocal sender_calls
+            sender_calls += 1
+            return 201
+
+    summary_empty = process_due_notifications(
+        session_factory,
+        empty_settings,
+        webpush_sender_factory=_CountingSender,
+        now=now,
+    )
+    assert sender_calls == 0
+    assert summary_empty.dead_letter_count == 1
+    with session_factory() as db:
+        row = db.get(NotificationDelivery, delivery_id)
+        assert row is not None
+        assert row.status == NotificationDeliveryStatus.DEAD_LETTER.value
+        assert row.last_error_code == "invalid_push_endpoint"
+
+    # Also prove default worker PyWebPushSender passes validated empty allowlist into SafePushRequestsSession.
+    vapid_key = ec.generate_private_key(ec.SECP256R1())
+    vapid_priv_b64 = (
+        base64.urlsafe_b64encode(vapid_key.private_numbers().private_value.to_bytes(32, "big"))
+        .decode("ascii")
+        .rstrip("=")
+    )
+    receiver_key = ec.generate_private_key(ec.SECP256R1())
+    receiver_pub_b64 = (
+        base64.urlsafe_b64encode(
+            receiver_key.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+
+    sender_empty = PyWebPushSender(
+        vapid_private_key=vapid_priv_b64,
+        vapid_subject="mailto:alerts@bitelane.test",
+        resolve_dns=False,
+        allowed_host_patterns=empty_settings.push_allowed_host_pattern_list,
+    )
+    with pytest.raises(PushEndpointValidationError, match="allowlist"):
+        sender_empty.send(
+            subscription_info={
+                "endpoint": "https://fcm.googleapis.com/fcm/send/direct-block",
+                "keys": {"p256dh": receiver_pub_b64, "auth": _VALID_AUTH},
+            },
+            data='{"hello":"world"}',
+            content_encoding="aes128gcm",
+            ttl=60,
+        )
+
+    # 4. Deliberate '*' opt-out allows custom public endpoint on registration and uses '*' in outbound dispatch.
+    wildcard_settings = base_settings.model_copy(
+        update={
+            "push_allowed_host_patterns": "*",
+            "supabase_url": None,
+            "supabase_service_role_key": None,
+        }
+    )
+    custom_endpoint = "https://custom-relay.example.org/push/device-1"
+    with build_client(wildcard_settings) as client:
+        ok_custom = client.post(
+            "/push/subscriptions",
+            json={
+                "endpoint": custom_endpoint,
+                "keys": {"p256dh": receiver_pub_b64, "auth": _VALID_AUTH},
+            },
+        )
+        assert ok_custom.status_code == 201
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    sender_wildcard = PyWebPushSender(
+        vapid_private_key=vapid_priv_b64,
+        vapid_subject="mailto:alerts@bitelane.test",
+        resolve_dns=True,
+        allowed_host_patterns=wildcard_settings.push_allowed_host_pattern_list,
+    )
+    captured_urls: list[str] = []
+
+    def fake_super_request(self, method: str, url: str, *args: Any, **kwargs: Any):
+        captured_urls.append(url)
+
+        class _Resp:
+            status_code = 201
+            text = ""
+            content = b""
+            headers: dict[str, str] = {}
+            is_redirect = False
+            is_permanent_redirect = False
+
+            def close(self) -> None:
+                pass
+
+        return _Resp()
+
+    monkeypatch.setattr(SafePushRequestsSession.__mro__[1], "request", fake_super_request)
+    from app.services import notifications as notifications_svc
+
+    monkeypatch.setattr(
+        notifications_svc,
+        "webpush",
+        lambda **kw: kw["requests_session"].post(kw["subscription_info"]["endpoint"], data=b"enc"),
+    )
+    status_code = sender_wildcard.send(
+        subscription_info={
+            "endpoint": custom_endpoint,
+            "keys": {"p256dh": _VALID_P256DH, "auth": _VALID_AUTH},
+        },
+        data='{"ok":true}',
+        content_encoding="aes128gcm",
+        ttl=60,
+    )
+    assert status_code == 201
+    assert captured_urls == [custom_endpoint]

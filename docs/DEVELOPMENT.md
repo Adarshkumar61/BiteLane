@@ -39,13 +39,31 @@ npm run dev
 
 `VITE_API_BASE_URL` defaults in `.env.example` to `http://localhost:8000`. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` (or the legacy public `VITE_SUPABASE_ANON_KEY`) for signup/login. Only a public publishable/anon key belongs in frontend variables; never use the service-role key.
 
-### Phone authentication setup
+### Google OAuth authentication setup
 
-The customer signup and primary login use Supabase Phone Auth. In the Supabase Dashboard, enable the Phone provider, configure an SMS provider and sender, set the OTP length to six digits, and choose an OTP expiry and provider rate limits. Configure allowed SMS destinations/provider restrictions as appropriate for the deployment. For WebOTP, the SMS template must include the origin-bound `@your-domain #<OTP>` suffix for the deployed site; manual entry remains available if autofill is unsupported. SMS delivery may incur provider charges; browser tests do not send real SMS.
+Customer signup and login use **Google OAuth only** via Supabase Auth PKCE (`Continue with Google` -> `/auth/callback` -> `/complete-profile` for first-time customers -> `PUT /auth/me/profile`). No SMS OTP, email OTP, or password flow is used for new customer accounts, eliminating SMS provider costs at launch.
 
-Existing email/password users can still use the email sign-in option. They should sign into the existing account and verify a phone from the account page; this attaches the number to the same Auth UUID and preserves profile/order ownership. Phone signup does not merge accounts by email. The database trigger blocks a verified number if its normalized key already appears on another profile's verified or legacy phone field; it never merges profiles.
+Required **Google Cloud Console** setup before enabling live sign-in:
+1. Create or select your Google Cloud project and configure the **OAuth consent screen** (External, App name: BiteLane, User support email, Authorized domains: your production domain and `<project-ref>.supabase.co`, Scopes: `openid`, `email`, `profile`).
+2. Under **APIs & Services -> Credentials -> Create Credentials -> OAuth client ID (Web application)**:
+   - Add **Authorized JavaScript origins**: `http://localhost:5173` (local dev) and your production HTTPS frontend origin (e.g. `https://bitelane.example`).
+   - Add **Authorized redirect URIs**: `https://<project-ref>.supabase.co/auth/v1/callback`.
+3. Store the generated Google Client ID and Client Secret in Supabase Dashboard only (never in frontend files or git).
 
-Migration `0007_verified_phone_auth` adds optional profile email, a server-maintained `verified_phone`/`phone_verified_at` pair, then syncs verified phones from Supabase Auth. Review and apply it through the separately approved Alembic deployment process; it has not been applied to a Supabase project as part of this phase. Existing `profiles.phone` strings are not deleted, and no unique constraint is applied to uninspected legacy phone values.
+Required **Supabase Dashboard** setup before enabling live sign-in:
+1. Under **Authentication -> Providers -> Google**: enable Google and configure the Google Client ID and Client Secret (do **not** enable Skip Nonce unless using native mobile tokens).
+2. Under **Authentication -> Providers -> Phone / Email**: keep Phone SMS OTP disabled so no SMS charges occur.
+3. Under **Authentication -> URL Configuration**:
+   - Set **Site URL** to your production origin (or `http://localhost:5173` in local staging).
+   - Add **Redirect URLs**: `http://localhost:5173/auth/callback` and your production `https://<domain>/auth/callback`.
+
+**Existing account transition & recovery policy:**
+- Application code never silently merges two `auth.users` rows or transfers orders, refunds, restaurant memberships, or admin roles based only on matching email or phone strings.
+- **Existing Google users**: Sign in directly with **Continue with Google** using the same Supabase `auth.users.id`.
+- **Existing verified-email / password users**: If the account's existing email matches a verified email (`email_confirmed_at` set in Supabase) and Supabase's project identity linking handles verified Google emails, Google OAuth preserves the same `auth.users.id` UUID. Otherwise (for unverified email accounts or **phone-OTP accounts without a matching verified email**), do not create a conflicting profile — operators must verify user ownership out-of-band and attach the Google identity to the existing `auth.users.id` (via Supabase Auth Admin identity linking) before the user switches to Google sign-in, preserving all historical orders and restaurant/admin permissions.
+- All user-entered mobile numbers submitted via `/complete-profile` or `/app` (`PUT` / `PATCH /auth/me/profile`) are validated as Indian mobile numbers and stored unverified (`phone_verified=false`) without SMS OTP; historical `verified_phone`/`phone_verified_at` columns from `0007_verified_phone_auth` remain preserved in place.
+
+Migration `0012_google_oauth_profiles` extends `profiles` with nullable `default_location_type`, `default_location`, `profile_completed_at`, and `disabled_at` columns and updates `handle_new_user()` to read Google's `name` / `full_name` claim fallback safely. **Apply `alembic upgrade head` through `0012_google_oauth_profiles` before deploying backend application code referencing these new columns**, since SQLAlchemy profile reads project every column on `public.profiles`. Review and apply pending revisions (`0007`–`0012`) only through your separately approved Alembic rollout; none have been applied against live Supabase.
 
 ## Backend
 
@@ -86,7 +104,7 @@ npm run build
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0010_phase_f_auto_cancel_refunds` (revising `0009_pickup_verification_security`); do not assume live Supabase has applied pending migrations, and do not run migrations against Supabase during local feature implementation.
+Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0012_google_oauth_profiles` (building on `0011_phase_g_notifications`); live preflight observed connected Supabase at `0006_refund_lifecycle`. Do not assume live Supabase has applied pending migrations, and do not run migrations against Supabase during local feature implementation.
 
 ### Pickup verification configuration (Phase E)
 
@@ -337,7 +355,7 @@ An order expires ten minutes after its original creation time; retries do not re
 
 `POST /webhooks/razorpay` accepts Razorpay's signed raw-body webhook with `X-Razorpay-Signature` and `x-razorpay-event-id` headers. The backend verifies HMAC using `RAZORPAY_WEBHOOK_SECRET`; event IDs and SHA-256 payload hashes provide durable replay handling. Supported payment events are `payment.authorized`, `payment.failed`, and `payment.captured`. Authorization never marks an order paid. Captures are checked against the stored payment attempt and order; expired, competing, or mismatched captures are retained for reconciliation without fulfilment or commission. Identical event replays are acknowledged without reprocessing; conflicting bodies for a previously seen event ID are flagged for reconciliation. The endpoint does not store raw payloads or log provider response bodies.
 
-Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, Phase F adds `0010_phase_f_auto_cancel_refunds`, and Phase G adds `0011_phase_g_notifications`. Unapplied revisions (`0007`, `0008`, `0009`, `0010`, `0011`, and any earlier pending revisions on a target DB) have not been executed against live Supabase, where read-only preflight observed head `0006_refund_lifecycle`. Before running `alembic upgrade head` against a populated database, verify or backfill any pre-`0009` rows in `pickup_verifications` (since `0009` enforces `NOT NULL` security columns without a default) and confirm `realtime.messages` RLS state (`0011` preserves existing RLS on ownership-controlled Supabase `realtime.messages`). The command for a separately approved deployment is:
+Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, Phase F adds `0010_phase_f_auto_cancel_refunds`, Phase G adds `0011_phase_g_notifications`, and the Google OAuth redesign adds `0012_google_oauth_profiles`. Unapplied revisions (`0007`–`0012`, and any earlier pending revisions on a target DB) have not been executed against live Supabase, where read-only preflight observed head `0006_refund_lifecycle`. Before running `alembic upgrade head` against a populated database, verify or backfill any pre-`0009` rows in `pickup_verifications` (since `0009` enforces `NOT NULL` security columns without a default) and confirm `realtime.messages` RLS state (`0011` preserves existing RLS on ownership-controlled Supabase `realtime.messages`). The command for a separately approved deployment is:
 
 ```powershell
 cd backend

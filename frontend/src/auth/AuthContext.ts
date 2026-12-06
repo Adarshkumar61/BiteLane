@@ -6,23 +6,8 @@ export type AuthContextValue = {
   loading: boolean
   isConfigured: boolean
   initializationError: string | null
-  requestPhoneOtp: (
-    phone: string,
-    mode: PhoneAuthMode,
-    profile?: PhoneProfileData,
-  ) => Promise<void>
-  verifyPhoneOtp: (
-    phone: string,
-    token: string,
-    mode: PhoneAuthMode,
-  ) => Promise<void>
+  signInWithGoogle: (returnTo?: string) => Promise<void>
   signOut: () => Promise<void>
-}
-
-export type PhoneAuthMode = 'sign-in' | 'sign-up' | 'link'
-
-export type PhoneProfileData = {
-  fullName: string
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null)

@@ -16,6 +16,37 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
+def _ensure_postgres_alembic_version_capacity() -> None:
+    """Widen alembic_version.version_num on PostgreSQL so 33-char revision ID fits."""
+    bind = op.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
+    mig_ctx = op.get_context()
+    version_table = getattr(mig_ctx, "version_table", None) or "alembic_version"
+    version_schema = getattr(mig_ctx, "version_table_schema", None)
+    col_len = bind.execute(
+        sa.text(
+            """
+            SELECT character_maximum_length
+            FROM information_schema.columns
+            WHERE table_schema = COALESCE(:schema_name, current_schema())
+              AND table_name = :table_name
+              AND column_name = 'version_num'
+            """
+        ),
+        {"schema_name": version_schema, "table_name": version_table},
+    ).scalar_one_or_none()
+    if col_len is not None and col_len < 64:
+        op.alter_column(
+            version_table,
+            "version_num",
+            existing_type=sa.String(length=col_len),
+            type_=sa.String(length=64),
+            existing_nullable=False,
+            schema=version_schema,
+        )
+
+
 def upgrade() -> None:
     bind = op.get_bind()
     has_existing_verifications = bind.execute(
@@ -25,6 +56,8 @@ def upgrade() -> None:
         raise RuntimeError(
             "Refusing upgrade: existing pickup_verifications rows require encrypted codes."
         )
+
+    _ensure_postgres_alembic_version_capacity()
 
     with op.batch_alter_table("pickup_verifications") as batch_op:
         batch_op.add_column(

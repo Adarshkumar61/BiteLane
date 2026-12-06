@@ -1,3 +1,6 @@
+import ipaddress
+import re
+import socket
 from decimal import Decimal
 from functools import lru_cache
 from typing import List, Optional
@@ -16,6 +19,110 @@ DEFAULT_PUSH_ALLOWED_HOST_PATTERNS = (
     ".push.apple.com,"
     ".notify.windows.com,"
     "push.api.opera.com"
+)
+PUSH_ALLOWLIST_WILDCARD = "*"
+
+_PUSH_HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_BLOCKED_ALLOWLIST_INTERNAL_HOSTS = {
+    "localhost",
+    "metadata",
+    "metadata.google.internal",
+}
+_BLOCKED_ALLOWLIST_INTERNAL_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".localdomain",
+    ".arpa",
+    ".home",
+    ".corp",
+    ".lan",
+)
+
+
+def _is_ip_literal_pattern(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    try:
+        socket.inet_aton(host)
+        return True
+    except OSError:
+        return False
+
+
+def validate_push_allowlist_pattern(raw_pattern: str) -> str:
+    """Validate a single exact host or dot-prefixed domain suffix allowlist entry."""
+    pattern = raw_pattern.strip().lower()
+    if not pattern:
+        raise ValueError("PUSH_ALLOWED_HOST_PATTERNS contains an empty entry.")
+    if pattern == PUSH_ALLOWLIST_WILDCARD:
+        raise ValueError(
+            "Wildcard '*' in PUSH_ALLOWED_HOST_PATTERNS must be configured alone, never mixed with other patterns."
+        )
+    if any(ch in pattern for ch in ("*", ":", "/", "\\", "@", "?", "#", "[", "]")) or any(
+        ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in pattern
+    ):
+        raise ValueError(
+            f"Malformed push allowlist pattern '{raw_pattern.strip()}': use exact hosts or dot-prefixed suffixes (e.g. .push.apple.com)."
+        )
+    if pattern.endswith(".") or ".." in pattern:
+        raise ValueError(
+            f"Malformed push allowlist pattern '{raw_pattern.strip()}': invalid dot placement."
+        )
+
+    domain = pattern[1:] if pattern.startswith(".") else pattern
+    if (
+        not domain
+        or len(domain) > 253
+        or _is_ip_literal_pattern(domain)
+        or domain in _BLOCKED_ALLOWLIST_INTERNAL_HOSTS
+        or pattern in _BLOCKED_ALLOWLIST_INTERNAL_HOSTS
+        or any(pattern.endswith(suffix) for suffix in _BLOCKED_ALLOWLIST_INTERNAL_SUFFIXES)
+        or any(domain.endswith(suffix) for suffix in _BLOCKED_ALLOWLIST_INTERNAL_SUFFIXES)
+    ):
+        raise ValueError(
+            f"Disallowed push allowlist pattern '{raw_pattern.strip()}': internal or IP-literal hosts are forbidden."
+        )
+
+    labels = domain.split(".")
+    if len(labels) < 2 or labels[-1].isdigit() or len(labels[-1]) < 2:
+        raise ValueError(
+            f"Malformed push allowlist pattern '{raw_pattern.strip()}': expected a multi-label public domain."
+        )
+    if not all(_PUSH_HOSTNAME_LABEL_RE.match(label) for label in labels):
+        raise ValueError(
+            f"Malformed push allowlist pattern '{raw_pattern.strip()}': invalid DNS hostname label."
+        )
+    return pattern
+
+
+def parse_push_allowed_host_patterns(raw_value: Optional[str]) -> tuple[str, ...]:
+    """Parse PUSH_ALLOWED_HOST_PATTERNS with fail-closed empty handling and explicit '*' opt-out."""
+    text = (raw_value or "").strip()
+    if not text:
+        return ()
+    if text == PUSH_ALLOWLIST_WILDCARD:
+        return (PUSH_ALLOWLIST_WILDCARD,)
+    if PUSH_ALLOWLIST_WILDCARD in text:
+        raise ValueError(
+            "Unsafe wildcard in PUSH_ALLOWED_HOST_PATTERNS: use exact hosts, dot-prefixed suffixes, or standalone '*'."
+        )
+
+    validated: list[str] = []
+    seen: set[str] = set()
+    for token in text.split(","):
+        cleaned = validate_push_allowlist_pattern(token)
+        if cleaned not in seen:
+            seen.add(cleaned)
+            validated.append(cleaned)
+    return tuple(validated)
+
+
+DEFAULT_PUSH_ALLOWED_HOST_PATTERN_LIST: tuple[str, ...] = parse_push_allowed_host_patterns(
+    DEFAULT_PUSH_ALLOWED_HOST_PATTERNS
 )
 
 
@@ -55,6 +162,7 @@ class Settings(BaseSettings):
         default=3600, ge=60, le=86400
     )
     max_request_body_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
+    profile_update_rate_limit_max: int = Field(default=15, ge=1, le=120)
 
     order_acceptance_timeout_seconds: int = Field(default=300, ge=30, le=3600)
     worker_poll_interval_seconds: float = Field(default=1.0, ge=0.2, le=30.0)
@@ -88,14 +196,7 @@ class Settings(BaseSettings):
 
     @property
     def push_allowed_host_pattern_list(self) -> tuple[str, ...]:
-        raw = (self.push_allowed_host_patterns or "").strip()
-        if not raw or raw == "*":
-            return ()
-        return tuple(
-            pattern.strip().lower()
-            for pattern in raw.split(",")
-            if pattern.strip()
-        )
+        return parse_push_allowed_host_patterns(self.push_allowed_host_patterns)
 
     @property
     def is_production(self) -> bool:
@@ -150,6 +251,20 @@ def validate_notification_settings(settings: Settings) -> list[str]:
         warnings.append(
             "PUSH_SUBSCRIPTION_ENCRYPTION_KEY is unset; using non-production fallback key."
         )
+
+    try:
+        allowlist = parse_push_allowed_host_patterns(settings.push_allowed_host_patterns)
+    except ValueError as error:
+        raise RuntimeError(str(error)) from error
+
+    if not allowlist:
+        msg = (
+            "PUSH_ALLOWED_HOST_PATTERNS is empty; all Web Push endpoints will fail closed "
+            "(set supported push hosts or '*' only as an explicit opt-out)."
+        )
+        if settings.is_production:
+            raise RuntimeError(msg)
+        warnings.append(msg)
 
     return warnings
 

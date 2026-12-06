@@ -8,6 +8,7 @@ import { AuthContext, type AuthContextValue } from '@/auth/AuthContext'
 import { CartPage } from '@/pages/CartPage'
 import {
   createOrder,
+  fetchCurrentProfile,
   fetchOrder,
   fetchPaymentAttempt,
   fetchPublicRestaurant,
@@ -16,13 +17,14 @@ import {
 } from '@/lib/api'
 import { loadRazorpayCheckout, openRazorpayCheckout } from '@/lib/razorpay-checkout'
 import { useCartStore } from '@/stores/cart-store'
-import type { CustomerOrder, PaymentAttempt, PublicRestaurantMenu } from '@/types'
+import type { CustomerOrder, PaymentAttempt, Profile, PublicRestaurantMenu } from '@/types'
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>()
   return {
     ...actual,
     createOrder: vi.fn(),
+    fetchCurrentProfile: vi.fn(),
     fetchOrder: vi.fn(),
     fetchPaymentAttempt: vi.fn(),
     fetchPublicRestaurant: vi.fn(),
@@ -79,14 +81,28 @@ const sampleMenu: PublicRestaurantMenu = {
   uncategorized_items: [],
 }
 
+const completeCustomerProfile: Profile = {
+  id: 'customer-1',
+  full_name: 'Asha Rao',
+  email: 'asha@example.com',
+  phone: '+919876543210',
+  phone_verified: false,
+  verified_phone: null,
+  phone_verified_at: null,
+  default_location_type: 'campus',
+  default_location: 'Main Gate',
+  profile_completed: true,
+  profile_completed_at: '2026-12-06T09:00:00.000Z',
+  role: 'customer',
+}
+
 function renderCartPage(session: Session | null = customerSession) {
   const authValue: AuthContextValue = {
     session,
     loading: false,
     isConfigured: true,
     initializationError: null,
-    requestPhoneOtp: vi.fn(),
-    verifyPhoneOtp: vi.fn(),
+    signInWithGoogle: vi.fn(),
     signOut: vi.fn(),
   }
   return render(
@@ -108,6 +124,7 @@ describe('CartPage pickup location and checkout safety', () => {
     useCartStore.getState().clearCart()
     useCartStore.getState().addItem('campus-cafe', 'item-1')
     vi.mocked(fetchPublicRestaurant).mockResolvedValue(sampleMenu)
+    vi.mocked(fetchCurrentProfile).mockResolvedValue(completeCustomerProfile)
     vi.mocked(loadRazorpayCheckout).mockResolvedValue(undefined)
     let uuidSeq = 0
     vi.stubGlobal('crypto', {
@@ -440,8 +457,7 @@ describe('CartPage pickup location and checkout safety', () => {
       loading: false,
       isConfigured: true,
       initializationError: null,
-      requestPhoneOtp: vi.fn(),
-      verifyPhoneOtp: vi.fn(),
+      signInWithGoogle: vi.fn(),
       signOut: vi.fn(),
     }
     rerender(
@@ -463,5 +479,39 @@ describe('CartPage pickup location and checkout safety', () => {
     expect(useCartStore.getState().checkout.orderIdempotencyKey).toBe('existing-order-key')
     expect(useCartStore.getState().checkout.paymentId).toBe('pay-new')
     expect(useCartStore.getState().checkout.paymentIdempotencyKey).toBe('idem-key-1')
+  })
+
+  it('blocks checkout for incomplete profiles without auto-filling per-order pickup location', async () => {
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce({
+      ...completeCustomerProfile,
+      phone: null,
+      default_location_type: null,
+      default_location: null,
+      profile_completed: false,
+      profile_completed_at: null,
+    })
+
+    renderCartPage(customerSession)
+
+    expect(
+      await screen.findByText('Complete your profile before ordering'),
+    ).toBeInTheDocument()
+    const completeLink = screen.getByRole('link', { name: 'Complete profile' })
+    expect(completeLink).toHaveAttribute('href', '/complete-profile')
+    expect(
+      screen.getByRole('button', { name: 'Continue to payment' }),
+    ).toBeDisabled()
+
+    // Even for complete profiles, saved default location does not auto-populate per-order pickup location.
+    cleanup()
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce(completeCustomerProfile)
+    renderCartPage(customerSession)
+    await screen.findByText('Veg Bowl')
+    expect(
+      screen.getByText('Select Campus or Outside Campus to enter your pickup location.'),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Continue to payment' }),
+    ).toBeDisabled()
   })
 })

@@ -14,7 +14,7 @@ from sqlalchemy import delete, exists, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import Settings
+from app.core.config import DEFAULT_PUSH_ALLOWED_HOST_PATTERN_LIST, Settings
 from app.models import (
     NotificationChannel,
     NotificationDelivery,
@@ -167,7 +167,7 @@ class PyWebPushSender:
         vapid_subject: str,
         timeout_seconds: float = 10.0,
         resolve_dns: bool = True,
-        allowed_host_patterns: tuple[str, ...] = (),
+        allowed_host_patterns: tuple[str, ...] = DEFAULT_PUSH_ALLOWED_HOST_PATTERN_LIST,
     ) -> None:
         self._vapid_private_key = vapid_private_key
         self._vapid_subject = vapid_subject

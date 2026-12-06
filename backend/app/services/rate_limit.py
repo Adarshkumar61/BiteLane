@@ -68,6 +68,7 @@ pickup_verify_rate_limiter = InMemoryRateLimiter()
 pickup_reissue_rate_limiter = InMemoryRateLimiter()
 push_subscribe_rate_limiter = InMemoryRateLimiter()
 push_unsubscribe_rate_limiter = InMemoryRateLimiter()
+profile_update_rate_limiter = InMemoryRateLimiter()
 
 
 def client_ip_from_request(request: Request) -> str:

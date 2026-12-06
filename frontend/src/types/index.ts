@@ -7,9 +7,22 @@ export type Profile = {
   full_name: string | null
   email: string | null
   phone: string | null
+  phone_verified: boolean
   verified_phone: string | null
   phone_verified_at: string | null
+  default_location_type: OrderLocationType | null
+  default_location: string | null
+  profile_completed: boolean
+  profile_completed_at: string | null
+  has_restaurant_access?: boolean
   role: UserRole
+}
+
+export type ProfileUpdateInput = {
+  full_name: string
+  phone: string
+  default_location_type: OrderLocationType
+  default_location: string
 }
 
 export type RestaurantApplication = {

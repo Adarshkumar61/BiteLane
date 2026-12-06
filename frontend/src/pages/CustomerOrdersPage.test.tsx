@@ -87,8 +87,7 @@ function renderCustomerOrdersPage(initialPath = '/orders') {
     loading: false,
     isConfigured: true,
     initializationError: null,
-    requestPhoneOtp: vi.fn(),
-    verifyPhoneOtp: vi.fn(),
+    signInWithGoogle: vi.fn(),
     signOut: vi.fn(),
   }
   return render(

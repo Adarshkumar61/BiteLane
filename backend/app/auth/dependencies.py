@@ -111,6 +111,11 @@ def get_current_profile(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User profile is not provisioned",
         )
+    if profile.disabled_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User account is disabled or suspended.",
+        )
     return profile
 
 

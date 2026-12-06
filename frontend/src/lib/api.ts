@@ -2,6 +2,7 @@ import { env } from '@/lib/env'
 import { supabase } from '@/lib/supabase'
 import type {
   Profile,
+  ProfileUpdateInput,
   MenuCategory,
   MenuCategoryCreate,
   MenuCategoryUpdate,
@@ -133,6 +134,15 @@ async function publicRequest<T>(path: string): Promise<T> {
 
 export function fetchCurrentProfile(): Promise<Profile> {
   return authenticatedRequest<Profile>('/auth/me')
+}
+
+export function updateCurrentProfile(
+  payload: ProfileUpdateInput,
+): Promise<Profile> {
+  return authenticatedRequest<Profile>('/auth/me/profile', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
 }
 
 export function fetchPublicRestaurants(): Promise<PublicRestaurant[]> {

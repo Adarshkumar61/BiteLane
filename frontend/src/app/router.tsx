@@ -4,6 +4,7 @@ import { AccountPage } from '@/pages/AccountPage'
 import { AdminRestaurantApplicationsPage } from '@/pages/AdminRestaurantApplicationsPage'
 import { AuthCallbackPage } from '@/pages/AuthCallbackPage'
 import { CartPage } from '@/pages/CartPage'
+import { CompleteProfilePage } from '@/pages/CompleteProfilePage'
 import { CustomerOrdersPage } from '@/pages/CustomerOrdersPage'
 import { LandingPage } from '@/pages/LandingPage'
 import { LoginPage } from '@/pages/LoginPage'
@@ -24,7 +25,7 @@ export function AppRouter() {
       <Route
         path="/orders"
         element={
-          <ProtectedRoute allowedRole="customer">
+          <ProtectedRoute allowedRole="customer" requireCompleteProfile>
             <CustomerOrdersPage />
           </ProtectedRoute>
         }
@@ -32,7 +33,7 @@ export function AppRouter() {
       <Route
         path="/orders/:orderId"
         element={
-          <ProtectedRoute allowedRole="customer">
+          <ProtectedRoute allowedRole="customer" requireCompleteProfile>
             <CustomerOrdersPage />
           </ProtectedRoute>
         }
@@ -41,9 +42,17 @@ export function AppRouter() {
       <Route path="/signup" element={<SignupPage />} />
       <Route path="/auth/callback" element={<AuthCallbackPage />} />
       <Route
+        path="/complete-profile"
+        element={
+          <ProtectedRoute requireCompleteProfile={false}>
+            <CompleteProfilePage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
         path="/restaurants/apply"
         element={
-          <ProtectedRoute allowedRole="customer">
+          <ProtectedRoute allowedRole="customer" requireCompleteProfile>
             <RestaurantApplicationPage />
           </ProtectedRoute>
         }
@@ -83,7 +92,7 @@ export function AppRouter() {
       <Route
         path="/app"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute requireCompleteProfile>
             <AccountPage />
           </ProtectedRoute>
         }

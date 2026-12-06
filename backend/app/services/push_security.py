@@ -19,7 +19,12 @@ from urllib3.connectionpool import HTTPSConnectionPool
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 from urllib3.util import connection as urllib3_connection
 
-from app.core.config import Settings
+from app.core.config import (
+    DEFAULT_PUSH_ALLOWED_HOST_PATTERN_LIST,
+    PUSH_ALLOWLIST_WILDCARD,
+    Settings,
+    validate_push_allowlist_pattern,
+)
 
 _NON_PROD_PUSH_FALLBACK_SEED = "bitelane-nonprod-push-encryption-secret-do-not-use-in-prod"
 _HASH_DOMAIN = b"bitelane-push-endpoint-hmac-v1"
@@ -88,21 +93,39 @@ def sanitize_user_agent(value: str | None) -> str | None:
 
 
 def is_allowed_push_hostname(hostname: str, allowed_patterns: tuple[str, ...]) -> bool:
-    """Match hostname strictly by exact equality or dot-prefixed domain label suffix."""
+    """Match hostname strictly by exact equality or dot-prefixed domain label suffix.
+
+    An empty allowlist fails closed (`False`). Only standalone `('*',)` permits any valid
+    public hostname as an explicit opt-out. Malformed patterns raise PushEndpointValidationError.
+    """
     if not allowed_patterns:
+        return False
+
+    normalized_host = hostname.strip().lower().rstrip(".")
+    if (
+        not normalized_host
+        or normalized_host.startswith(".")
+        or ".." in normalized_host
+        or "." not in normalized_host
+    ):
+        return False
+
+    if allowed_patterns == (PUSH_ALLOWLIST_WILDCARD,):
         return True
-    normalized_host = hostname.lower().rstrip(".")
+
+    validated_patterns: list[str] = []
     for raw_pattern in allowed_patterns:
-        pattern = raw_pattern.strip().lower().rstrip(".")
-        if not pattern:
-            continue
+        try:
+            validated_patterns.append(validate_push_allowlist_pattern(raw_pattern))
+        except ValueError as error:
+            raise PushEndpointValidationError(str(error), retryable=False) from error
+
+    for pattern in validated_patterns:
         if pattern.startswith("."):
-            suffix = pattern
-            if (
-                normalized_host.endswith(suffix)
-                and len(normalized_host) > len(suffix)
-            ):
-                return True
+            if normalized_host.endswith(pattern) and len(normalized_host) > len(pattern):
+                prefix = normalized_host[: -len(pattern)]
+                if prefix and not prefix.endswith("."):
+                    return True
         elif normalized_host == pattern:
             return True
     return False
@@ -250,7 +273,7 @@ def validate_push_endpoint_url(
     endpoint: str,
     *,
     resolve_dns: bool = False,
-    allowed_host_patterns: tuple[str, ...] = (),
+    allowed_host_patterns: tuple[str, ...] = DEFAULT_PUSH_ALLOWED_HOST_PATTERN_LIST,
 ) -> ValidatedPushEndpoint:
     trimmed = endpoint.strip()
     if not trimmed or len(trimmed) > 2048:
@@ -440,7 +463,7 @@ class SafePushRequestsSession(requests.Session):
         *,
         timeout_seconds: float,
         resolve_dns: bool = True,
-        allowed_host_patterns: tuple[str, ...] = (),
+        allowed_host_patterns: tuple[str, ...] = DEFAULT_PUSH_ALLOWED_HOST_PATTERN_LIST,
         pin_connections: bool | None = None,
     ) -> None:
         super().__init__()

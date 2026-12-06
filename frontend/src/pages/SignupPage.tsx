@@ -1,71 +1,32 @@
-import { useRef, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useEffect } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '@/auth/AuthContext'
+import { GoogleSignInCard } from '@/components/auth/GoogleSignInCard'
 import { AppShell } from '@/components/layout/AppShell'
-import { buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
-import { PhoneOtpForm } from '@/components/auth/PhoneOtpForm'
+import { getReturnPathFromLocationState } from '@/lib/auth-redirect'
 
 export function SignupPage() {
-  const { isConfigured } = useAuth()
-  const [fullName, setFullName] = useState('')
-  const fullNameInputRef = useRef<HTMLInputElement | null>(null)
+  const { session, loading } = useAuth()
+  const location = useLocation()
   const navigate = useNavigate()
+  const returnTo = getReturnPathFromLocationState(location.state, '/app')
+
+  useEffect(() => {
+    if (!loading && session) {
+      navigate(returnTo, { replace: true })
+    }
+  }, [loading, navigate, returnTo, session])
 
   return (
     <AppShell>
       <Container className="max-w-xl py-12 sm:py-16">
-        <h1 className="font-display text-3xl font-semibold">Create an account</h1>
+        <h1 className="font-display text-3xl font-semibold">Get started on BiteLane</h1>
         <p className="mt-2 text-ink-muted">
-          Enter your full name and verify your Indian mobile number with an SMS code
-          to create a customer account.
+          Continue with your Google account. Returning customers sign in with the same
+          button to keep their existing account and order history.
         </p>
-        <p className="mt-2 text-sm text-ink-muted">
-          Already have a BiteLane account? Sign in using your registered mobile number
-          instead of creating another account—creating a second account will not give
-          you access to your existing order history.
-        </p>
-        <section
-          className="mt-8 space-y-5 rounded-2xl border border-line bg-card p-6"
-          aria-label="Mobile OTP registration"
-        >
-          <label className="block text-sm font-medium" htmlFor="signup-full-name">
-            Full name
-            <input
-              id="signup-full-name"
-              ref={fullNameInputRef}
-              className="mt-2 w-full rounded-xl border border-line bg-paper px-4 py-3"
-              type="text"
-              autoComplete="name"
-              required
-              value={fullName}
-              onChange={(event) => setFullName(event.target.value)}
-            />
-          </label>
-          <PhoneOtpForm
-            mode="sign-up"
-            fullName={fullName.trim()}
-            beforeRequestOtp={() => {
-              if (!fullName.trim()) {
-                fullNameInputRef.current?.focus()
-                return 'Enter your full name to create your account.'
-              }
-              return null
-            }}
-            onVerified={() => navigate('/app', { replace: true })}
-          />
-          {!isConfigured ? (
-            <p className="text-sm text-red-700" role="alert">
-              Configure the Supabase URL and publishable key to enable sign up.
-            </p>
-          ) : null}
-        </section>
-        <p className="mt-6 text-sm text-ink-muted">
-          Already registered?{' '}
-          <Link className={buttonClassName('ghost', 'px-3 py-1')} to="/login">
-            Sign in
-          </Link>
-        </p>
+        <GoogleSignInCard returnTo={returnTo} />
       </Container>
     </AppShell>
   )

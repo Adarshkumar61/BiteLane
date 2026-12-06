@@ -7,14 +7,10 @@ import {
   type ReactNode,
 } from 'react'
 import { queryClient } from '@/app/query-client'
+import { clearSavedOAuthReturnPath, saveOAuthReturnPath } from '@/lib/auth-redirect'
 import { cleanupCurrentDevicePushOnSignOut } from '@/lib/notifications'
 import { supabase } from '@/lib/supabase'
-import {
-  AuthContext,
-  type AuthContextValue,
-  type PhoneAuthMode,
-  type PhoneProfileData,
-} from './AuthContext'
+import { AuthContext, type AuthContextValue } from './AuthContext'
 
 type AuthState = {
   session: Session | null
@@ -90,50 +86,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     () => ({
       ...state,
       isConfigured: Boolean(supabase),
-      async requestPhoneOtp(
-        phone: string,
-        mode: PhoneAuthMode,
-        profile?: PhoneProfileData,
-      ) {
+      async signInWithGoogle(returnTo?: string) {
         const client = getConfiguredClient()
-        const trimmedFullName = profile?.fullName.trim()
-        const { error } =
-          mode === 'link'
-            ? await client.auth.updateUser({ phone })
-            : await client.auth.signInWithOtp({
-                phone,
-                options: {
-                  shouldCreateUser: mode === 'sign-up',
-                  data:
-                    mode === 'sign-up' && trimmedFullName
-                      ? {
-                          full_name: trimmedFullName,
-                        }
-                      : undefined,
-                },
-              })
-        if (error) {
-          throw error
+        if (returnTo !== undefined) {
+          saveOAuthReturnPath(returnTo)
         }
-      },
-      async verifyPhoneOtp(phone, token, mode) {
-        const { data, error } = await getConfiguredClient().auth.verifyOtp({
-          phone,
-          token,
-          type: mode === 'link' ? 'phone_change' : 'sms',
+        const redirectTo = `${window.location.origin}/auth/callback`
+        const { error } = await client.auth.signInWithOAuth({
+          provider: 'google',
+          options: {
+            redirectTo,
+            queryParams: {
+              prompt: 'select_account',
+            },
+          },
         })
         if (error) {
           throw error
         }
-        if (mode !== 'link' && !data.session) {
-          throw new Error('The code was accepted but no sign-in session was returned.')
-        }
-        authStateRevision.current += 1
-        setState((current) => ({
-          session: data.session ?? current.session,
-          loading: false,
-          initializationError: null,
-        }))
       },
       async signOut() {
         await Promise.race([
@@ -147,6 +117,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           throw error
         }
         authStateRevision.current += 1
+        clearSavedOAuthReturnPath()
         queryClient.clear()
         setState({
           session: null,

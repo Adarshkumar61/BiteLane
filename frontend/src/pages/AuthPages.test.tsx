@@ -5,8 +5,10 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Session } from '@supabase/supabase-js'
 import { AuthContext, type AuthContextValue } from '@/auth/AuthContext'
-import { fetchCurrentProfile, fetchMyRestaurantApplications } from '@/lib/api'
-import { AccountPage } from '@/pages/AccountPage'
+import { fetchCurrentProfile, updateCurrentProfile } from '@/lib/api'
+import { sanitizeAuthReturnPath } from '@/lib/auth-redirect'
+import { AuthCallbackPage } from '@/pages/AuthCallbackPage'
+import { CompleteProfilePage } from '@/pages/CompleteProfilePage'
 import { LoginPage } from '@/pages/LoginPage'
 import { SignupPage } from '@/pages/SignupPage'
 import type { Profile } from '@/types'
@@ -16,9 +18,49 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     fetchCurrentProfile: vi.fn(),
-    fetchMyRestaurantApplications: vi.fn(),
+    updateCurrentProfile: vi.fn(),
   }
 })
+
+const googleSession: Session = {
+  access_token: 'test-access-token',
+  refresh_token: 'test-refresh-token',
+  expires_in: 3600,
+  expires_at: 1_900_000_000,
+  token_type: 'bearer',
+  user: {
+    id: 'google-user-1',
+    app_metadata: { provider: 'google' },
+    user_metadata: { full_name: 'Rohan Mehta', name: 'Rohan Mehta' },
+    aud: 'authenticated',
+    created_at: '2026-12-06T09:00:00.000Z',
+    email: 'rohan@example.com',
+  },
+}
+
+const incompleteProfile: Profile = {
+  id: 'google-user-1',
+  full_name: 'Rohan Mehta',
+  email: 'rohan@example.com',
+  phone: null,
+  phone_verified: false,
+  verified_phone: null,
+  phone_verified_at: null,
+  default_location_type: null,
+  default_location: null,
+  profile_completed: false,
+  profile_completed_at: null,
+  role: 'customer',
+}
+
+const completeProfile: Profile = {
+  ...incompleteProfile,
+  phone: '+919876543210',
+  default_location_type: 'campus',
+  default_location: 'Hostel 4 Gate',
+  profile_completed: true,
+  profile_completed_at: '2026-12-06T09:05:00.000Z',
+}
 
 function createAuthValue(overrides?: Partial<AuthContextValue>): AuthContextValue {
   return {
@@ -26,202 +68,259 @@ function createAuthValue(overrides?: Partial<AuthContextValue>): AuthContextValu
     loading: false,
     isConfigured: true,
     initializationError: null,
-    requestPhoneOtp: vi.fn().mockResolvedValue(undefined),
-    verifyPhoneOtp: vi.fn().mockResolvedValue(undefined),
+    signInWithGoogle: vi.fn().mockResolvedValue(undefined),
     signOut: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   }
 }
 
-describe('Phone-only authentication pages', () => {
+describe('Google-only authentication pages, callback, and profile completion', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    vi.mocked(fetchMyRestaurantApplications).mockResolvedValue([])
+    sessionStorage.clear()
+    window.history.replaceState({}, '', '/auth/callback')
   })
 
   afterEach(() => {
     cleanup()
+    window.history.replaceState({}, '', '/')
   })
 
-  it('renders login with Indian mobile OTP only, no name/email fields, and navigates on success', async () => {
+  it('renders identical Google-only entry on /login and /signup with no OTP or password forms', async () => {
     const user = userEvent.setup()
     const authValue = createAuthValue()
-    render(
+
+    const { unmount } = render(
       <QueryClientProvider client={new QueryClient()}>
         <AuthContext.Provider value={authValue}>
-          <MemoryRouter initialEntries={[{ pathname: '/login', state: { from: { pathname: '/cart' } } }]}>
-            <Routes>
-              <Route path="/login" element={<LoginPage />} />
-              <Route path="/cart" element={<p>Cart destination</p>} />
-            </Routes>
+          <MemoryRouter initialEntries={[{ pathname: '/login', state: { from: { pathname: '/orders' } } }]}>
+            <LoginPage />
           </MemoryRouter>
         </AuthContext.Provider>
       </QueryClientProvider>,
     )
 
-    expect(screen.getByRole('heading', { name: 'Sign in with mobile OTP' })).toBeInTheDocument()
-    expect(screen.getByText('+91')).toBeInTheDocument()
-    expect(screen.getByLabelText(/Mobile number/)).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Send OTP' })).toBeInTheDocument()
-    expect(screen.queryByLabelText(/Full name/i)).not.toBeInTheDocument()
-    expect(screen.queryByLabelText(/Email/i)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Continue with Google' })).toBeInTheDocument()
     expect(screen.queryByLabelText(/Password/i)).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /email/i })).not.toBeInTheDocument()
+    expect(screen.queryByLabelText(/Email/i)).not.toBeInTheDocument()
+    expect(screen.queryByLabelText(/Mobile number/i)).not.toBeInTheDocument()
 
-    fireEvent.change(screen.getByLabelText(/Mobile number/), {
-      target: { value: '9876543210' },
-    })
-    await user.click(screen.getByRole('button', { name: 'Send OTP' }))
+    await user.click(screen.getByRole('button', { name: 'Continue with Google' }))
+    expect(authValue.signInWithGoogle).toHaveBeenCalledWith('/orders')
+    unmount()
 
-    expect(authValue.requestPhoneOtp).toHaveBeenCalledWith(
-      '+919876543210',
-      'sign-in',
-      undefined,
-    )
-
-    fireEvent.change(screen.getByLabelText('Digit 1 of 6'), {
-      target: { value: '123456' },
-    })
-    await user.click(screen.getByRole('button', { name: 'Verify and continue' }))
-
-    await waitFor(() => {
-      expect(authValue.verifyPhoneOtp).toHaveBeenCalledWith(
-        '+919876543210',
-        '123456',
-        'sign-in',
-      )
-    })
-    expect(await screen.findByText('Cart destination')).toBeInTheDocument()
-  })
-
-  it('requires full name on signup, omits email input, sends full_name metadata, and navigates to /app', async () => {
-    const user = userEvent.setup()
-    const authValue = createAuthValue()
     render(
       <QueryClientProvider client={new QueryClient()}>
         <AuthContext.Provider value={authValue}>
           <MemoryRouter initialEntries={['/signup']}>
-            <Routes>
-              <Route path="/signup" element={<SignupPage />} />
-              <Route path="/app" element={<p>Account home</p>} />
-            </Routes>
+            <SignupPage />
           </MemoryRouter>
         </AuthContext.Provider>
       </QueryClientProvider>,
     )
-
-    expect(screen.getByLabelText(/Full name/)).toBeRequired()
-    expect(screen.getByText('+91')).toBeInTheDocument()
-    expect(screen.getByLabelText(/Mobile number/)).toBeInTheDocument()
-    expect(screen.queryByLabelText(/Email/i)).not.toBeInTheDocument()
-    expect(
-      screen.getByText(/Sign in using your registered mobile number instead of creating another account/i),
-    ).toBeInTheDocument()
-
-    fireEvent.change(screen.getByLabelText(/Mobile number/), {
-      target: { value: '9876543210' },
-    })
-    await user.click(screen.getByRole('button', { name: 'Send OTP' }))
-
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'Enter your full name to create your account.',
-    )
-    expect(authValue.requestPhoneOtp).not.toHaveBeenCalled()
-
-    fireEvent.change(screen.getByLabelText(/Full name/), {
-      target: { value: '  Asha Rao  ' },
-    })
-    await user.click(screen.getByRole('button', { name: 'Send OTP' }))
-
-    await waitFor(() => {
-      expect(authValue.requestPhoneOtp).toHaveBeenCalledWith(
-        '+919876543210',
-        'sign-up',
-        { fullName: 'Asha Rao' },
-      )
-    })
-
-    fireEvent.change(screen.getByLabelText('Digit 1 of 6'), {
-      target: { value: '654321' },
-    })
-    await user.click(screen.getByRole('button', { name: 'Verify and continue' }))
-
-    await waitFor(() => {
-      expect(authValue.verifyPhoneOtp).toHaveBeenCalledWith(
-        '+919876543210',
-        '654321',
-        'sign-up',
-      )
-    })
-    expect(await screen.findByText('Account home')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Continue with Google' })).toBeInTheDocument()
+    expect(screen.queryByLabelText(/Password/i)).not.toBeInTheDocument()
   })
 
-  it('retains existing profile data and identity after phone sign-in', async () => {
-    const existingSession: Session = {
-      access_token: 'test-access-token',
-      refresh_token: 'test-refresh-token',
-      expires_in: 3600,
-      expires_at: 1_900_000_000,
-      token_type: 'bearer',
-      user: {
-        id: 'existing-phone-user',
-        app_metadata: {},
-        user_metadata: { full_name: 'Rohan Mehta' },
-        aud: 'authenticated',
-        created_at: '2026-01-01T00:00:00.000Z',
-        phone: '+919876543210',
-        phone_confirmed_at: '2026-12-01T10:00:00.000Z',
-      },
-    }
-    const existingProfile: Profile = {
-      id: 'existing-phone-user',
-      full_name: 'Rohan Mehta',
-      email: null,
-      phone: '+919876543210',
-      verified_phone: '+919876543210',
-      phone_verified_at: '2026-12-01T10:00:00.000Z',
-      role: 'customer',
-    }
-    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce(existingProfile)
-
+  it('shows friendly error if Google signInWithGoogle initiation fails', async () => {
+    const user = userEvent.setup()
     const authValue = createAuthValue({
-      session: existingSession,
+      signInWithGoogle: vi.fn().mockRejectedValue(new Error('Network fetch error')),
     })
-
     render(
       <QueryClientProvider client={new QueryClient()}>
         <AuthContext.Provider value={authValue}>
           <MemoryRouter initialEntries={['/login']}>
+            <LoginPage />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Continue with Google' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /could not reach google sign-in/i,
+    )
+  })
+
+  it('handles cancelled OAuth and expired/invalid callbacks safely without blank screens', () => {
+    window.history.replaceState({}, '', '/auth/callback?error=access_denied&error_description=User+cancelled')
+    const { unmount } = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AuthContext.Provider value={createAuthValue()}>
+          <MemoryRouter>
+            <AuthCallbackPage />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+    expect(screen.getByText('Google sign-in cancelled')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Continue with Google' })).toHaveAttribute('href', '/login')
+    unmount()
+
+    window.history.replaceState({}, '', '/auth/callback?error=invalid_grant&error_code=bad_oauth_state')
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AuthContext.Provider value={createAuthValue()}>
+          <MemoryRouter>
+            <AuthCallbackPage />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+    expect(screen.getByText('Google sign-in problem')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent(/expired or is invalid/i)
+  })
+
+  it('routes first-time Google user to /complete-profile and returning complete user straight to return destination', async () => {
+    sessionStorage.setItem('bitelane:oauth-return-path', '/orders')
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce(incompleteProfile)
+
+    const { unmount } = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AuthContext.Provider value={createAuthValue({ session: googleSession })}>
+          <MemoryRouter initialEntries={['/auth/callback']}>
             <Routes>
-              <Route
-                path="/login"
-                element={
-                  <LoginPage />
-                }
-              />
-              <Route path="/app" element={<AccountPage />} />
+              <Route path="/auth/callback" element={<AuthCallbackPage />} />
+              <Route path="/complete-profile" element={<p>Complete profile screen</p>} />
+              <Route path="/orders" element={<p>Orders destination</p>} />
             </Routes>
           </MemoryRouter>
         </AuthContext.Provider>
       </QueryClientProvider>,
     )
 
-    fireEvent.change(screen.getByLabelText(/Mobile number/), {
-      target: { value: '9876543210' },
-    })
-    await userEvent.click(screen.getByRole('button', { name: 'Send OTP' }))
-    expect(authValue.requestPhoneOtp).toHaveBeenCalledWith('+919876543210', 'sign-in', undefined)
+    expect(await screen.findByText('Complete profile screen')).toBeInTheDocument()
+    unmount()
 
-    fireEvent.change(screen.getByLabelText('Digit 1 of 6'), {
-      target: { value: '123456' },
-    })
-    await userEvent.click(screen.getByRole('button', { name: 'Verify and continue' }))
+    // Returning customer with completed profile skips /complete-profile and lands on /orders.
+    sessionStorage.setItem('bitelane:oauth-return-path', '/orders')
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce(completeProfile)
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AuthContext.Provider value={createAuthValue({ session: googleSession })}>
+          <MemoryRouter initialEntries={['/auth/callback']}>
+            <Routes>
+              <Route path="/auth/callback" element={<AuthCallbackPage />} />
+              <Route path="/complete-profile" element={<p>Complete profile screen</p>} />
+              <Route path="/orders" element={<p>Orders destination</p>} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
 
-    expect(await screen.findByText('Signed in as +919876543210.')).toBeInTheDocument()
-    expect(await screen.findByText('Verified: +919876543210')).toBeInTheDocument()
+    expect(await screen.findByText('Orders destination')).toBeInTheDocument()
+    expect(screen.queryByText('Complete profile screen')).not.toBeInTheDocument()
+  })
+
+  it('routes restaurant owner/manager/staff to /restaurants and admins to /admin/restaurant-applications without customer onboarding', async () => {
+    // Restaurant operator (has_restaurant_access=true, even without customer default location)
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce({
+      ...incompleteProfile,
+      has_restaurant_access: true,
+    })
+
+    const { unmount } = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AuthContext.Provider value={createAuthValue({ session: googleSession })}>
+          <MemoryRouter initialEntries={['/auth/callback']}>
+            <Routes>
+              <Route path="/auth/callback" element={<AuthCallbackPage />} />
+              <Route path="/complete-profile" element={<p>Complete profile screen</p>} />
+              <Route path="/restaurants" element={<p>Restaurant dashboard</p>} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('Restaurant dashboard')).toBeInTheDocument()
+    expect(screen.queryByText('Complete profile screen')).not.toBeInTheDocument()
+    unmount()
+
+    // Admin user lands on /admin/restaurant-applications
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce({
+      ...incompleteProfile,
+      role: 'admin',
+      profile_completed: true,
+      has_restaurant_access: false,
+    })
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AuthContext.Provider value={createAuthValue({ session: googleSession })}>
+          <MemoryRouter initialEntries={['/auth/callback']}>
+            <Routes>
+              <Route path="/auth/callback" element={<AuthCallbackPage />} />
+              <Route path="/complete-profile" element={<p>Complete profile screen</p>} />
+              <Route
+                path="/admin/restaurant-applications"
+                element={<p>Admin applications console</p>}
+              />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('Admin applications console')).toBeInTheDocument()
+    expect(screen.queryByText('Complete profile screen')).not.toBeInTheDocument()
+  })
+
+  it('validates Indian mobile and Campus/Outside Campus location on /complete-profile without OTP', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce({
+      ...incompleteProfile,
+      full_name: null,
+    })
+    vi.mocked(updateCurrentProfile).mockResolvedValueOnce(completeProfile)
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AuthContext.Provider value={createAuthValue({ session: googleSession })}>
+          <MemoryRouter initialEntries={[{ pathname: '/complete-profile', state: { from: { pathname: '/orders' } } }]}>
+            <Routes>
+              <Route path="/complete-profile" element={<CompleteProfilePage />} />
+              <Route path="/orders" element={<p>Orders ready</p>} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    const nameInput = await screen.findByLabelText(/Full name/)
+    expect(nameInput).toHaveValue('Rohan Mehta')
+
+    // Invalid Indian number rejected cleanly before submission.
+    fireEvent.change(screen.getByLabelText(/Mobile number/), { target: { value: '1234567890' } })
+    await user.click(screen.getByRole('radio', { name: 'Campus' }))
+    fireEvent.change(screen.getByLabelText(/Campus hostel, block/i), { target: { value: 'Hostel 4 Gate' } })
+    await user.click(screen.getByRole('button', { name: 'Save and continue' }))
+
+    expect(updateCurrentProfile).not.toHaveBeenCalled()
+    expect(await screen.findByText(/valid 10-digit Indian mobile number/i)).toBeInTheDocument()
+
+    // Valid Indian mobile submits normalized +91 and navigates only after server confirms.
+    fireEvent.change(screen.getByLabelText(/Mobile number/), { target: { value: '98765 43210' } })
+    await user.click(screen.getByRole('button', { name: 'Save and continue' }))
+
     await waitFor(() => {
-      expect(fetchCurrentProfile).toHaveBeenCalledOnce()
+      expect(updateCurrentProfile).toHaveBeenCalledWith({
+        full_name: 'Rohan Mehta',
+        phone: '+919876543210',
+        default_location_type: 'campus',
+        default_location: 'Hostel 4 Gate',
+      })
     })
-    expect(existingProfile.full_name).toBe('Rohan Mehta')
+    expect(await screen.findByText('Orders ready')).toBeInTheDocument()
+  })
+
+  it('sanitizes OAuth return paths against open redirects', () => {
+    expect(sanitizeAuthReturnPath('https://evil.example/steal')).toBe('/app')
+    expect(sanitizeAuthReturnPath('//evil.example/steal')).toBe('/app')
+    expect(sanitizeAuthReturnPath('/\\evil.example')).toBe('/app')
+    expect(sanitizeAuthReturnPath('/login')).toBe('/app')
+    expect(sanitizeAuthReturnPath('/orders/ord-1?view=1')).toBe('/orders/ord-1?view=1')
   })
 })

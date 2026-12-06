@@ -139,10 +139,18 @@ def upsert_push_subscription(
     )
 
     try:
+        allowed_host_patterns = settings.push_allowed_host_pattern_list
+    except ValueError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Push endpoint allowlist configuration is invalid.",
+        ) from error
+
+    try:
         validated_endpoint = validate_push_endpoint_url(
             payload.endpoint,
             resolve_dns=False,
-            allowed_host_patterns=settings.push_allowed_host_pattern_list,
+            allowed_host_patterns=allowed_host_patterns,
         )
         p256dh, auth = validate_push_keys(
             p256dh=payload.keys.p256dh,
@@ -289,10 +297,18 @@ def revoke_push_subscriptions(
     endpoint_hash: str | None = None
     if raw_endpoint is not None and not revoke_all:
         try:
+            allowed_host_patterns = settings.push_allowed_host_pattern_list
+        except ValueError as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Push endpoint allowlist configuration is invalid.",
+            ) from error
+
+        try:
             validated = validate_push_endpoint_url(
                 raw_endpoint,
                 resolve_dns=False,
-                allowed_host_patterns=settings.push_allowed_host_pattern_list,
+                allowed_host_patterns=allowed_host_patterns,
             )
             require_push_crypto_ready(settings)
             endpoint_hash = hash_push_endpoint(validated.normalized_url, settings)

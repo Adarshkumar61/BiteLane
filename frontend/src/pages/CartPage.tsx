@@ -9,6 +9,7 @@ import { Container } from '@/components/ui/Container'
 import {
   ApiError,
   createOrder,
+  fetchCurrentProfile,
   fetchOrder,
   fetchPaymentAttempt,
   fetchPublicRestaurant,
@@ -110,6 +111,14 @@ export function CartPage() {
     queryKey: ['customer-order', session?.user.id, checkout.orderId],
     queryFn: () => fetchOrder(checkout.orderId ?? ''),
     enabled: Boolean(session && checkout.orderId && !checkout.customerLocation),
+    retry: false,
+    refetchOnWindowFocus: false,
+  })
+
+  const profileQuery = useQuery({
+    queryKey: ['current-profile', session?.user.id],
+    queryFn: fetchCurrentProfile,
+    enabled: Boolean(session),
     retry: false,
     refetchOnWindowFocus: false,
   })
@@ -315,6 +324,17 @@ export function CartPage() {
       return
     }
     const currentProgress = useCartStore.getState().checkout
+    const profile = profileQuery.data
+    if (
+      !currentProgress.orderId &&
+      profile?.role === 'customer' &&
+      !profile.profile_completed
+    ) {
+      setCheckoutError(
+        'Complete your profile (name, mobile number, and default location) before placing an order.',
+      )
+      return
+    }
     const selectedLocationType = currentProgress.orderLocationType
     const validatedLocation = currentProgress.customerLocation.trim()
     if (
@@ -476,6 +496,11 @@ export function CartPage() {
     savedAttempt.order_payment_status === 'success'
       ? checkout.orderNumber ?? checkout.orderId
       : null
+  const profileNeedsCompletion = Boolean(
+    profileQuery.isSuccess &&
+      profileQuery.data.role === 'customer' &&
+      !profileQuery.data.profile_completed,
+  )
   const checkoutDisabled =
     checkoutBusy ||
     paymentAttemptQuery.isFetching ||
@@ -483,7 +508,7 @@ export function CartPage() {
     menuQuery.isError ||
     hasUnavailableItems ||
     items.length === 0 ||
-    (!checkout.orderId && !hasValidLocation)
+    (!checkout.orderId && (!hasValidLocation || profileQuery.isPending || profileQuery.isError || profileNeedsCompletion))
 
   return (
     <AppShell>
@@ -704,6 +729,43 @@ export function CartPage() {
                 </p>
               ) : session ? (
                 <>
+                  {!checkout.orderId && profileQuery.isPending ? (
+                    <p className="mt-3 text-sm text-ink-muted" role="status">
+                      Checking your customer profile…
+                    </p>
+                  ) : !checkout.orderId && profileQuery.isError ? (
+                    <div className="mt-4 rounded-2xl border border-line bg-card p-5">
+                      <p className="text-sm text-red-700" role="alert">
+                        We could not confirm your customer profile details before checkout.
+                      </p>
+                      <Button
+                        className="mt-3"
+                        disabled={profileQuery.isFetching}
+                        onClick={() => void profileQuery.refetch()}
+                      >
+                        {profileQuery.isFetching ? 'Retrying…' : 'Retry'}
+                      </Button>
+                    </div>
+                  ) : !checkout.orderId && profileNeedsCompletion ? (
+                    <div
+                      className="mt-4 rounded-2xl border border-amber-300 bg-amber-50 p-5 text-amber-950"
+                      role="alert"
+                    >
+                      <h3 className="font-semibold">Complete your profile before ordering</h3>
+                      <p className="mt-1 text-sm leading-relaxed">
+                        Add your full name, Indian mobile number (no SMS OTP required), and
+                        default location to unlock checkout. You will still pick Campus or
+                        Outside Campus pickup details for each order.
+                      </p>
+                      <Link
+                        className={buttonClassName('primary', 'mt-4 inline-flex')}
+                        to="/complete-profile"
+                        state={{ from: { pathname: '/cart' } }}
+                      >
+                        Complete profile
+                      </Link>
+                    </div>
+                  ) : null}
                   <div className="mt-4 space-y-4">
                     <div>
                       <h3 className="text-sm font-semibold text-ink">

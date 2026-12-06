@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { useAuth } from '@/auth/AuthContext'
+import { ProfileForm } from '@/components/auth/ProfileForm'
 import { AppShell } from '@/components/layout/AppShell'
 import { Button } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
-import { PhoneOtpForm } from '@/components/auth/PhoneOtpForm'
+import { Skeleton } from '@/components/ui/Skeleton'
 import { PushNotificationSettings } from '@/components/notifications/PushNotificationSettings'
 import { fetchCurrentProfile, fetchMyRestaurantApplications } from '@/lib/api'
 import type { Profile, RestaurantApplication } from '@/types'
@@ -17,35 +19,30 @@ type AccountData = {
   applicationsError: string | null
 }
 
-type LinkState = {
-  userId: string
-  refreshing: boolean
-  linked: boolean
-  error: string | null
+function extractGoogleMetadataName(userMetadata: unknown): string | null {
+  if (typeof userMetadata !== 'object' || userMetadata === null) {
+    return null
+  }
+  const record = userMetadata as Record<string, unknown>
+  for (const key of ['full_name', 'name'] as const) {
+    const candidate = record[key]
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim()
+    }
+  }
+  return null
 }
 
 export function AccountPage() {
   const { session, signOut } = useAuth()
   const [accountData, setAccountData] = useState<AccountData | null>(null)
-  const [linkState, setLinkState] = useState<LinkState | null>(null)
+  const [editingProfile, setEditingProfile] = useState(false)
+  const [profileSavedMessage, setProfileSavedMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const userId = session?.user.id
-  const isMountedRef = useRef(true)
-  const latestUserIdRef = useRef<string | undefined>(userId)
-  const linkRequestSeqRef = useRef(0)
-
-  useEffect(() => {
-    latestUserIdRef.current = userId
-  }, [userId])
-
-  useEffect(() => {
-    isMountedRef.current = true
-    return () => {
-      isMountedRef.current = false
-    }
-  }, [])
 
   useEffect(() => {
     if (!userId) {
@@ -75,6 +72,7 @@ export function AccountPage() {
       }
 
       if (active) {
+        queryClient.setQueryData(['current-profile', currentUserId], currentProfile)
         setAccountData({
           userId: currentUserId,
           profile: currentProfile,
@@ -118,123 +116,7 @@ export function AccountPage() {
     return () => {
       active = false
     }
-  }, [userId])
-
-  async function handlePhoneVerified() {
-    if (!userId) {
-      return
-    }
-
-    const targetUserId = userId
-    const requestSeq = ++linkRequestSeqRef.current
-    setLinkState({
-      userId: targetUserId,
-      refreshing: true,
-      linked: false,
-      error: null,
-    })
-    let refreshedProfile: Profile
-    try {
-      refreshedProfile = await fetchCurrentProfile()
-    } catch (caught: unknown) {
-      if (
-        !isMountedRef.current ||
-        latestUserIdRef.current !== targetUserId ||
-        linkRequestSeqRef.current !== requestSeq
-      ) {
-        return
-      }
-      setLinkState({
-        userId: targetUserId,
-        refreshing: false,
-        linked: false,
-        error:
-          caught instanceof Error
-            ? caught.message
-            : 'Could not confirm your updated mobile number from the server. Please refresh and check again.',
-      })
-      return
-    }
-
-    if (
-      !isMountedRef.current ||
-      latestUserIdRef.current !== targetUserId ||
-      linkRequestSeqRef.current !== requestSeq
-    ) {
-      return
-    }
-
-    setAccountData((current) =>
-      current && current.userId === targetUserId
-        ? { ...current, profile: refreshedProfile, profileError: null }
-        : {
-            userId: targetUserId,
-            profile: refreshedProfile,
-            applications: [],
-            profileError: null,
-            applicationsError: null,
-          },
-    )
-    if (refreshedProfile.verified_phone && refreshedProfile.phone_verified_at) {
-      setLinkState({
-        userId: targetUserId,
-        refreshing: false,
-        linked: true,
-        error: null,
-      })
-    } else {
-      setLinkState({
-        userId: targetUserId,
-        refreshing: false,
-        linked: false,
-        error:
-          'Your code was verified, but your profile does not confirm a verified mobile number yet. Refresh and check again.',
-      })
-    }
-
-    if (refreshedProfile.role !== 'customer') {
-      return
-    }
-
-    try {
-      const refreshedApplications = await fetchMyRestaurantApplications()
-      if (
-        !isMountedRef.current ||
-        latestUserIdRef.current !== targetUserId ||
-        linkRequestSeqRef.current !== requestSeq
-      ) {
-        return
-      }
-      setAccountData((current) =>
-        current && current.userId === targetUserId
-          ? {
-              ...current,
-              applications: refreshedApplications,
-              applicationsError: null,
-            }
-          : current,
-      )
-    } catch (caught: unknown) {
-      if (
-        !isMountedRef.current ||
-        latestUserIdRef.current !== targetUserId ||
-        linkRequestSeqRef.current !== requestSeq
-      ) {
-        return
-      }
-      setAccountData((current) =>
-        current && current.userId === targetUserId
-          ? {
-              ...current,
-              applicationsError:
-                caught instanceof Error
-                  ? caught.message
-                  : 'Could not load your restaurant applications.',
-            }
-          : current,
-      )
-    }
-  }
+  }, [queryClient, userId])
 
   async function handleSignOut() {
     setError(null)
@@ -250,19 +132,15 @@ export function AccountPage() {
   }
 
   const currentAccount = accountData?.userId === userId ? accountData : null
-  const currentLinkState = linkState?.userId === userId ? linkState : null
-  const refreshingPhone = currentLinkState?.refreshing ?? false
-  const verifiedPhone =
-    currentAccount?.profile?.verified_phone &&
-    currentAccount.profile.phone_verified_at
-      ? currentAccount.profile.verified_phone
-      : null
+  const profile = currentAccount?.profile ?? null
   const accountIdentifier =
-    currentAccount?.profile?.email ||
+    profile?.email ||
     session?.user.email ||
-    verifiedPhone ||
+    profile?.phone ||
+    profile?.verified_phone ||
     session?.user.phone ||
     'your account'
+  const googleName = extractGoogleMetadataName(session?.user.user_metadata)
 
   return (
     <AppShell>
@@ -271,54 +149,96 @@ export function AccountPage() {
         <p className="mt-3 text-ink-muted">
           Signed in as {accountIdentifier}.
         </p>
-        <section className="mt-8 rounded-2xl border border-line bg-card p-5">
-          <h2 className="font-display text-xl font-semibold">Mobile number</h2>
+
+        <section className="mt-8 rounded-2xl border border-line bg-card p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="font-display text-xl font-semibold">
+              Profile &amp; contact details
+            </h2>
+            {profile && !editingProfile ? (
+              <Button
+                type="button"
+                variant="secondary"
+                className="px-4 py-2 text-xs"
+                onClick={() => {
+                  setProfileSavedMessage(null)
+                  setEditingProfile(true)
+                }}
+              >
+                Edit profile
+              </Button>
+            ) : null}
+          </div>
+
           {!currentAccount ? (
-            <p className="mt-3 text-sm text-ink-muted" role="status">
-              Checking mobile verification status…
-            </p>
+            <div className="mt-4 space-y-3" role="status">
+              <Skeleton className="h-4 w-48" />
+              <Skeleton className="h-4 w-64" />
+              <span className="sr-only">Loading profile details…</span>
+            </div>
           ) : currentAccount.profileError ? (
             <p className="mt-3 text-sm text-red-700" role="alert">
-              Could not verify mobile number status until your profile loads.
+              {currentAccount.profileError}
             </p>
-          ) : verifiedPhone ? (
-            <>
-              <p className="mt-3 text-sm text-sage" role="status">
-                Verified: {verifiedPhone}
-              </p>
-              {currentLinkState?.linked ? (
-                <p className="mt-2 text-sm text-sage" role="status">
-                  Your mobile number has been verified and linked to this account.
+          ) : profile && editingProfile ? (
+            <div className="mt-5">
+              <ProfileForm
+                key={profile.id}
+                profile={profile}
+                initialGoogleName={googleName}
+                mode="edit"
+                onSaved={(updated) => {
+                  if (userId) {
+                    queryClient.setQueryData(['current-profile', userId], updated)
+                  }
+                  setAccountData((current) =>
+                    current && current.userId === userId
+                      ? { ...current, profile: updated, profileError: null }
+                      : current,
+                  )
+                  setEditingProfile(false)
+                  setProfileSavedMessage('Your profile details have been updated.')
+                }}
+                onCancel={() => setEditingProfile(false)}
+              />
+            </div>
+          ) : profile ? (
+            <dl className="mt-4 space-y-3 text-sm">
+              <div>
+                <dt className="text-ink-muted">Name</dt>
+                <dd className="font-medium text-ink">
+                  {profile.full_name || 'Not added yet'}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-ink-muted">Mobile number</dt>
+                <dd className="font-medium text-ink">
+                  {profile.phone || 'Not added yet'}
+                </dd>
+                <p className="mt-0.5 text-xs text-ink-muted">
+                  {profile.phone_verified
+                    ? 'Legacy OTP-verified number from an earlier sign-in.'
+                    : 'Unverified contact number (manual entry, no SMS verification).'}
                 </p>
-              ) : null}
-            </>
-          ) : (
-            <>
-              <p className="mt-3 text-sm text-ink-muted">
-                Keep this account and its order history. Verify a mobile number here
-                to add phone sign-in; we will not create or merge another account.
-              </p>
-              {refreshingPhone ? (
-                <p className="mt-4 text-sm text-ink-muted" role="status">
-                  Confirming linked mobile number…
-                </p>
-              ) : (
-                <div className="mt-5">
-                  <PhoneOtpForm
-                    key={userId}
-                    mode="link"
-                    onVerified={() => void handlePhoneVerified()}
-                  />
-                </div>
-              )}
-              {currentLinkState?.error ? (
-                <p className="mt-3 text-sm text-red-700" role="alert">
-                  {currentLinkState.error}
-                </p>
-              ) : null}
-            </>
-          )}
+              </div>
+              <div>
+                <dt className="text-ink-muted">Default location</dt>
+                <dd className="font-medium text-ink">
+                  {profile.default_location
+                    ? `${profile.default_location_type === 'outside' ? 'Outside Campus' : 'Campus'} · ${profile.default_location}`
+                    : 'Not added yet'}
+                </dd>
+              </div>
+            </dl>
+          ) : null}
+
+          {profileSavedMessage ? (
+            <p className="mt-4 text-sm text-sage" role="status">
+              {profileSavedMessage}
+            </p>
+          ) : null}
         </section>
+
         {!currentAccount ? (
           <p className="mt-6 text-ink-muted" role="status">
             Loading your account…
@@ -355,28 +275,28 @@ export function AccountPage() {
                   Apply to register a restaurant
                 </Link>
               </div>
-            {currentAccount.applicationsError ? (
-              <p className="mt-4 text-sm text-red-700" role="alert">
-                {currentAccount.applicationsError}
-              </p>
-            ) : currentAccount.applications.length === 0 ? (
-              <p className="mt-4 text-ink-muted">You have no restaurant applications.</p>
-            ) : (
-              <ul className="mt-5 space-y-3">
-                {currentAccount.applications.map((application) => (
-                  <li
-                    className="rounded-xl border border-line bg-card p-4"
-                    key={application.id}
-                  >
-                    <h3 className="font-semibold">{application.name}</h3>
-                    <p className="mt-1 text-sm text-ink-muted">
-                      Status: <span className="capitalize">{application.status}</span>
-                    </p>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
+              {currentAccount.applicationsError ? (
+                <p className="mt-4 text-sm text-red-700" role="alert">
+                  {currentAccount.applicationsError}
+                </p>
+              ) : currentAccount.applications.length === 0 ? (
+                <p className="mt-4 text-ink-muted">You have no restaurant applications.</p>
+              ) : (
+                <ul className="mt-5 space-y-3">
+                  {currentAccount.applications.map((application) => (
+                    <li
+                      className="rounded-xl border border-line bg-card p-4"
+                      key={application.id}
+                    >
+                      <h3 className="font-semibold">{application.name}</h3>
+                      <p className="mt-1 text-sm text-ink-muted">
+                        Status: <span className="capitalize">{application.status}</span>
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
           </>
         ) : currentAccount.profile?.role === 'admin' ? (
           <Link
@@ -386,6 +306,7 @@ export function AccountPage() {
             Review restaurant applications
           </Link>
         ) : null}
+
         {currentAccount?.profile ? (
           <>
             <div className="mt-8">
@@ -399,8 +320,17 @@ export function AccountPage() {
             </Link>
           </>
         ) : null}
-        {error ? <p className="mt-4 text-sm text-red-700" role="alert">{error}</p> : null}
-        <Button className="mt-6" disabled={submitting} onClick={() => void handleSignOut()}>
+
+        {error ? (
+          <p className="mt-4 text-sm text-red-700" role="alert">
+            {error}
+          </p>
+        ) : null}
+        <Button
+          className="mt-6"
+          disabled={submitting}
+          onClick={() => void handleSignOut()}
+        >
           {submitting ? 'Signing out…' : 'Sign out'}
         </Button>
       </Container>
