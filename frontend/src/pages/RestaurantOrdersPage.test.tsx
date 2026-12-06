@@ -9,6 +9,7 @@ import { RestaurantOrdersPage } from '@/pages/RestaurantOrdersPage'
 import {
   acceptRestaurantOrder,
   fetchMyRestaurants,
+  fetchPushStatus,
   fetchRestaurant,
   fetchRestaurantOrders,
   prepareRestaurantOrder,
@@ -29,6 +30,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     ...actual,
     acceptRestaurantOrder: vi.fn(),
     fetchMyRestaurants: vi.fn(),
+    fetchPushStatus: vi.fn(),
     fetchRestaurant: vi.fn(),
     fetchRestaurantOrders: vi.fn(),
     prepareRestaurantOrder: vi.fn(),
@@ -128,6 +130,12 @@ function renderRestaurantOrdersPage() {
 describe('RestaurantOrdersPage dashboard and pickup verification', () => {
   beforeEach(() => {
     vi.resetAllMocks()
+    window.localStorage.clear()
+    vi.mocked(fetchPushStatus).mockResolvedValue({
+      push_configured: false,
+      vapid_public_key: null,
+      active_subscription_count: 0,
+    })
     vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('owner')])
     vi.mocked(fetchRestaurant).mockResolvedValue({
       id: 'rest-1',
@@ -433,5 +441,27 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
     expect(
       screen.queryByRole('button', { name: 'Verify & complete pickup' }),
     ).toBeNull()
+  })
+
+  it('shows accessible repeating alert banner with mute toggle while pending orders remain', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('owner')])
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+      makeRestaurantOrder({ order_status: 'pending_acceptance' }),
+    ])
+
+    renderRestaurantOrdersPage()
+
+    expect(
+      await screen.findByText('1 paid order waiting for acceptance'),
+    ).toBeInTheDocument()
+
+    const muteBtn = screen.getByRole('button', { name: 'Mute sound' })
+    await user.click(muteBtn)
+
+    expect(
+      screen.getByRole('button', { name: 'Unmute sound' }),
+    ).toBeInTheDocument()
+    expect(window.localStorage.getItem('bitelane:restaurant-alert-muted')).toBe('true')
   })
 })

@@ -5,4 +5,5 @@ export const env = {
     import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
     import.meta.env.VITE_SUPABASE_ANON_KEY ||
     '',
+  vapidPublicKey: import.meta.env.VITE_VAPID_PUBLIC_KEY ?? '',
 }

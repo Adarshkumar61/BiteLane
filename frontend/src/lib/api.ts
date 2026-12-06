@@ -22,6 +22,9 @@ import type {
   PaymentAttempt,
   CheckoutVerification,
   RestaurantOrder,
+  PushStatus,
+  PushSubscriptionRegistration,
+  PushSubscriptionSummary,
 } from '@/types'
 
 export type HealthResponse = {
@@ -462,6 +465,32 @@ export function reissueRestaurantOrderPickupCode(
     `/restaurants/${encodeURIComponent(restaurantId)}/orders/${encodeURIComponent(orderId)}/reissue-pickup-code`,
     { method: 'POST' },
   )
+}
+
+export function fetchPushStatus(options?: { signal?: AbortSignal }): Promise<PushStatus> {
+  return authenticatedRequest<PushStatus>('/push/status', { signal: options?.signal })
+}
+
+export function registerPushSubscription(
+  payload: PushSubscriptionRegistration,
+): Promise<PushSubscriptionSummary> {
+  return authenticatedRequest<PushSubscriptionSummary>('/push/subscriptions', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function revokePushSubscriptions(options: {
+  endpoint?: string
+  all?: boolean
+}): Promise<{ revoked_count: number }> {
+  return authenticatedRequest<{ revoked_count: number }>('/push/subscriptions', {
+    method: 'DELETE',
+    body: JSON.stringify({
+      endpoint: options.endpoint ?? null,
+      all: Boolean(options.all),
+    }),
+  })
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {

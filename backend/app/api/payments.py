@@ -25,6 +25,7 @@ from app.models import (
     PaymentStatus,
     Profile,
 )
+from app.services.notifications import enqueue_order_paid_event
 from app.services.razorpay_client import (
     RazorpayClient,
     RazorpayOutcomeUnknown,
@@ -876,6 +877,7 @@ def verify_payment_attempt(
             description="Fixed 5% commission after verified captured payment",
         )
     )
+    enqueue_order_paid_event(db, order, now=order.paid_at)
     try:
         db.commit()
     except IntegrityError:

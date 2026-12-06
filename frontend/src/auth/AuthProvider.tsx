@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from 'react'
 import { queryClient } from '@/app/query-client'
+import { cleanupCurrentDevicePushOnSignOut } from '@/lib/notifications'
 import { supabase } from '@/lib/supabase'
 import {
   AuthContext,
@@ -135,6 +136,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }))
       },
       async signOut() {
+        await Promise.race([
+          cleanupCurrentDevicePushOnSignOut(),
+          new Promise<void>((resolve) => {
+            window.setTimeout(resolve, 1_500)
+          }),
+        ])
         const { error } = await getConfiguredClient().auth.signOut({ scope: 'local' })
         if (error) {
           throw error

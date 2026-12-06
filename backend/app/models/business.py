@@ -106,6 +106,23 @@ class RazorpayWebhookOutcome(str, Enum):
     RECONCILIATION_REQUIRED = "reconciliation_required"
 
 
+class NotificationEventType(str, Enum):
+    ORDER_PAID = "order.paid"
+    ORDER_READY_FOR_PICKUP = "order.ready_for_pickup"
+
+
+class NotificationChannel(str, Enum):
+    REALTIME = "realtime"
+    PUSH = "push"
+
+
+class NotificationDeliveryStatus(str, Enum):
+    PENDING = "pending"
+    SENT = "sent"
+    DEAD_LETTER = "dead_letter"
+    OBSOLETE = "obsolete"
+
+
 class Profile(TimestampMixin, Base):
     __tablename__ = "profiles"
     __table_args__ = (
@@ -981,3 +998,191 @@ class OrderStatusHistory(Base):
         back_populates="changed_order_statuses",
         foreign_keys=[changed_by],
     )
+
+
+class PushSubscription(TimestampMixin, Base):
+    __tablename__ = "push_subscriptions"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "endpoint_hash",
+            name="uq_push_subscriptions_user_endpoint_hash",
+        ),
+        Index(
+            "uq_push_subscriptions_active_endpoint_hash",
+            "endpoint_hash",
+            unique=True,
+            postgresql_where=text("is_active = true"),
+            sqlite_where=text("is_active = 1"),
+        ),
+        Index("ix_push_subscriptions_user_active", "user_id", "is_active"),
+        CheckConstraint(
+            "length(endpoint_hash) = 64",
+            name="ck_push_subscriptions_endpoint_hash_length",
+        ),
+        CheckConstraint(
+            "content_encoding IN ('aes128gcm', 'aesgcm')",
+            name="ck_push_subscriptions_content_encoding",
+        ),
+        CheckConstraint(
+            "(NOT is_active OR revoked_at IS NULL) "
+            "AND (is_active OR revoked_at IS NOT NULL)",
+            name="ck_push_subscriptions_active_revoked_consistent",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    endpoint_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    endpoint_ciphertext: Mapped[str] = mapped_column(String(4096), nullable=False)
+    p256dh_ciphertext: Mapped[str] = mapped_column(String(1024), nullable=False)
+    auth_ciphertext: Mapped[str] = mapped_column(String(1024), nullable=False)
+    content_encoding: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="aes128gcm",
+        server_default="aes128gcm",
+    )
+    user_agent: Mapped[Optional[str]] = mapped_column(String(256))
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    revoke_reason: Mapped[Optional[str]] = mapped_column(String(64))
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    last_success_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_failure_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_error_code: Mapped[Optional[str]] = mapped_column(String(64))
+
+
+class NotificationOutbox(TimestampMixin, Base):
+    __tablename__ = "notification_outbox"
+    __table_args__ = (
+        UniqueConstraint("dedup_key", name="uq_notification_outbox_dedup_key"),
+        CheckConstraint(
+            "event_type IN ('order.paid', 'order.ready_for_pickup')",
+            name="ck_notification_outbox_event_type",
+        ),
+        CheckConstraint(
+            "length(dedup_key) > 0 AND length(dedup_key) <= 160",
+            name="ck_notification_outbox_dedup_key_length",
+        ),
+        CheckConstraint(
+            "length(topic) > 0 AND length(topic) <= 128",
+            name="ck_notification_outbox_topic_length",
+        ),
+        Index("ix_notification_outbox_order_id", "order_id"),
+        Index("ix_notification_outbox_restaurant_id", "restaurant_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    event_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    dedup_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    order_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("orders.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    customer_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    topic: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload_json: Mapped[str] = mapped_column(String(4096), nullable=False)
+
+    deliveries: Mapped[list["NotificationDelivery"]] = relationship(
+        back_populates="outbox",
+    )
+
+
+class NotificationDelivery(TimestampMixin, Base):
+    __tablename__ = "notification_deliveries"
+    __table_args__ = (
+        UniqueConstraint(
+            "outbox_id",
+            "channel",
+            "target_key",
+            name="uq_notification_deliveries_outbox_channel_target",
+        ),
+        CheckConstraint(
+            "channel IN ('realtime', 'push')",
+            name="ck_notification_deliveries_channel",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'sent', 'dead_letter', 'obsolete')",
+            name="ck_notification_deliveries_status",
+        ),
+        CheckConstraint(
+            "(channel = 'realtime' AND push_subscription_id IS NULL) OR (channel = 'push')",
+            name="ck_notification_deliveries_channel_target_shape",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_notification_deliveries_attempt_count_nonnegative",
+        ),
+        CheckConstraint(
+            "(lease_token IS NULL AND lease_expires_at IS NULL) "
+            "OR (lease_token IS NOT NULL AND lease_expires_at IS NOT NULL)",
+            name="ck_notification_deliveries_lease_fields_paired",
+        ),
+        Index(
+            "ix_notification_deliveries_pending_due",
+            "next_attempt_at",
+            "id",
+            postgresql_where=text("status = 'pending'"),
+            sqlite_where=text("status = 'pending'"),
+        ),
+        Index("ix_notification_deliveries_outbox_id", "outbox_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    outbox_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("notification_outbox.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel: Mapped[str] = mapped_column(String(16), nullable=False)
+    push_subscription_id: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("push_subscriptions.id", ondelete="SET NULL"),
+    )
+    target_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=NotificationDeliveryStatus.PENDING.value,
+        server_default=NotificationDeliveryStatus.PENDING.value,
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    lease_token: Mapped[Optional[UUID]] = mapped_column(Uuid(as_uuid=True))
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    last_http_status: Mapped[Optional[int]] = mapped_column(Integer)
+    last_error_code: Mapped[Optional[str]] = mapped_column(String(64))
+
+    outbox: Mapped[NotificationOutbox] = relationship(back_populates="deliveries")
+    push_subscription: Mapped[Optional[PushSubscription]] = relationship()

@@ -20,6 +20,11 @@ from app.models import (
     CommissionLedger,
     MenuCategory,
     MenuItem,
+    NotificationChannel,
+    NotificationDelivery,
+    NotificationDeliveryStatus,
+    NotificationEventType,
+    NotificationOutbox,
     Order,
     OrderItem,
     OrderLocationType,
@@ -29,6 +34,7 @@ from app.models import (
     PickupVerification,
     PickupVerificationEvent,
     Profile,
+    PushSubscription,
     Refund,
     RefundSource,
     RefundStatus,
@@ -51,6 +57,9 @@ EXPECTED_TABLES = {
     "pickup_verification_events",
     "order_status_history",
     "razorpay_webhook_events",
+    "push_subscriptions",
+    "notification_outbox",
+    "notification_deliveries",
 }
 
 
@@ -761,3 +770,104 @@ def test_phase_f_refund_system_source_and_lease_constraints(
     db_session.commit()
     assert system_refund.admin is None
     assert system_refund.source == RefundSource.AUTO_CANCEL_TIMEOUT.value
+
+
+def test_phase_g_notification_model_constraints(db_session: Session) -> None:
+    from datetime import datetime, timezone
+
+    customer_id = uuid4()
+    other_user_id = uuid4()
+    customer = Profile(id=customer_id, role="customer")
+    other_user = Profile(id=other_user_id, role="customer")
+    restaurant = Restaurant(name="Model Cafe", slug="model-cafe", status="approved")
+    db_session.add_all([customer, other_user, restaurant])
+    db_session.flush()
+    restaurant_id = restaurant.id
+
+    order = Order(
+        order_number="BL-MG-1",
+        customer_id=customer_id,
+        restaurant_id=restaurant_id,
+        subtotal=Decimal("100.00"),
+        commission_amount=Decimal("5.00"),
+        restaurant_amount=Decimal("95.00"),
+        total_amount=Decimal("100.00"),
+        order_status=OrderStatus.PENDING_ACCEPTANCE.value,
+        payment_status=PaymentStatus.SUCCESS.value,
+    )
+    db_session.add(order)
+    db_session.flush()
+    order_id = order.id
+
+    endpoint_hash = "a" * 64
+    sub1 = PushSubscription(
+        user_id=customer_id,
+        endpoint_hash=endpoint_hash,
+        endpoint_ciphertext="enc-endpoint",
+        p256dh_ciphertext="enc-p256dh",
+        auth_ciphertext="enc-auth",
+        content_encoding="aes128gcm",
+        is_active=True,
+    )
+    db_session.add(sub1)
+    db_session.flush()
+
+    # Active endpoint cannot simultaneously belong to two users.
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.add(
+                PushSubscription(
+                    user_id=other_user_id,
+                    endpoint_hash=endpoint_hash,
+                    endpoint_ciphertext="enc-endpoint-2",
+                    p256dh_ciphertext="enc-p256dh-2",
+                    auth_ciphertext="enc-auth-2",
+                    is_active=True,
+                )
+            )
+            db_session.flush()
+
+    # Revoking active=False requires revoked_at.
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.add(
+                PushSubscription(
+                    user_id=other_user_id,
+                    endpoint_hash="b" * 64,
+                    endpoint_ciphertext="enc-endpoint-3",
+                    p256dh_ciphertext="enc-p256dh-3",
+                    auth_ciphertext="enc-auth-3",
+                    is_active=False,
+                    revoked_at=None,
+                )
+            )
+            db_session.flush()
+
+    outbox = NotificationOutbox(
+        event_type=NotificationEventType.ORDER_PAID.value,
+        dedup_key=f"order.paid:{order_id}",
+        order_id=order_id,
+        restaurant_id=restaurant_id,
+        customer_id=customer_id,
+        topic=f"restaurant:{restaurant_id}",
+        payload_json="{}",
+    )
+    db_session.add(outbox)
+    db_session.flush()
+
+    # Unpaired lease fields rejected on delivery.
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.add(
+                NotificationDelivery(
+                    outbox_id=outbox.id,
+                    channel=NotificationChannel.REALTIME.value,
+                    target_key=f"topic:restaurant:{restaurant_id}",
+                    status=NotificationDeliveryStatus.PENDING.value,
+                    lease_token=uuid4(),
+                    lease_expires_at=None,
+                    next_attempt_at=datetime.now(timezone.utc),
+                )
+            )
+            db_session.flush()
+    db_session.rollback()

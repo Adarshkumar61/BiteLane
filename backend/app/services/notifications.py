@@ -1,0 +1,1021 @@
+import json
+import logging
+import random
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Protocol
+from uuid import UUID, uuid4
+
+import httpx
+from pywebpush import WebPushException, webpush
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import Settings
+from app.models import (
+    NotificationChannel,
+    NotificationDelivery,
+    NotificationDeliveryStatus,
+    NotificationEventType,
+    NotificationOutbox,
+    Order,
+    OrderStatus,
+    PaymentStatus,
+    PushSubscription,
+    Restaurant,
+    RestaurantMember,
+    RestaurantStatus,
+)
+from app.services.db_concurrency import run_with_concurrency_retry
+from app.services.order_deadlines import as_utc
+from app.services.push_security import (
+    PushCryptoError,
+    PushEndpointValidationError,
+    SafePushRequestsSession,
+    decrypt_push_field,
+    validate_push_endpoint_url,
+)
+
+logger = logging.getLogger("bitelane.notifications")
+
+
+class RealtimeBroadcaster(Protocol):
+    def broadcast(
+        self,
+        *,
+        topic: str,
+        event: str,
+        payload: dict[str, Any],
+    ) -> int: ...
+
+    def close(self) -> None: ...
+
+
+class WebPushSender(Protocol):
+    def send(
+        self,
+        *,
+        subscription_info: dict[str, Any],
+        data: str,
+        content_encoding: str,
+        ttl: int,
+    ) -> int: ...
+
+
+@dataclass(frozen=True)
+class ClaimedNotificationJob:
+    delivery_id: UUID
+    outbox_id: UUID
+    channel: str
+    event_type: str
+    topic: str
+    order_id: UUID
+    restaurant_id: UUID
+    customer_id: UUID
+    payload: dict[str, Any]
+    lease_token: UUID
+    push_subscription_id: UUID | None = None
+    endpoint: str | None = None
+    p256dh: str | None = None
+    auth: str | None = None
+    content_encoding: str | None = None
+
+
+@dataclass(frozen=True)
+class NotificationBatchSummary:
+    scanned_count: int
+    sent_count: int
+    retried_count: int
+    dead_letter_count: int
+    obsolete_count: int
+    realtime_skipped: bool
+    push_skipped: bool
+
+
+@dataclass(frozen=True)
+class _DispatchOutcome:
+    success: bool
+    http_status: int | None
+    error_code: str | None
+    retryable: bool
+    deactivate_subscription: bool = False
+    retry_after_seconds: int | None = None
+
+
+class HttpSupabaseRealtimeBroadcaster:
+    """Broadcasts private Realtime messages via Supabase Realtime HTTP API."""
+
+    def __init__(
+        self,
+        *,
+        supabase_url: str,
+        service_role_key: str,
+        timeout_seconds: float = 5.0,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        base_url = supabase_url.rstrip("/")
+        self._endpoint = f"{base_url}/realtime/v1/api/broadcast"
+        self._headers = {
+            "apikey": service_role_key,
+            "Authorization": f"Bearer {service_role_key}",
+            "Content-Type": "application/json",
+        }
+        self._client = httpx.Client(
+            timeout=timeout_seconds,
+            follow_redirects=False,
+            transport=transport,
+        )
+
+    def broadcast(
+        self,
+        *,
+        topic: str,
+        event: str,
+        payload: dict[str, Any],
+    ) -> int:
+        response = self._client.post(
+            self._endpoint,
+            headers=self._headers,
+            json={
+                "messages": [
+                    {
+                        "topic": topic,
+                        "event": event,
+                        "private": True,
+                        "payload": payload,
+                    }
+                ]
+            },
+        )
+        return response.status_code
+
+    def close(self) -> None:
+        self._client.close()
+
+
+class PyWebPushSender:
+    """Dispatches VAPID-signed Web Push notifications with SSRF & redirect protection."""
+
+    def __init__(
+        self,
+        *,
+        vapid_private_key: str,
+        vapid_subject: str,
+        timeout_seconds: float = 10.0,
+        resolve_dns: bool = True,
+    ) -> None:
+        self._vapid_private_key = vapid_private_key
+        self._vapid_subject = vapid_subject
+        self._timeout_seconds = timeout_seconds
+        self._resolve_dns = resolve_dns
+
+    def send(
+        self,
+        *,
+        subscription_info: dict[str, Any],
+        data: str,
+        content_encoding: str,
+        ttl: int,
+    ) -> int:
+        endpoint = str(subscription_info.get("endpoint") or "")
+        validate_push_endpoint_url(endpoint, resolve_dns=self._resolve_dns)
+        session = SafePushRequestsSession(
+            timeout_seconds=self._timeout_seconds,
+            resolve_dns=self._resolve_dns,
+        )
+        try:
+            response = webpush(
+                subscription_info=subscription_info,
+                data=data,
+                vapid_private_key=self._vapid_private_key,
+                vapid_claims={"sub": self._vapid_subject},
+                content_encoding=content_encoding,
+                ttl=ttl,
+                timeout=self._timeout_seconds,
+                requests_session=session,
+            )
+        finally:
+            session.close()
+
+        return int(getattr(response, "status_code", 201) or 201)
+
+
+def compute_notification_retry_delay_seconds(
+    attempt_count: int,
+    settings: Settings,
+    *,
+    retry_after_seconds: int | None = None,
+) -> float:
+    exponent = max(0, attempt_count - 1)
+    raw = min(
+        float(settings.notification_retry_max_delay_seconds),
+        float(settings.notification_retry_base_delay_seconds) * (2**exponent),
+    )
+    if retry_after_seconds is not None and retry_after_seconds > 0:
+        raw = max(
+            raw,
+            min(float(settings.notification_retry_max_delay_seconds), float(retry_after_seconds)),
+        )
+    jitter = random.uniform(0.0, min(1.0, raw * 0.25))
+    return min(float(settings.notification_retry_max_delay_seconds), raw + jitter)
+
+
+def _build_order_paid_payload(order: Order, event_id: UUID) -> dict[str, Any]:
+    return {
+        "event_id": str(event_id),
+        "event_type": NotificationEventType.ORDER_PAID.value,
+        "order_id": str(order.id),
+        "order_number": order.order_number,
+        "restaurant_id": str(order.restaurant_id),
+        "order_status": OrderStatus.PENDING_ACCEPTANCE.value,
+        "paid_at": as_utc(order.paid_at).isoformat() if order.paid_at is not None else None,
+        "created_at": as_utc(order.created_at).isoformat() if order.created_at is not None else None,
+    }
+
+
+def _build_order_ready_payload(order: Order, event_id: UUID) -> dict[str, Any]:
+    return {
+        "event_id": str(event_id),
+        "event_type": NotificationEventType.ORDER_READY_FOR_PICKUP.value,
+        "order_id": str(order.id),
+        "order_number": order.order_number,
+        "restaurant_id": str(order.restaurant_id),
+        "order_status": OrderStatus.READY_FOR_PICKUP.value,
+    }
+
+
+def _build_push_notification_body(job: ClaimedNotificationJob) -> tuple[str, int]:
+    order_number = str(job.payload.get("order_number") or "Order")
+    if job.event_type == NotificationEventType.ORDER_PAID.value:
+        body = {
+            "event_id": str(job.outbox_id),
+            "event_type": job.event_type,
+            "order_id": str(job.order_id),
+            "order_number": order_number,
+            "title": f"New paid order {order_number}",
+            "body": "Open BiteLane restaurant orders to accept within the time window.",
+            "url": f"/restaurants/{job.restaurant_id}/orders",
+            "tag": f"order-paid-{job.order_id}",
+        }
+        return json.dumps(body, separators=(",", ":")), 300
+
+    body = {
+        "event_id": str(job.outbox_id),
+        "event_type": job.event_type,
+        "order_id": str(job.order_id),
+        "order_number": order_number,
+        "title": f"Order {order_number} ready for pickup",
+        "body": "Open BiteLane to view your four-digit pickup code.",
+        "url": f"/orders/{job.order_id}",
+        "tag": f"order-ready-{job.order_id}",
+    }
+    return json.dumps(body, separators=(",", ":")), 3600
+
+
+def _enqueue_event_with_deliveries(
+    db: Session,
+    *,
+    event_type: NotificationEventType,
+    dedup_key: str,
+    order: Order,
+    topic: str,
+    payload_builder: Callable[[Order, UUID], dict[str, Any]],
+    push_subscription_ids: list[UUID],
+    now: datetime,
+) -> NotificationOutbox | None:
+    current_time = as_utc(now)
+    event_id = uuid4()
+    payload = payload_builder(order, event_id)
+
+    try:
+        with db.begin_nested():
+            outbox = NotificationOutbox(
+                id=event_id,
+                event_type=event_type.value,
+                dedup_key=dedup_key,
+                order_id=order.id,
+                restaurant_id=order.restaurant_id,
+                customer_id=order.customer_id,
+                topic=topic,
+                payload_json=json.dumps(payload, separators=(",", ":"), sort_keys=True),
+            )
+            db.add(outbox)
+            db.flush()
+
+            db.add(
+                NotificationDelivery(
+                    outbox_id=outbox.id,
+                    channel=NotificationChannel.REALTIME.value,
+                    push_subscription_id=None,
+                    target_key=f"topic:{topic}",
+                    status=NotificationDeliveryStatus.PENDING.value,
+                    next_attempt_at=current_time,
+                )
+            )
+            for sub_id in sorted(set(push_subscription_ids)):
+                db.add(
+                    NotificationDelivery(
+                        outbox_id=outbox.id,
+                        channel=NotificationChannel.PUSH.value,
+                        push_subscription_id=sub_id,
+                        target_key=f"push:{sub_id}",
+                        status=NotificationDeliveryStatus.PENDING.value,
+                        next_attempt_at=current_time,
+                    )
+                )
+            db.flush()
+        return outbox
+    except IntegrityError:
+        return db.scalar(
+            select(NotificationOutbox).where(NotificationOutbox.dedup_key == dedup_key)
+        )
+
+
+def enqueue_order_paid_event(
+    db: Session,
+    order: Order,
+    *,
+    now: datetime | None = None,
+) -> NotificationOutbox | None:
+    """Atomically record `order.paid` outbox event and initial channel deliveries."""
+    if (
+        order.order_status != OrderStatus.PENDING_ACCEPTANCE.value
+        or order.payment_status != PaymentStatus.SUCCESS.value
+    ):
+        return None
+
+    dedup_key = f"{NotificationEventType.ORDER_PAID.value}:{order.id}"
+    existing = db.scalar(
+        select(NotificationOutbox).where(NotificationOutbox.dedup_key == dedup_key)
+    )
+    if existing is not None:
+        return existing
+
+    push_sub_ids = list(
+        db.scalars(
+            select(PushSubscription.id)
+            .join(
+                RestaurantMember,
+                RestaurantMember.user_id == PushSubscription.user_id,
+            )
+            .join(
+                Restaurant,
+                Restaurant.id == RestaurantMember.restaurant_id,
+            )
+            .where(
+                RestaurantMember.restaurant_id == order.restaurant_id,
+                Restaurant.status == RestaurantStatus.APPROVED.value,
+                PushSubscription.is_active.is_(True),
+            )
+            .order_by(PushSubscription.id)
+        ).all()
+    )
+    return _enqueue_event_with_deliveries(
+        db,
+        event_type=NotificationEventType.ORDER_PAID,
+        dedup_key=dedup_key,
+        order=order,
+        topic=f"restaurant:{order.restaurant_id}",
+        payload_builder=_build_order_paid_payload,
+        push_subscription_ids=push_sub_ids,
+        now=now or order.paid_at or datetime.now(timezone.utc),
+    )
+
+
+def enqueue_order_ready_event(
+    db: Session,
+    order: Order,
+    *,
+    now: datetime | None = None,
+) -> NotificationOutbox | None:
+    """Atomically record `order.ready_for_pickup` outbox event and deliveries."""
+    if order.order_status != OrderStatus.READY_FOR_PICKUP.value:
+        return None
+
+    dedup_key = f"{NotificationEventType.ORDER_READY_FOR_PICKUP.value}:{order.id}"
+    existing = db.scalar(
+        select(NotificationOutbox).where(NotificationOutbox.dedup_key == dedup_key)
+    )
+    if existing is not None:
+        return existing
+
+    push_sub_ids = list(
+        db.scalars(
+            select(PushSubscription.id)
+            .where(
+                PushSubscription.user_id == order.customer_id,
+                PushSubscription.is_active.is_(True),
+            )
+            .order_by(PushSubscription.id)
+        ).all()
+    )
+    return _enqueue_event_with_deliveries(
+        db,
+        event_type=NotificationEventType.ORDER_READY_FOR_PICKUP,
+        dedup_key=dedup_key,
+        order=order,
+        topic=f"customer:{order.customer_id}",
+        payload_builder=_build_order_ready_payload,
+        push_subscription_ids=push_sub_ids,
+        now=now or datetime.now(timezone.utc),
+    )
+
+
+def _check_delivery_relevance(
+    db: Session,
+    outbox: NotificationOutbox,
+    delivery: NotificationDelivery,
+    order: Order | None,
+    sub: PushSubscription | None,
+) -> str | None:
+    if order is None:
+        return "order_missing"
+
+    if outbox.event_type == NotificationEventType.ORDER_PAID.value:
+        if (
+            order.order_status != OrderStatus.PENDING_ACCEPTANCE.value
+            or order.payment_status != PaymentStatus.SUCCESS.value
+        ):
+            return "order_no_longer_pending"
+    elif outbox.event_type == NotificationEventType.ORDER_READY_FOR_PICKUP.value:
+        if order.order_status != OrderStatus.READY_FOR_PICKUP.value:
+            return "order_no_longer_ready"
+
+    if delivery.channel == NotificationChannel.PUSH.value:
+        if sub is None or not sub.is_active:
+            return "subscription_inactive"
+        if outbox.event_type == NotificationEventType.ORDER_PAID.value:
+            membership_id = db.scalar(
+                select(RestaurantMember.id)
+                .join(
+                    Restaurant,
+                    Restaurant.id == RestaurantMember.restaurant_id,
+                )
+                .where(
+                    RestaurantMember.restaurant_id == outbox.restaurant_id,
+                    RestaurantMember.user_id == sub.user_id,
+                    Restaurant.status == RestaurantStatus.APPROVED.value,
+                )
+            )
+            if membership_id is None:
+                return "membership_revoked"
+        elif outbox.event_type == NotificationEventType.ORDER_READY_FOR_PICKUP.value:
+            if sub.user_id != outbox.customer_id:
+                return "recipient_mismatch"
+
+    return None
+
+
+def _clear_delivery_lease(delivery: NotificationDelivery) -> None:
+    delivery.lease_token = None
+    delivery.lease_expires_at = None
+
+
+def claim_due_notification_delivery(
+    db: Session,
+    delivery_id: UUID,
+    settings: Settings,
+    *,
+    now: datetime,
+    realtime_configured: bool,
+    push_configured: bool,
+) -> tuple[ClaimedNotificationJob | None, str]:
+    """Claim one due notification delivery with SKIP LOCKED and release locks before HTTP."""
+    current_time = as_utc(now)
+
+    def _attempt() -> tuple[ClaimedNotificationJob | None, str]:
+        delivery = db.scalar(
+            select(NotificationDelivery)
+            .execution_options(populate_existing=True)
+            .where(NotificationDelivery.id == delivery_id)
+            .with_for_update(skip_locked=True)
+        )
+        if delivery is None:
+            return None, "skipped"
+        if delivery.status != NotificationDeliveryStatus.PENDING.value:
+            return None, "skipped"
+        if (
+            delivery.next_attempt_at is not None
+            and as_utc(delivery.next_attempt_at) > current_time
+        ):
+            return None, "skipped"
+        if (
+            delivery.lease_token is not None
+            and delivery.lease_expires_at is not None
+            and as_utc(delivery.lease_expires_at) > current_time
+        ):
+            return None, "skipped"
+
+        outbox = db.get(NotificationOutbox, delivery.outbox_id)
+        if outbox is None:
+            delivery.status = NotificationDeliveryStatus.OBSOLETE.value
+            delivery.last_error_code = "outbox_missing"
+            _clear_delivery_lease(delivery)
+            delivery.next_attempt_at = None
+            db.commit()
+            return None, "obsolete"
+
+        order = db.scalar(
+            select(Order)
+            .execution_options(populate_existing=True)
+            .where(Order.id == outbox.order_id)
+        )
+        sub = (
+            db.scalar(
+                select(PushSubscription)
+                .execution_options(populate_existing=True)
+                .where(PushSubscription.id == delivery.push_subscription_id)
+            )
+            if delivery.push_subscription_id is not None
+            else None
+        )
+
+        obsolete_reason = _check_delivery_relevance(db, outbox, delivery, order, sub)
+        if obsolete_reason is not None:
+            delivery.status = NotificationDeliveryStatus.OBSOLETE.value
+            delivery.last_error_code = obsolete_reason
+            _clear_delivery_lease(delivery)
+            delivery.next_attempt_at = None
+            db.commit()
+            return None, "obsolete"
+
+        if (
+            delivery.channel == NotificationChannel.REALTIME.value
+            and not realtime_configured
+        ):
+            return None, "skipped_config"
+        if (
+            delivery.channel == NotificationChannel.PUSH.value
+            and not push_configured
+        ):
+            return None, "skipped_config"
+
+        if delivery.attempt_count >= settings.notification_retry_max_attempts:
+            delivery.status = NotificationDeliveryStatus.DEAD_LETTER.value
+            delivery.last_error_code = "max_attempts_exceeded"
+            _clear_delivery_lease(delivery)
+            delivery.next_attempt_at = None
+            db.commit()
+            return None, "dead_letter"
+
+        decrypted_endpoint: str | None = None
+        decrypted_p256dh: str | None = None
+        decrypted_auth: str | None = None
+        content_encoding: str | None = None
+        if delivery.channel == NotificationChannel.PUSH.value:
+            assert sub is not None
+            try:
+                decrypted_endpoint = decrypt_push_field(
+                    sub.user_id,
+                    "endpoint",
+                    sub.endpoint_ciphertext,
+                    settings,
+                )
+                decrypted_p256dh = decrypt_push_field(
+                    sub.user_id,
+                    "p256dh",
+                    sub.p256dh_ciphertext,
+                    settings,
+                )
+                decrypted_auth = decrypt_push_field(
+                    sub.user_id,
+                    "auth",
+                    sub.auth_ciphertext,
+                    settings,
+                )
+                validate_push_endpoint_url(decrypted_endpoint, resolve_dns=False)
+                content_encoding = sub.content_encoding
+            except PushCryptoError:
+                delivery.status = NotificationDeliveryStatus.DEAD_LETTER.value
+                delivery.last_error_code = "push_crypto_error"
+                _clear_delivery_lease(delivery)
+                delivery.next_attempt_at = None
+                db.commit()
+                return None, "dead_letter"
+            except PushEndpointValidationError:
+                delivery.status = NotificationDeliveryStatus.DEAD_LETTER.value
+                delivery.last_error_code = "invalid_push_endpoint"
+                _clear_delivery_lease(delivery)
+                delivery.next_attempt_at = None
+                db.commit()
+                return None, "dead_letter"
+
+        payload = json.loads(outbox.payload_json)
+        lease_token = uuid4()
+        delivery.lease_token = lease_token
+        delivery.lease_expires_at = current_time + timedelta(
+            seconds=settings.notification_lease_seconds
+        )
+        delivery.attempt_count += 1
+        delivery.last_attempt_at = current_time
+        db.commit()
+
+        return (
+            ClaimedNotificationJob(
+                delivery_id=delivery.id,
+                outbox_id=outbox.id,
+                channel=delivery.channel,
+                event_type=outbox.event_type,
+                topic=outbox.topic,
+                order_id=outbox.order_id,
+                restaurant_id=outbox.restaurant_id,
+                customer_id=outbox.customer_id,
+                payload=payload,
+                lease_token=lease_token,
+                push_subscription_id=delivery.push_subscription_id,
+                endpoint=decrypted_endpoint,
+                p256dh=decrypted_p256dh,
+                auth=decrypted_auth,
+                content_encoding=content_encoding,
+            ),
+            "claimed",
+        )
+
+    return run_with_concurrency_retry(db, _attempt)
+
+
+def _classify_http_failure(status_code: int, *, is_push: bool) -> _DispatchOutcome:
+    if is_push and status_code in {404, 410}:
+        return _DispatchOutcome(
+            success=False,
+            http_status=status_code,
+            error_code="subscription_gone",
+            retryable=False,
+            deactivate_subscription=True,
+        )
+    if status_code in {408, 425, 429} or status_code >= 500:
+        return _DispatchOutcome(
+            success=False,
+            http_status=status_code,
+            error_code=f"http_{status_code}",
+            retryable=True,
+        )
+    return _DispatchOutcome(
+        success=False,
+        http_status=status_code,
+        error_code=f"permanent_http_{status_code}",
+        retryable=False,
+    )
+
+
+def _parse_retry_after(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if cleaned.isdigit():
+        return max(1, int(cleaned))
+    return None
+
+
+def _dispatch_realtime(
+    job: ClaimedNotificationJob,
+    broadcaster: RealtimeBroadcaster,
+) -> _DispatchOutcome:
+    try:
+        status_code = broadcaster.broadcast(
+            topic=job.topic,
+            event=job.event_type,
+            payload=job.payload,
+        )
+    except httpx.TimeoutException:
+        return _DispatchOutcome(
+            success=False,
+            http_status=None,
+            error_code="realtime_timeout",
+            retryable=True,
+        )
+    except httpx.RequestError:
+        return _DispatchOutcome(
+            success=False,
+            http_status=None,
+            error_code="realtime_network_error",
+            retryable=True,
+        )
+    except Exception as error:
+        logger.warning(
+            "Unexpected Realtime broadcast error",
+            extra={"delivery_id": str(job.delivery_id), "error_type": type(error).__name__},
+        )
+        return _DispatchOutcome(
+            success=False,
+            http_status=None,
+            error_code="realtime_unexpected_error",
+            retryable=True,
+        )
+
+    if 200 <= status_code < 300:
+        return _DispatchOutcome(
+            success=True,
+            http_status=status_code,
+            error_code=None,
+            retryable=False,
+        )
+    return _classify_http_failure(status_code, is_push=False)
+
+
+def _dispatch_push(
+    job: ClaimedNotificationJob,
+    sender: WebPushSender,
+) -> _DispatchOutcome:
+    if not job.endpoint or not job.p256dh or not job.auth:
+        return _DispatchOutcome(
+            success=False,
+            http_status=None,
+            error_code="push_payload_missing",
+            retryable=False,
+        )
+
+    data, ttl = _build_push_notification_body(job)
+    subscription_info = {
+        "endpoint": job.endpoint,
+        "keys": {
+            "p256dh": job.p256dh,
+            "auth": job.auth,
+        },
+    }
+    try:
+        status_code = sender.send(
+            subscription_info=subscription_info,
+            data=data,
+            content_encoding=job.content_encoding or "aes128gcm",
+            ttl=ttl,
+        )
+    except PushEndpointValidationError as error:
+        return _DispatchOutcome(
+            success=False,
+            http_status=None,
+            error_code="push_endpoint_blocked",
+            retryable=error.retryable,
+        )
+    except WebPushException as error:
+        status_code = error.status_code
+        if status_code is not None:
+            outcome = _classify_http_failure(status_code, is_push=True)
+            retry_after = _parse_retry_after(error.retry_after)
+            if retry_after is not None:
+                return _DispatchOutcome(
+                    success=outcome.success,
+                    http_status=outcome.http_status,
+                    error_code=outcome.error_code,
+                    retryable=outcome.retryable,
+                    deactivate_subscription=outcome.deactivate_subscription,
+                    retry_after_seconds=retry_after,
+                )
+            return outcome
+        return _DispatchOutcome(
+            success=False,
+            http_status=None,
+            error_code="push_transport_error",
+            retryable=True,
+        )
+    except Exception as error:
+        logger.warning(
+            "Unexpected Web Push error",
+            extra={"delivery_id": str(job.delivery_id), "error_type": type(error).__name__},
+        )
+        return _DispatchOutcome(
+            success=False,
+            http_status=None,
+            error_code="push_unexpected_error",
+            retryable=True,
+        )
+
+    if 200 <= status_code < 300:
+        return _DispatchOutcome(
+            success=True,
+            http_status=status_code,
+            error_code=None,
+            retryable=False,
+        )
+    return _classify_http_failure(status_code, is_push=True)
+
+
+def record_notification_outcome(
+    db: Session,
+    job: ClaimedNotificationJob,
+    outcome: _DispatchOutcome,
+    settings: Settings,
+    *,
+    now: datetime,
+) -> str:
+    """Persist delivery outcome in a fresh transaction verifying the lease token."""
+    current_time = as_utc(now)
+
+    def _attempt() -> str:
+        delivery = db.scalar(
+            select(NotificationDelivery)
+            .execution_options(populate_existing=True)
+            .where(NotificationDelivery.id == job.delivery_id)
+            .with_for_update()
+        )
+        if delivery is None or delivery.lease_token != job.lease_token:
+            return "stale"
+
+        sub = (
+            db.scalar(
+                select(PushSubscription)
+                .execution_options(populate_existing=True)
+                .where(PushSubscription.id == delivery.push_subscription_id)
+                .with_for_update()
+            )
+            if delivery.push_subscription_id is not None
+            else None
+        )
+
+        delivery.last_http_status = outcome.http_status
+        _clear_delivery_lease(delivery)
+
+        if outcome.success:
+            delivery.status = NotificationDeliveryStatus.SENT.value
+            delivery.sent_at = current_time
+            delivery.next_attempt_at = None
+            delivery.last_error_code = None
+            if sub is not None:
+                sub.last_success_at = current_time
+                sub.last_error_code = None
+            db.commit()
+            return "sent"
+
+        delivery.last_error_code = outcome.error_code
+        if sub is not None:
+            sub.last_failure_at = current_time
+            sub.last_error_code = outcome.error_code
+            if outcome.deactivate_subscription:
+                sub.is_active = False
+                sub.revoked_at = current_time
+                sub.revoke_reason = outcome.error_code or "push_http_gone"
+
+        if (
+            not outcome.retryable
+            or delivery.attempt_count >= settings.notification_retry_max_attempts
+        ):
+            delivery.status = NotificationDeliveryStatus.DEAD_LETTER.value
+            delivery.next_attempt_at = None
+            if (
+                outcome.retryable
+                and delivery.attempt_count >= settings.notification_retry_max_attempts
+            ):
+                delivery.last_error_code = outcome.error_code or "max_attempts_exceeded"
+            db.commit()
+            return "dead_letter"
+
+        delay_seconds = compute_notification_retry_delay_seconds(
+            delivery.attempt_count,
+            settings,
+            retry_after_seconds=outcome.retry_after_seconds,
+        )
+        delivery.status = NotificationDeliveryStatus.PENDING.value
+        delivery.next_attempt_at = current_time + timedelta(seconds=delay_seconds)
+        db.commit()
+        return "retried"
+
+    return run_with_concurrency_retry(db, _attempt)
+
+
+def process_due_notifications(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    *,
+    realtime_broadcaster_factory: Callable[[], RealtimeBroadcaster] | None = None,
+    webpush_sender_factory: Callable[[], WebPushSender] | None = None,
+    now: datetime | None = None,
+) -> NotificationBatchSummary:
+    """Poll due notification deliveries, execute external I/O outside locks, and persist results."""
+    current_time = as_utc(now or datetime.now(timezone.utc))
+    with session_factory() as db:
+        candidate_ids = list(
+            db.scalars(
+                select(NotificationDelivery.id)
+                .where(
+                    NotificationDelivery.status == NotificationDeliveryStatus.PENDING.value,
+                    or_(
+                        NotificationDelivery.next_attempt_at.is_(None),
+                        NotificationDelivery.next_attempt_at <= current_time,
+                    ),
+                    or_(
+                        NotificationDelivery.lease_expires_at.is_(None),
+                        NotificationDelivery.lease_expires_at <= current_time,
+                    ),
+                )
+                .order_by(
+                    NotificationDelivery.next_attempt_at.asc().nullsfirst(),
+                    NotificationDelivery.id,
+                )
+                .limit(settings.notification_batch_size)
+            ).all()
+        )
+
+    if not candidate_ids:
+        return NotificationBatchSummary(
+            scanned_count=0,
+            sent_count=0,
+            retried_count=0,
+            dead_letter_count=0,
+            obsolete_count=0,
+            realtime_skipped=False,
+            push_skipped=False,
+        )
+
+    realtime_configured = realtime_broadcaster_factory is not None or (
+        bool(settings.supabase_url) and bool(settings.supabase_service_role_key)
+    )
+    push_configured = webpush_sender_factory is not None or (
+        bool(settings.vapid_private_key) and bool(settings.vapid_subject)
+    )
+
+    if realtime_broadcaster_factory is None and realtime_configured:
+        realtime_broadcaster_factory = lambda: HttpSupabaseRealtimeBroadcaster(
+            supabase_url=settings.supabase_url or "",
+            service_role_key=settings.supabase_service_role_key or "",
+            timeout_seconds=settings.realtime_http_timeout_seconds,
+        )
+    if webpush_sender_factory is None and push_configured:
+        webpush_sender_factory = lambda: PyWebPushSender(
+            vapid_private_key=settings.vapid_private_key or "",
+            vapid_subject=settings.vapid_subject or "",
+            timeout_seconds=settings.push_http_timeout_seconds,
+            resolve_dns=True,
+        )
+
+    broadcaster: RealtimeBroadcaster | None = (
+        realtime_broadcaster_factory() if realtime_broadcaster_factory else None
+    )
+    sender: WebPushSender | None = (
+        webpush_sender_factory() if webpush_sender_factory else None
+    )
+
+    sent_count = 0
+    retried_count = 0
+    dead_letter_count = 0
+    obsolete_count = 0
+    realtime_skipped = False
+    push_skipped = False
+
+    try:
+        for delivery_id in candidate_ids:
+            try:
+                with session_factory() as db:
+                    job, claim_state = claim_due_notification_delivery(
+                        db,
+                        delivery_id,
+                        settings,
+                        now=current_time,
+                        realtime_configured=broadcaster is not None,
+                        push_configured=sender is not None,
+                    )
+                if job is None:
+                    if claim_state == "obsolete":
+                        obsolete_count += 1
+                    elif claim_state == "dead_letter":
+                        dead_letter_count += 1
+                    elif claim_state == "skipped_config":
+                        if broadcaster is None:
+                            realtime_skipped = True
+                        if sender is None:
+                            push_skipped = True
+                    continue
+
+                if job.channel == NotificationChannel.REALTIME.value:
+                    assert broadcaster is not None
+                    outcome = _dispatch_realtime(job, broadcaster)
+                else:
+                    assert sender is not None
+                    outcome = _dispatch_push(job, sender)
+
+                with session_factory() as db:
+                    result = record_notification_outcome(
+                        db,
+                        job,
+                        outcome,
+                        settings,
+                        now=datetime.now(timezone.utc),
+                    )
+                if result == "sent":
+                    sent_count += 1
+                elif result == "retried":
+                    retried_count += 1
+                elif result == "dead_letter":
+                    dead_letter_count += 1
+            except Exception as error:
+                logger.warning(
+                    "Notification worker failed while processing delivery",
+                    extra={
+                        "delivery_id": str(delivery_id),
+                        "error_type": type(error).__name__,
+                    },
+                )
+    finally:
+        if broadcaster is not None:
+            broadcaster.close()
+
+    return NotificationBatchSummary(
+        scanned_count=len(candidate_ids),
+        sent_count=sent_count,
+        retried_count=retried_count,
+        dead_letter_count=dead_letter_count,
+        obsolete_count=obsolete_count,
+        realtime_skipped=realtime_skipped,
+        push_skipped=push_skipped,
+    )

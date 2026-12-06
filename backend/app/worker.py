@@ -14,6 +14,12 @@ from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.db.session import get_engine
 from app.services.auto_cancel import process_due_order_cancellations
+from app.services.notifications import (
+    NotificationBatchSummary,
+    RealtimeBroadcaster,
+    WebPushSender,
+    process_due_notifications,
+)
 from app.services.razorpay_client import RazorpayClient
 from app.services.refunds import process_due_refunds
 
@@ -27,6 +33,12 @@ class WorkerTickSummary:
     reconciliation_orders: int
     processed_refunds: int
     refund_dispatch_skipped: bool
+    notifications_sent: int = 0
+    notifications_retried: int = 0
+    notifications_dead_letter: int = 0
+    notifications_obsolete: int = 0
+    notifications_realtime_skipped: bool = False
+    notifications_push_skipped: bool = False
 
 
 def _build_session_factory() -> sessionmaker[Session]:
@@ -39,6 +51,8 @@ def run_worker_tick(
     settings: Settings,
     *,
     razorpay_factory: Callable[[], RazorpayClient] | None = None,
+    realtime_broadcaster_factory: Callable[[], RealtimeBroadcaster] | None = None,
+    webpush_sender_factory: Callable[[], WebPushSender] | None = None,
     now: datetime | None = None,
 ) -> WorkerTickSummary:
     current_time = now or datetime.now(timezone.utc)
@@ -67,12 +81,43 @@ def run_worker_tick(
             now=current_time,
         )
 
+    notification_summary = NotificationBatchSummary(
+        scanned_count=0,
+        sent_count=0,
+        retried_count=0,
+        dead_letter_count=0,
+        obsolete_count=0,
+        realtime_skipped=False,
+        push_skipped=False,
+    )
+    try:
+        notification_summary = process_due_notifications(
+            session_factory,
+            settings,
+            realtime_broadcaster_factory=realtime_broadcaster_factory,
+            webpush_sender_factory=webpush_sender_factory,
+            now=current_time,
+        )
+    except SQLAlchemyError:
+        raise
+    except Exception as error:
+        logger.warning(
+            "Notification dispatch batch failed without affecting order/refund work",
+            extra={"error_type": type(error).__name__},
+        )
+
     return WorkerTickSummary(
         scanned_orders=cancel_summary.scanned_count,
         cancelled_orders=cancel_summary.cancelled_count,
         reconciliation_orders=cancel_summary.reconciliation_count,
         processed_refunds=processed_refunds,
         refund_dispatch_skipped=refund_dispatch_skipped,
+        notifications_sent=notification_summary.sent_count,
+        notifications_retried=notification_summary.retried_count,
+        notifications_dead_letter=notification_summary.dead_letter_count,
+        notifications_obsolete=notification_summary.obsolete_count,
+        notifications_realtime_skipped=notification_summary.realtime_skipped,
+        notifications_push_skipped=notification_summary.push_skipped,
     )
 
 
@@ -99,6 +144,8 @@ def run_worker_loop(
     ticks = 0
     consecutive_db_failures = 0
     warned_missing_razorpay = False
+    warned_missing_realtime = False
+    warned_missing_push = False
 
     while not shutdown.is_set():
         if max_ticks is not None and ticks >= max_ticks:
@@ -116,10 +163,24 @@ def run_worker_loop(
                 logger.warning(
                     "Razorpay credentials are not configured; pending refund dispatch paused"
                 )
+            if summary.notifications_realtime_skipped and not warned_missing_realtime:
+                warned_missing_realtime = True
+                logger.warning(
+                    "Supabase service role credentials are not configured; realtime broadcast dispatch paused"
+                )
+            if summary.notifications_push_skipped and not warned_missing_push:
+                warned_missing_push = True
+                logger.warning(
+                    "VAPID credentials are not configured; web push dispatch paused"
+                )
             if (
                 summary.cancelled_orders > 0
                 or summary.reconciliation_orders > 0
                 or summary.processed_refunds > 0
+                or summary.notifications_sent > 0
+                or summary.notifications_retried > 0
+                or summary.notifications_dead_letter > 0
+                or summary.notifications_obsolete > 0
             ):
                 logger.info(
                     "Worker tick completed",
@@ -127,6 +188,10 @@ def run_worker_loop(
                         "cancelled_orders": summary.cancelled_orders,
                         "reconciliation_orders": summary.reconciliation_orders,
                         "processed_refunds": summary.processed_refunds,
+                        "notifications_sent": summary.notifications_sent,
+                        "notifications_retried": summary.notifications_retried,
+                        "notifications_dead_letter": summary.notifications_dead_letter,
+                        "notifications_obsolete": summary.notifications_obsolete,
                     },
                 )
         except SQLAlchemyError as error:

@@ -29,6 +29,7 @@ from app.models import (
     RestaurantStatus,
 )
 from app.services.db_concurrency import run_with_concurrency_retry
+from app.services.notifications import enqueue_order_ready_event
 from app.services.order_deadlines import acceptance_deadline
 from app.services.pickup_verification import (
     PickupCodeCryptoError,
@@ -366,6 +367,8 @@ def _transition_order(
                 changed_by=membership.user_id,
             )
         )
+        if new_status == OrderStatus.READY_FOR_PICKUP:
+            enqueue_order_ready_event(db, order)
         try:
             db.commit()
         except IntegrityError:

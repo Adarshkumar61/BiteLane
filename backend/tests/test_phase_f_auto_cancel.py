@@ -471,9 +471,19 @@ def test_paid_at_set_once_across_verify_and_webhooks_and_skipped_for_non_capture
 
 def test_acceptance_deadline_and_auto_cancellation_worker_lifecycle(
     phase_f_env,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     session_factory, settings = phase_f_env
     now = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return now.replace(tzinfo=None)
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(restaurant_orders_api, "datetime", _FixedDatetime)
 
     # 1. Before deadline (299s elapsed): worker skips; restaurant accept succeeds.
     ord_before, _, rest_id, cust_id, mem_id = _seed_order_and_payment(
@@ -527,12 +537,6 @@ def test_acceptance_deadline_and_auto_cancellation_worker_lifecycle(
         member_id=mem_id,
         provider_handler=lambda _r: httpx.Response(200),
     )
-    # Force settings check with simulated overdue time via deadline <= utc_now
-    with session_factory() as db:
-        o = db.get(Order, ord_due)
-        assert o is not None
-        o.paid_at = datetime.now(timezone.utc) - timedelta(seconds=301)
-        db.commit()
 
     with TestClient(app_due) as client:
         late_accept = client.post(
@@ -540,9 +544,9 @@ def test_acceptance_deadline_and_auto_cancellation_worker_lifecycle(
         )
         assert late_accept.status_code == 409
 
-    # Worker runs against current UTC time and cancels ONLY ord_due.
+    # Worker runs against the same fixed clock and cancels ONLY ord_due.
     summary = process_due_order_cancellations(
-        session_factory, settings, now=datetime.now(timezone.utc)
+        session_factory, settings, now=now
     )
     assert summary.cancelled_count == 1
     assert summary.scanned_count == 1
@@ -590,7 +594,7 @@ def test_acceptance_deadline_and_auto_cancellation_worker_lifecycle(
 
     # Re-running worker does not double-process.
     rescan = process_due_order_cancellations(
-        session_factory, settings, now=datetime.now(timezone.utc)
+        session_factory, settings, now=now
     )
     assert rescan.scanned_count == 0
 

@@ -6,7 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Session } from '@supabase/supabase-js'
 import { AuthContext, type AuthContextValue } from '@/auth/AuthContext'
 import { AccountPage } from '@/pages/AccountPage'
-import { fetchCurrentProfile, fetchMyRestaurantApplications } from '@/lib/api'
+import {
+  fetchCurrentProfile,
+  fetchMyRestaurantApplications,
+  fetchPushStatus,
+} from '@/lib/api'
 import type { Profile } from '@/types'
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -15,6 +19,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     ...actual,
     fetchCurrentProfile: vi.fn(),
     fetchMyRestaurantApplications: vi.fn(),
+    fetchPushStatus: vi.fn(),
   }
 })
 
@@ -101,6 +106,11 @@ async function completeLinkOtp() {
 describe('AccountPage phone verification status', () => {
   beforeEach(() => {
     vi.mocked(fetchMyRestaurantApplications).mockResolvedValue([])
+    vi.mocked(fetchPushStatus).mockResolvedValue({
+      push_configured: false,
+      vapid_public_key: null,
+      active_subscription_count: 0,
+    })
   })
 
   afterEach(() => {

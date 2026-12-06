@@ -5,6 +5,7 @@ import { AppShell } from '@/components/layout/AppShell'
 import { Button } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { PhoneOtpForm } from '@/components/auth/PhoneOtpForm'
+import { PushNotificationSettings } from '@/components/notifications/PushNotificationSettings'
 import { fetchCurrentProfile, fetchMyRestaurantApplications } from '@/lib/api'
 import type { Profile, RestaurantApplication } from '@/types'
 
@@ -386,12 +387,17 @@ export function AccountPage() {
           </Link>
         ) : null}
         {currentAccount?.profile ? (
-          <Link
-            className="mt-5 inline-block rounded-full border border-line px-4 py-2 text-sm font-semibold"
-            to="/restaurants"
-          >
-            Restaurant management
-          </Link>
+          <>
+            <div className="mt-8">
+              <PushNotificationSettings context="account" />
+            </div>
+            <Link
+              className="mt-5 inline-block rounded-full border border-line px-4 py-2 text-sm font-semibold"
+              to="/restaurants"
+            >
+              Restaurant management
+            </Link>
+          </>
         ) : null}
         {error ? <p className="mt-4 text-sm text-red-700" role="alert">{error}</p> : null}
         <Button className="mt-6" disabled={submitting} onClick={() => void handleSignOut()}>

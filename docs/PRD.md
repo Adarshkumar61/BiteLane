@@ -58,6 +58,7 @@ Payment capture, refunds, commission processing, and restaurant settlements are 
 - Approved restaurant owners and managers can reissue a replacement four-digit code while an unredeemed order remains `ready_for_pickup`, immediately invalidating the previous code, resetting attempts for the new code only, and recording an auditable history without changing order or payment status.
 - Completing pickup requires the restaurant (`owner`, `manager`, or `staff`) to verify the customer's active four-digit pickup code (`POST /restaurants/{restaurant_id}/orders/{order_id}/verify-pickup`). There is **no manual or "Force Complete" override** in backend APIs or frontend controls.
 - Restaurant order views display order items, pricing, order status, `campus`/`outside` pickup location type, and `customer_location` snapshot, and never expose customer phone numbers or customer pickup codes.
+- Phase G adds live private-channel order updates (new paid orders pushed to approved restaurant staff/managers/owners with repeating in-app sound alerts while open and unmuted, plus `ready_for_pickup` updates pushed to the owning customer) alongside optional opt-in browser Web Push notifications with iOS Home Screen installation guidance and click-safe routing.
 
 ## Architecture constraints (product-facing)
 

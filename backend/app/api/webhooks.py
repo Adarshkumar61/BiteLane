@@ -27,6 +27,7 @@ from app.models import (
     RazorpayWebhookEvent,
     RazorpayWebhookOutcome,
 )
+from app.services.notifications import enqueue_order_paid_event
 from app.services.refunds import amount_to_paise, finalize_processed_refund
 
 
@@ -525,6 +526,7 @@ def _process_payment_event(
             description="Fixed 5% commission after verified captured payment",
         )
     )
+    enqueue_order_paid_event(db, order, now=order.paid_at)
     return RazorpayWebhookOutcome.PROCESSED, None
 
 

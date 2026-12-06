@@ -284,3 +284,40 @@ export type RestaurantOrder = {
   pickup_reissue_count?: number
   items: RestaurantOrderItem[]
 }
+
+export type PushStatus = {
+  push_configured: boolean
+  vapid_public_key: string | null
+  active_subscription_count: number
+}
+
+export type PushSubscriptionKeys = {
+  p256dh: string
+  auth: string
+}
+
+export type PushSubscriptionRegistration = {
+  endpoint: string
+  keys: PushSubscriptionKeys
+  content_encoding: 'aes128gcm' | 'aesgcm'
+  user_agent?: string | null
+}
+
+export type PushSubscriptionSummary = {
+  id: string
+  is_active: boolean
+  content_encoding: string
+  created_at: string
+  last_seen_at: string
+}
+
+export type OrderRealtimeEventPayload = {
+  event_id: string
+  event_type: 'order.paid' | 'order.ready_for_pickup'
+  order_id: string
+  order_number: string
+  restaurant_id: string
+  order_status: OrderStatus
+  paid_at?: string | null
+  created_at?: string | null
+}

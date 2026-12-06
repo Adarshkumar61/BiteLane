@@ -54,6 +54,21 @@ class Settings(BaseSettings):
     refund_retry_base_delay_seconds: int = Field(default=5, ge=1, le=300)
     refund_retry_max_delay_seconds: int = Field(default=300, ge=5, le=3600)
 
+    vapid_public_key: Optional[str] = None
+    vapid_private_key: Optional[str] = None
+    vapid_subject: Optional[str] = None
+    push_subscription_encryption_key: Optional[str] = None
+    notification_batch_size: int = Field(default=50, ge=1, le=200)
+    notification_lease_seconds: int = Field(default=30, ge=5, le=300)
+    notification_retry_max_attempts: int = Field(default=6, ge=1, le=20)
+    notification_retry_base_delay_seconds: int = Field(default=5, ge=1, le=300)
+    notification_retry_max_delay_seconds: int = Field(default=300, ge=5, le=3600)
+    push_subscriptions_per_user_limit: int = Field(default=10, ge=1, le=50)
+    push_subscribe_rate_limit_max: int = Field(default=20, ge=1, le=200)
+    push_unsubscribe_rate_limit_max: int = Field(default=20, ge=1, le=200)
+    push_http_timeout_seconds: float = Field(default=10.0, ge=1.0, le=30.0)
+    realtime_http_timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
+
     @property
     def cors_origin_list(self) -> List[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]

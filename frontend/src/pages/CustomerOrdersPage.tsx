@@ -1,20 +1,27 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useAuth } from '@/auth/AuthContext'
 import { AppShell } from '@/components/layout/AppShell'
+import { PushNotificationSettings } from '@/components/notifications/PushNotificationSettings'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import {
   OrdersDashboardSkeleton,
   PickupCodeSkeleton,
 } from '@/components/ui/Skeleton'
+import { useOrderRealtime } from '@/hooks/useOrderRealtime'
 import {
   fetchMyOrderPickupCode,
   fetchMyOrders,
   fetchOrder,
 } from '@/lib/api'
 import { formatRupees } from '@/lib/money'
-import type { CustomerOrder, OrderStatus } from '@/types'
+import type {
+  CustomerOrder,
+  OrderRealtimeEventPayload,
+  OrderStatus,
+} from '@/types'
 
 function formatOrderStatus(status: OrderStatus): string {
   return status.replaceAll('_', ' ')
@@ -50,6 +57,7 @@ function formatLocationType(type: CustomerOrder['order_location_type']): string 
 
 export function CustomerOrdersPage() {
   const { orderId: routeOrderId } = useParams()
+  const { session } = useAuth()
   const queryClient = useQueryClient()
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null)
   const [pickupCodeError, setPickupCodeError] = useState<string | null>(null)
@@ -57,16 +65,6 @@ export function CustomerOrdersPage() {
   const [nowMs, setNowMs] = useState(() => Date.now())
   const refreshAbortRef = useRef<AbortController | null>(null)
   const refreshSequenceRef = useRef(0)
-
-  useEffect(() => {
-    const intervalId = window.setInterval(() => {
-      setNowMs(Date.now())
-    }, 5_000)
-    return () => {
-      window.clearInterval(intervalId)
-      refreshAbortRef.current?.abort()
-    }
-  }, [])
 
   const ordersQuery = useQuery({
     queryKey: ['customer-orders', 'mine'],
@@ -80,6 +78,42 @@ export function CustomerOrdersPage() {
     selectedOrderId ??
     ordersQuery.data?.[0]?.id ??
     null
+
+  const handleRealtimeEvent = useCallback(
+    (payload?: OrderRealtimeEventPayload) => {
+      void queryClient.invalidateQueries({
+        queryKey: ['customer-orders', 'mine'],
+      })
+      const targetId = payload?.order_id ?? effectiveOrderId
+      if (targetId) {
+        void queryClient.invalidateQueries({
+          queryKey: ['customer-order', 'detail', targetId],
+        })
+        void queryClient.invalidateQueries({
+          queryKey: ['customer-order-pickup-code', targetId],
+        })
+      }
+    },
+    [queryClient, effectiveOrderId],
+  )
+
+  const realtimeState = useOrderRealtime({
+    topic: session?.user.id ? `customer:${session.user.id}` : null,
+    eventName: 'order.ready_for_pickup',
+    accessToken: session?.access_token,
+    enabled: Boolean(session?.user.id && session?.access_token),
+    onEvent: handleRealtimeEvent,
+  })
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      setNowMs(Date.now())
+    }, 5_000)
+    return () => {
+      window.clearInterval(intervalId)
+      refreshAbortRef.current?.abort()
+    }
+  }, [])
 
   useEffect(() => {
     refreshAbortRef.current?.abort()
@@ -229,6 +263,19 @@ export function CustomerOrdersPage() {
           >
             {ordersQuery.isFetching ? 'Refreshing…' : 'Refresh'}
           </Button>
+        </div>
+
+        <div className="mt-4 space-y-3">
+          {realtimeState === 'connected' ? (
+            <p className="text-xs font-medium text-sage" role="status">
+              Live order updates active
+            </p>
+          ) : realtimeState === 'reconnecting' ? (
+            <p className="text-xs text-ink-muted" role="status">
+              Reconnecting live order updates…
+            </p>
+          ) : null}
+          <PushNotificationSettings context="customer" />
         </div>
 
         {ordersQuery.isPending ? (

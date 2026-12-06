@@ -1,10 +1,14 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useAuth } from '@/auth/AuthContext'
 import { AppShell } from '@/components/layout/AppShell'
+import { PushNotificationSettings } from '@/components/notifications/PushNotificationSettings'
 import { Button } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { OrdersDashboardSkeleton } from '@/components/ui/Skeleton'
+import { useOrderRealtime } from '@/hooks/useOrderRealtime'
+import { useRepeatingOrderAlert } from '@/hooks/useRepeatingOrderAlert'
 import {
   acceptRestaurantOrder,
   fetchMyRestaurants,
@@ -54,6 +58,7 @@ function formatTimestamp(iso: string): string {
 
 export function RestaurantOrdersPage() {
   const { restaurantId = '' } = useParams()
+  const { session } = useAuth()
   const queryClient = useQueryClient()
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null)
   const [pickupCodeInput, setPickupCodeInput] = useState('')
@@ -88,6 +93,31 @@ export function RestaurantOrdersPage() {
     enabled: approved,
     staleTime: 0,
     gcTime: 60_000,
+  })
+
+  const handleRealtimeOrderPaid = useCallback(() => {
+    if (!restaurantId) {
+      return
+    }
+    void queryClient.invalidateQueries({
+      queryKey: ['restaurant', restaurantId, 'orders'],
+    })
+  }, [queryClient, restaurantId])
+
+  const realtimeState = useOrderRealtime({
+    topic: approved && restaurantId ? `restaurant:${restaurantId}` : null,
+    eventName: 'order.paid',
+    accessToken: session?.access_token,
+    enabled: Boolean(approved && restaurantId && session?.access_token),
+    onEvent: handleRealtimeOrderPaid,
+  })
+
+  const pendingAcceptanceCount = (ordersQuery.data ?? []).filter(
+    (entry) => entry.order_status === 'pending_acceptance',
+  ).length
+
+  const orderAlert = useRepeatingOrderAlert({
+    pendingCount: approved ? pendingAcceptanceCount : 0,
   })
 
   const activeOrder =
@@ -271,6 +301,69 @@ export function RestaurantOrdersPage() {
               >
                 {ordersQuery.isFetching ? 'Refreshing…' : 'Refresh orders'}
               </Button>
+            </div>
+
+            <div className="mt-5 space-y-4">
+              {pendingAcceptanceCount > 0 ? (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-chili/40 bg-chili/10 p-4"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <div>
+                    <p className="font-semibold text-ink">
+                      <span
+                        className="mr-2 inline-block h-2.5 w-2.5 rounded-full bg-chili motion-safe:animate-pulse motion-reduce:animate-none"
+                        aria-hidden="true"
+                      />
+                      {pendingAcceptanceCount}{' '}
+                      {pendingAcceptanceCount === 1
+                        ? 'paid order waiting for acceptance'
+                        : 'paid orders waiting for acceptance'}
+                    </p>
+                    <p className="mt-1 text-xs text-ink-muted">
+                      Repeating in-app sound alerts play while this orders page stays open and unmuted. Enable push notifications below for alerts when the tab is closed.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {orderAlert.autoplayBlocked ? (
+                      <Button
+                        type="button"
+                        onClick={() => orderAlert.enableAndPlaySound()}
+                      >
+                        Enable sound alert
+                      </Button>
+                    ) : null}
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      onClick={() => orderAlert.toggleMute()}
+                    >
+                      {orderAlert.muted ? 'Unmute sound' : 'Mute sound'}
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-ink-muted">
+                  <span>
+                    {realtimeState === 'connected'
+                      ? 'Live order updates active'
+                      : realtimeState === 'reconnecting'
+                        ? 'Reconnecting live order updates…'
+                        : 'Live updates pause when offline'}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="px-3 py-1 text-xs"
+                    onClick={() => orderAlert.toggleMute()}
+                  >
+                    {orderAlert.muted ? 'Unmute sound alerts' : 'Mute sound alerts'}
+                  </Button>
+                </div>
+              )}
+
+              <PushNotificationSettings context="restaurant" />
             </div>
 
             {actionMessage ? (

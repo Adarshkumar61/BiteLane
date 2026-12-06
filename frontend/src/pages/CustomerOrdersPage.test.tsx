@@ -6,7 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Session } from '@supabase/supabase-js'
 import { AuthContext, type AuthContextValue } from '@/auth/AuthContext'
 import { CustomerOrdersPage } from '@/pages/CustomerOrdersPage'
-import { fetchMyOrderPickupCode, fetchMyOrders, fetchOrder } from '@/lib/api'
+import {
+  fetchMyOrderPickupCode,
+  fetchMyOrders,
+  fetchOrder,
+  fetchPushStatus,
+} from '@/lib/api'
 import type { CustomerOrder } from '@/types'
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -16,6 +21,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     fetchMyOrders: vi.fn(),
     fetchOrder: vi.fn(),
     fetchMyOrderPickupCode: vi.fn(),
+    fetchPushStatus: vi.fn(),
   }
 })
 
@@ -102,6 +108,11 @@ function renderCustomerOrdersPage(initialPath = '/orders') {
 describe('CustomerOrdersPage tracking and pickup code experience', () => {
   beforeEach(() => {
     vi.resetAllMocks()
+    vi.mocked(fetchPushStatus).mockResolvedValue({
+      push_configured: false,
+      vapid_public_key: null,
+      active_subscription_count: 0,
+    })
   })
 
   afterEach(() => {

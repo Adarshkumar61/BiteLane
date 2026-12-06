@@ -337,16 +337,16 @@ An order expires ten minutes after its original creation time; retries do not re
 
 `POST /webhooks/razorpay` accepts Razorpay's signed raw-body webhook with `X-Razorpay-Signature` and `x-razorpay-event-id` headers. The backend verifies HMAC using `RAZORPAY_WEBHOOK_SECRET`; event IDs and SHA-256 payload hashes provide durable replay handling. Supported payment events are `payment.authorized`, `payment.failed`, and `payment.captured`. Authorization never marks an order paid. Captures are checked against the stored payment attempt and order; expired, competing, or mismatched captures are retained for reconciliation without fulfilment or commission. Identical event replays are acknowledged without reprocessing; conflicting bodies for a previously seen event ID are flagged for reconciliation. The endpoint does not store raw payloads or log provider response bodies.
 
-Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, and Phase F adds `0010_phase_f_auto_cancel_refunds`. Migrations `0009` and `0010` (like unapplied revisions) have not been executed against live Supabase. Review and confirm the target revision before any separately approved deployment. The command for a separately approved deployment is:
+Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, Phase F adds `0010_phase_f_auto_cancel_refunds`, and Phase G adds `0011_phase_g_notifications`. Unapplied revisions (`0009`, `0010`, `0011`, and any earlier pending revisions on a target DB) have not been executed against live Supabase. Review and confirm the target revision before any separately approved deployment. The command for a separately approved deployment is:
 
 ```powershell
 cd backend
 .\.venv\Scripts\python.exe -m alembic upgrade head
 ```
 
-No migration was executed and no Supabase or Razorpay connection was made during local Phase F implementation. Validate webhook delivery over HTTPS and configure the provider endpoint only after the migration has been reviewed and applied.
+No live migration was executed, no live Supabase Realtime settings were altered, and no live push/Razorpay request was sent during local Phase G implementation. Validate webhook delivery over HTTPS and configure Supabase Realtime / VAPID keys only after migrations have been reviewed and applied.
 
-## Phase F automatic cancellation and refund worker
+## Phase F & Phase G worker (`app.worker`)
 
 Run the durable background worker as a separate process alongside the FastAPI server:
 
@@ -357,17 +357,16 @@ cd backend
 
 Pass `--once` (`python -m app.worker --once`) to execute a single tick and exit cleanly.
 
-Worker configuration variables (backend only):
+Worker & notification configuration variables:
 
-- `ORDER_ACCEPTANCE_TIMEOUT_SECONDS` (default `300`, bounds `30–3600`): 5-minute acceptance window counted from verified `orders.paid_at`.
-- `WORKER_POLL_INTERVAL_SECONDS` (default `1.0`, bounds `0.2–30.0`) and `WORKER_BATCH_SIZE` (default `25`, bounds `1–200`).
-- `WORKER_LEASE_SECONDS` (default `60`, bounds `10–600`): expired leases permit another worker to safely recover interrupted refund jobs after a crash.
-- `REFUND_RETRY_MAX_ATTEMPTS` (default `5`, bounds `1–20`), `REFUND_RETRY_BASE_DELAY_SECONDS` (default `5`), and `REFUND_RETRY_MAX_DELAY_SECONDS` (default `300`) control bounded exponential backoff with jitter before moving unresolved retries to `reconciliation_required`.
+- **Phase F auto-cancel & refunds (backend only)**: `ORDER_ACCEPTANCE_TIMEOUT_SECONDS` (default `300`), `WORKER_POLL_INTERVAL_SECONDS` (default `1.0`), `WORKER_BATCH_SIZE` (default `25`), `WORKER_LEASE_SECONDS` (default `60`), `REFUND_RETRY_MAX_ATTEMPTS` (default `5`), `REFUND_RETRY_BASE_DELAY_SECONDS` (default `5`), and `REFUND_RETRY_MAX_DELAY_SECONDS` (default `300`).
+- **Phase G notifications & Web Push (backend only)**: `PUSH_SUBSCRIPTION_ENCRYPTION_KEY` (dedicated AEAD secret; fails closed in production and must differ from `PICKUP_CODE_SECRET`), `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` (`mailto:` or `https://`), `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `NOTIFICATION_BATCH_SIZE` (default `50`), `NOTIFICATION_LEASE_SECONDS` (default `30`), `NOTIFICATION_RETRY_MAX_ATTEMPTS` (default `6`), `NOTIFICATION_RETRY_BASE_DELAY_SECONDS` (default `5`), `NOTIFICATION_RETRY_MAX_DELAY_SECONDS` (default `300`), `PUSH_SUBSCRIPTIONS_PER_USER_LIMIT` (default `10`), `PUSH_SUBSCRIBE_RATE_LIMIT_MAX` (default `20`), `PUSH_UNSUBSCRIBE_RATE_LIMIT_MAX` (default `20`), `PUSH_HTTP_TIMEOUT_SECONDS` (default `10.0`), and `REALTIME_HTTP_TIMEOUT_SECONDS` (default `5.0`).
+- **Frontend public VAPID key (`frontend/.env`)**: `VITE_VAPID_PUBLIC_KEY` (optional fallback if not reading exclusively from `GET /push/status`; never expose `VAPID_PRIVATE_KEY` or `SUPABASE_SERVICE_ROLE_KEY` in frontend env).
 
 Production requirements & test boundaries:
 
-- Deploy `python -m app.worker` as a dedicated always-on process/service separate from the FastAPI web process; multiple worker instances coordinate via PostgreSQL `FOR UPDATE SKIP LOCKED` and lease tokens/expiries.
-- Monitor structured `bitelane.worker` logs for `reconciliation_orders` / `reconciliation_required` refund alerts and sustained database failures.
-- Local PostgreSQL tests verify real `SKIP LOCKED` races and `EXPLAIN` index usage using mock HTTPX Razorpay transports; live Razorpay Test/Live mode webhooks and real Supabase Auth SMS delivery require separate staging validation after migration review.
+- Deploy `python -m app.worker` as a dedicated always-on process/service separate from the FastAPI web process; multiple worker instances coordinate via PostgreSQL `FOR UPDATE SKIP LOCKED` and lease tokens/expiries. Phase F financial steps always execute before Phase G notification dispatch on every tick.
+- Local tests mock Supabase Realtime Broadcast HTTP, `pywebpush` push delivery, browser `Notification` / `PushManager`, and `AudioContext`, and verify PostgreSQL RLS policy logic and `SKIP LOCKED` concurrency in an isolated `bitelane_test` schema. End-to-end delivery over real FCM/Apple/Mozilla push relays and Supabase's managed Realtime cluster requires staging validation after deploying `0011_phase_g_notifications`.
+- Browser PWA notes: Vite uses `vite-plugin-pwa` (`injectManifest` with `frontend/src/sw.ts`); service worker push alerts require HTTPS in production and require Add to Home Screen installation on iOS/iPadOS Safari.
 
-Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, anonymous approved-restaurant browsing, customer cart/order APIs, Test Mode payment verification, signed Razorpay webhook processing, Phase 3D-3A paid restaurant-order operations, Phase E pickup verification, and Phase F automatic 5-minute timeout cancellation with durable full-refund processing are implemented. Supabase Auth remains the identity provider; FastAPI and PostgreSQL remain the business-logic and concurrency authority.
+Restaurant application submission, owner status viewing, admin approval/rejection, restaurant profile operations, menu management, anonymous approved-restaurant browsing, customer cart/order APIs, Test Mode payment verification, signed Razorpay webhook processing, Phase 3D-3A paid restaurant-order operations, Phase E pickup verification, Phase F automatic 5-minute timeout cancellation with durable full-refund processing, and Phase G Realtime private-channel broadcasts with Web Push & repeating restaurant alerts are implemented. Supabase Auth remains the identity provider; FastAPI and PostgreSQL remain the business-logic and concurrency authority.
