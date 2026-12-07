@@ -104,7 +104,7 @@ export function AuthCallbackPage() {
         if (profile.role === 'admin') {
           clearSavedOAuthReturnPath()
           navigate(
-            returnPath === '/app' ? '/admin/restaurant-applications' : returnPath,
+            returnPath === '/app' ? '/admin' : returnPath,
             { replace: true },
           )
           return

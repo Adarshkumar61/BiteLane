@@ -8,9 +8,37 @@ import { NotFoundPage } from '@/pages/NotFoundPage'
 const AccountPage = lazy(() =>
   import('@/pages/AccountPage').then((module) => ({ default: module.AccountPage })),
 )
+const AdminAuditPage = lazy(() =>
+  import('@/pages/AdminAuditPage').then((module) => ({ default: module.AdminAuditPage })),
+)
+const AdminCustomersPage = lazy(() =>
+  import('@/pages/AdminCustomersPage').then((module) => ({
+    default: module.AdminCustomersPage,
+  })),
+)
+const AdminDashboardPage = lazy(() =>
+  import('@/pages/AdminDashboardPage').then((module) => ({
+    default: module.AdminDashboardPage,
+  })),
+)
+const AdminOrdersPage = lazy(() =>
+  import('@/pages/AdminOrdersPage').then((module) => ({
+    default: module.AdminOrdersPage,
+  })),
+)
+const AdminRefundsPage = lazy(() =>
+  import('@/pages/AdminRefundsPage').then((module) => ({
+    default: module.AdminRefundsPage,
+  })),
+)
 const AdminRestaurantApplicationsPage = lazy(() =>
   import('@/pages/AdminRestaurantApplicationsPage').then((module) => ({
     default: module.AdminRestaurantApplicationsPage,
+  })),
+)
+const AdminRestaurantsPage = lazy(() =>
+  import('@/pages/AdminRestaurantsPage').then((module) => ({
+    default: module.AdminRestaurantsPage,
   })),
 )
 const AuthCallbackPage = lazy(() =>
@@ -108,7 +136,7 @@ export function AppRouter() {
         <Route
           path="/restaurants"
           element={
-            <ProtectedRoute>
+            <ProtectedRoute allowedRole="customer">
               <RestaurantDashboardPage />
             </ProtectedRoute>
           }
@@ -116,7 +144,7 @@ export function AppRouter() {
         <Route
           path="/restaurants/:restaurantId"
           element={
-            <ProtectedRoute>
+            <ProtectedRoute allowedRole="customer" requireRestaurantAccess>
               <RestaurantManagementPage />
             </ProtectedRoute>
           }
@@ -124,8 +152,16 @@ export function AppRouter() {
         <Route
           path="/restaurants/:restaurantId/orders"
           element={
-            <ProtectedRoute>
+            <ProtectedRoute allowedRole="customer" requireRestaurantAccess>
               <RestaurantOrdersPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/admin"
+          element={
+            <ProtectedRoute allowedRole="admin">
+              <AdminDashboardPage />
             </ProtectedRoute>
           }
         />
@@ -134,6 +170,46 @@ export function AppRouter() {
           element={
             <ProtectedRoute allowedRole="admin">
               <AdminRestaurantApplicationsPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/admin/restaurants"
+          element={
+            <ProtectedRoute allowedRole="admin">
+              <AdminRestaurantsPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/admin/orders"
+          element={
+            <ProtectedRoute allowedRole="admin">
+              <AdminOrdersPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/admin/refunds"
+          element={
+            <ProtectedRoute allowedRole="admin">
+              <AdminRefundsPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/admin/customers"
+          element={
+            <ProtectedRoute allowedRole="admin">
+              <AdminCustomersPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/admin/audit"
+          element={
+            <ProtectedRoute allowedRole="admin">
+              <AdminAuditPage />
             </ProtectedRoute>
           }
         />

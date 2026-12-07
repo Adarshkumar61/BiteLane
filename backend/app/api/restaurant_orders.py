@@ -5,10 +5,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
+from app.api.order_filters import paid_restaurant_order_clause
 from app.api.payments import get_razorpay_client
 from app.auth.dependencies import (
     get_approved_restaurant_member,
@@ -106,37 +107,6 @@ class RestaurantOrderPickupVerifyRequest(BaseModel):
     )
 
 
-_verified_successful_payment = (
-    select(Payment.id)
-    .where(
-        Payment.order_id == Order.id,
-        Payment.provider == "razorpay",
-        Payment.status == PaymentStatus.SUCCESS.value,
-        Payment.provider_order_id.is_not(None),
-        Payment.provider_payment_id.is_not(None),
-        Payment.provider_amount == Payment.amount,
-        Payment.provider_currency == "INR",
-        Payment.currency == "INR",
-    )
-    .exists()
-)
-
-_verified_refunded_payment = (
-    select(Payment.id)
-    .where(
-        Payment.order_id == Order.id,
-        Payment.provider == "razorpay",
-        Payment.status == PaymentStatus.REFUNDED.value,
-        Payment.provider_order_id.is_not(None),
-        Payment.provider_payment_id.is_not(None),
-        Payment.provider_amount == Payment.amount,
-        Payment.provider_currency == "INR",
-        Payment.currency == "INR",
-    )
-    .exists()
-)
-
-
 def _paid_order_statement(restaurant_id: UUID):
     return (
         select(Order)
@@ -148,17 +118,7 @@ def _paid_order_statement(restaurant_id: UUID):
         .where(
             Order.restaurant_id == restaurant_id,
             Restaurant.status == RestaurantStatus.APPROVED.value,
-            or_(
-                and_(
-                    Order.payment_status == PaymentStatus.SUCCESS.value,
-                    _verified_successful_payment,
-                ),
-                and_(
-                    Order.order_status == OrderStatus.CANCELLED.value,
-                    Order.payment_status == PaymentStatus.REFUNDED.value,
-                    _verified_refunded_payment,
-                ),
-            ),
+            paid_restaurant_order_clause(),
         )
     )
 

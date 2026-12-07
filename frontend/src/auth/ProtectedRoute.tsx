@@ -14,19 +14,23 @@ type ProtectedRouteProps = {
   children: ReactNode
   allowedRole?: UserRole
   requireCompleteProfile?: boolean
+  requireRestaurantAccess?: boolean
 }
 
 export function ProtectedRoute({
   children,
   allowedRole,
   requireCompleteProfile = false,
+  requireRestaurantAccess = false,
 }: ProtectedRouteProps) {
   const { session, loading, signOut } = useAuth()
   const location = useLocation()
   const [profileCheck, setProfileCheck] = useState<ProfileCheck | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
   const userId = session?.user.id
-  const needsProfileCheck = Boolean(allowedRole || requireCompleteProfile)
+  const needsProfileCheck = Boolean(
+    allowedRole || requireCompleteProfile || requireRestaurantAccess,
+  )
 
   useEffect(() => {
     if (!needsProfileCheck || !userId) {
@@ -121,6 +125,14 @@ export function ProtectedRoute({
   }
 
   if (allowedRole && profileCheck.profile.role !== allowedRole) {
+    return <Navigate to="/app" replace />
+  }
+
+  if (
+    requireRestaurantAccess &&
+    (profileCheck.profile.role !== 'customer' ||
+      !profileCheck.profile.has_restaurant_access)
+  ) {
     return <Navigate to="/app" replace />
   }
 

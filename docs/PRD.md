@@ -41,15 +41,11 @@ Privileged business operations for every role run through the FastAPI backend. T
 - **Existing-account continuity and recovery:** BiteLane never silently merges separate `auth.users` accounts or transfers historical orders, refunds, restaurant memberships, or admin permissions based on matching email addresses or phone strings. Existing Google OAuth users (and accounts whose Supabase-verified email auto-links under Supabase Auth) keep their existing `auth.users.id`; disconnected **phone-OTP-only** accounts (customer, restaurant owner, manager, staff, or admin) without a linked Google identity or matching verified email cannot self-authenticate through **Continue with Google** out-of-the-box and require operator-verified, out-of-band identity linking via Supabase Auth Admin onto the existing `auth.users.id` before switching to Google sign-in.
 - FastAPI is the business-logic authority for account-gated and other privileged business operations (`GET /auth/me` and backend membership/status/role enforcement), and PostgreSQL is the source of truth for business data.
 
-Authentication, session-gated dashboards, and role enforcement are out of scope for Phase 1.
-
 ## Payments and settlements
 
-- Payment provider: **Razorpay**.
-- Marketplace settlement model: **Razorpay Route**, subject to provider eligibility and approval.
-- There is no fake payment processing and no mock production payment flow.
-
-Payment capture, refunds, commission processing, and restaurant settlements are out of scope for Phase 1.
+- Payment provider: **Razorpay** (order creation, checkout verification, signed webhooks, and full refunds are implemented against Razorpay APIs and verified with mocked/Test Mode integrations).
+- Marketplace settlement model: **Razorpay Route**, subject to provider eligibility and approval. Recorded commission and commission-reversal entries are persisted in PostgreSQL (`commission_ledger`); automated Razorpay Route payouts/transfers remain unconfigured until provider approval and staging setup.
+- There is no fake payment processing, fake settlement payout, or mock production payment flow.
 
 ## Order workflow
 
@@ -68,26 +64,12 @@ Payment capture, refunds, commission processing, and restaurant settlements are 
 - No mock production functionality presented as live.
 - FastAPI owns privileged business operations.
 
-## Phase 1 in-scope
+## Role workspaces and product status (Phase I)
 
-- Repository foundation.
-- Frontend application shell, design system, and public landing page.
-- Backend application shell, configuration, database wiring, Alembic, logging, CORS, and health check.
-- Documentation of the approved product and architecture.
-
-## Explicitly out of scope until a later approved phase
-
-- Authentication.
-- Customer dashboard.
-- Restaurant dashboard.
-- Admin dashboard.
-- Database business tables.
-- Order processing.
-- Cart and checkout.
-- Payment processing.
-- Commission processing.
-- Restaurant settlements.
-- Refund processing.
+- **Customer journey:** Public restaurant discovery (`/`, `/#restaurants`) with search, public kitchen menus (`/r/:slug`) with category filters, single-restaurant pickup cart & checkout (`/cart`) with mandatory Campus / Outside Campus pickup snapshots, and live order tracking & four-digit pickup codes (`/orders`, `/orders/:orderId`).
+- **Restaurant workspace:** Membership overview with live queue and menu counts (`/restaurants`), paid order operations (`/restaurants/:restaurantId/orders`) covering Pending, Accepted, Preparing, Ready for pickup, Completed, Rejected, and Cancelled states plus four-digit pickup-code verification (no Force Complete override), and profile/category/menu/availability management (`/restaurants/:restaurantId`).
+- **Admin workspace:** Multi-section operator console (`/admin` overview, `/admin/restaurant-applications` review queue, `/admin/restaurants` status & suspension controls, `/admin/orders` order/payment oversight and manual refund trigger, `/admin/refunds` refund retry & commission ledger view, `/admin/customers` privacy-safe customer list, and `/admin/audit` persisted history).
+- **Known platform gaps & pending provider configuration:** Automated Razorpay Route payouts are not configured (ledger tracking only); dedicated `admin_audit_logs` records for admin application/suspension actions do not yet exist in the database schema (`OrderStatusHistory`, `PickupVerificationEvent`, and `RazorpayWebhookEvent` are audited); staging verification against live Supabase `0007`–`0012` migrations, live Razorpay webhooks, and external Web Push relays remains pending.
 
 ## Deployment targets
 

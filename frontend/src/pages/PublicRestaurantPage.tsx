@@ -18,6 +18,9 @@ export function PublicRestaurantPage() {
   const { slug = '' } = useParams()
   const addItem = useCartStore((state) => state.addItem)
   const replaceCartWithItem = useCartStore((state) => state.replaceCartWithItem)
+  const cartRestaurantSlug = useCartStore((state) => state.restaurantSlug)
+  const cartItems = useCartStore((state) => state.items)
+  const [selectedCategory, setSelectedCategory] = useState<string>('all')
   const [pendingReplacement, setPendingReplacement] =
     useState<PublicMenuItem | null>(null)
   const [cartMessage, setCartMessage] = useState<string | null>(null)
@@ -94,12 +97,42 @@ export function PublicRestaurantPage() {
       )
     : 0
 
+  const cartItemCountForRestaurant =
+    cartRestaurantSlug === slug
+      ? cartItems.reduce((total, entry) => total + entry.quantity, 0)
+      : 0
+  const hasOtherRestaurantCart = Boolean(
+    cartRestaurantSlug && cartRestaurantSlug !== slug && cartItems.length > 0,
+  )
+  const visibleCategories =
+    selectedCategory === 'all'
+      ? (restaurantQuery.data?.categories ?? [])
+      : (restaurantQuery.data?.categories ?? []).filter(
+          (category) => category.name === selectedCategory,
+        )
+
   return (
     <AppShell>
       <Container className="max-w-4xl py-12 sm:py-16">
-        <a className={buttonClassName('ghost', 'mb-8')} href="/#restaurants">
-          All restaurants
-        </a>
+        <div className="mb-8 flex flex-wrap items-center justify-between gap-3">
+          <Link className={buttonClassName('ghost')} to="/#restaurants">
+            All restaurants
+          </Link>
+          {cartItemCountForRestaurant > 0 ? (
+            <Link className={buttonClassName('primary')} to="/cart">
+              View cart ({cartItemCountForRestaurant})
+            </Link>
+          ) : null}
+        </div>
+        {hasOtherRestaurantCart ? (
+          <div
+            className="mb-6 rounded-2xl border border-line bg-card px-5 py-3.5 text-sm text-ink-muted"
+            role="note"
+          >
+            Your cart currently holds items from <strong className="text-ink">{cartRestaurantSlug}</strong>.
+            Adding an item here will prompt you before replacing that cart (one kitchen per order).
+          </div>
+        ) : null}
         {restaurantQuery.isPending ? (
           <PublicMenuSkeleton label="Loading restaurant menu…" />
         ) : restaurantQuery.isError ? (
@@ -158,11 +191,37 @@ export function PublicRestaurantPage() {
               </h2>
               {menuItemCount === 0 ? (
                 <p className="mt-5 rounded-2xl border border-line bg-card p-6 text-ink-muted">
-                  This restaurant has no available menu items right now.
+                  This restaurant has no available menu items right now. Check back shortly or explore another kitchen.
                 </p>
               ) : (
                 <div className="mt-6 space-y-8">
-                  {restaurantQuery.data.categories.map((category, index) => (
+                  {restaurantQuery.data.categories.length > 1 ? (
+                    <div
+                      className="flex flex-wrap gap-2"
+                      role="group"
+                      aria-label="Filter menu by category"
+                    >
+                      <Button
+                        variant={selectedCategory === 'all' ? 'primary' : 'ghost'}
+                        className="px-4 py-2 text-xs sm:text-sm"
+                        onClick={() => setSelectedCategory('all')}
+                      >
+                        All categories ({menuItemCount})
+                      </Button>
+                      {restaurantQuery.data.categories.map((category) => (
+                        <Button
+                          key={category.name}
+                          variant={selectedCategory === category.name ? 'primary' : 'ghost'}
+                          className="px-4 py-2 text-xs sm:text-sm"
+                          onClick={() => setSelectedCategory(category.name)}
+                        >
+                          {category.name} ({category.items.length})
+                        </Button>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  {visibleCategories.map((category, index) => (
                     <section
                       key={`${category.display_order}-${category.name}-${index}`}
                     >
@@ -181,7 +240,8 @@ export function PublicRestaurantPage() {
                     </section>
                   ))}
 
-                  {restaurantQuery.data.uncategorized_items.length > 0 ? (
+                  {selectedCategory === 'all' &&
+                  restaurantQuery.data.uncategorized_items.length > 0 ? (
                     <section>
                       <h3 className="font-display text-2xl font-semibold">
                         Other available items

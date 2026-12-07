@@ -6,7 +6,7 @@ import {
   Users,
   UtensilsCrossed,
 } from 'lucide-react'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -21,16 +21,16 @@ import { fetchPublicRestaurants } from '@/lib/api'
 
 const steps = [
   {
-    title: 'Campus restaurants join',
-    body: 'Participating kitchens operate on BiteLane through a restaurant interface in the same application.',
+    title: 'Discover approved campus kitchens',
+    body: 'Browse participating restaurants near campus, inspect available menus, and add dishes from one kitchen per checkout.',
   },
   {
-    title: 'Customers order food',
-    body: 'Students and campus customers use the customer interface to order from those restaurants.',
+    title: 'Pick Campus or Outside Campus pickup',
+    body: 'Choose your pickup point, pay securely online with Razorpay, and receive live updates as your order moves from kitchen to counter.',
   },
   {
-    title: 'The platform runs the marketplace',
-    body: 'FastAPI owns privileged business operations. Payments will use Razorpay, with Razorpay Route for marketplace settlement when that phase is approved.',
+    title: 'Verify pickup with your 4-digit code',
+    body: 'When your order is ready, show your unique four-digit code at the counter so staff can verify and complete pickup safely.',
   },
 ]
 
@@ -38,22 +38,23 @@ const roles = [
   {
     icon: Users,
     title: 'Customer',
-    body: 'Browse campus restaurants and place orders when ordering is live.',
+    body: 'Browse campus restaurants, place pickup orders with Razorpay, and track live preparation and pickup codes.',
   },
   {
     icon: Store,
     title: 'Restaurant',
-    body: 'Run day-to-day restaurant operations on the marketplace.',
+    body: 'Manage incoming paid orders, update preparation stages, verify pickup codes, and toggle menu item availability.',
   },
   {
     icon: ShieldCheck,
     title: 'Admin',
-    body: 'Supervise the marketplace from the operator interface.',
+    body: 'Review onboarding applications, oversee restaurants, inspect orders and refunds, and audit platform activity.',
   },
 ]
 
 export function LandingPage() {
   const location = useLocation()
+  const [searchTerm, setSearchTerm] = useState('')
   const restaurantsQuery = useQuery({
     queryKey: ['public-restaurants'],
     queryFn: ({ signal }) => fetchPublicRestaurants({ signal }),
@@ -66,6 +67,17 @@ export function LandingPage() {
       document.getElementById(location.hash.slice(1))?.scrollIntoView()
     }
   }, [location.hash, restaurantsQuery.isFetched])
+
+  const normalizedSearch = searchTerm.trim().toLowerCase()
+  const visibleRestaurants = (restaurantsQuery.data ?? []).filter((restaurant) => {
+    if (!normalizedSearch) {
+      return true
+    }
+    return [restaurant.name, restaurant.description ?? '', restaurant.address ?? '']
+      .join(' ')
+      .toLowerCase()
+      .includes(normalizedSearch)
+  })
 
   return (
     <AppShell>
@@ -81,30 +93,30 @@ export function LandingPage() {
               Discover food from campus restaurants.
             </h1>
             <p className="mt-6 max-w-xl text-lg leading-relaxed text-ink-muted">
-              Browse approved campus kitchens and explore their menus. You can discover
-              what is available without signing in.
+              Browse approved campus kitchens, explore live menus without signing in,
+              and place online pickup orders directly from your phone or laptop.
             </p>
             <div className="mt-8 flex flex-wrap gap-3">
               <a href="#restaurants" className={buttonClassName('primary')}>
                 Browse restaurants
               </a>
-              <a href="#roles" className={buttonClassName('ghost')}>
-                View roles
-              </a>
+              <Link to="/orders" className={buttonClassName('ghost')}>
+                My orders
+              </Link>
             </div>
           </div>
 
           <div className="rounded-3xl border border-line bg-card p-6 shadow-[0_24px_80px_-40px_rgba(28,25,23,0.55)]">
             <p className="text-xs font-semibold tracking-[0.2em] text-ink-muted uppercase">
-              Browse before signing in
+              Pickup-only campus ordering
             </p>
             <ClipboardList className="mt-5 text-chili" size={30} aria-hidden />
             <p className="mt-4 font-display text-2xl font-semibold">
-              Menus from approved kitchens
+              Fresh menus, transparent totals, 4-digit pickup
             </p>
             <p className="mt-5 text-sm text-ink-muted">
-              Restaurant information and available menu items come from the BiteLane API.
-              Ordering is not available in this phase.
+              Select dishes from one kitchen, set your Campus or Outside Campus pickup
+              spot, and pay online via Razorpay with instant status tracking.
             </p>
           </div>
         </Container>
@@ -126,6 +138,24 @@ export function LandingPage() {
             </p>
           </div>
 
+          {restaurantsQuery.data && restaurantsQuery.data.length > 0 ? (
+            <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
+              <label className="relative block w-full max-w-md text-sm">
+                <span className="sr-only">Search restaurants</span>
+                <input
+                  type="search"
+                  value={searchTerm}
+                  onChange={(event) => setSearchTerm(event.target.value)}
+                  placeholder="Search kitchens by name or campus location…"
+                  className="min-h-11 w-full rounded-full border border-line bg-card px-4 py-2 text-sm text-ink placeholder:text-ink-muted"
+                />
+              </label>
+              <p className="text-xs font-medium text-ink-muted">
+                Showing {visibleRestaurants.length} of {restaurantsQuery.data.length} approved kitchens
+              </p>
+            </div>
+          ) : null}
+
           {restaurantsQuery.isPending ? (
             <RestaurantCardGridSkeleton label="Loading restaurants…" />
           ) : restaurantsQuery.isError ? (
@@ -145,9 +175,16 @@ export function LandingPage() {
             <p className="mt-8 rounded-2xl border border-line bg-card p-6 text-ink-muted">
               No approved restaurants are available yet. Please check back soon.
             </p>
+          ) : visibleRestaurants.length === 0 ? (
+            <div className="mt-8 rounded-2xl border border-line bg-card p-6">
+              <p className="text-ink-muted">No kitchens match &ldquo;{searchTerm}&rdquo;.</p>
+              <Button variant="ghost" className="mt-4" onClick={() => setSearchTerm('')}>
+                Clear search
+              </Button>
+            </div>
           ) : (
             <ul className="mt-8 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-              {restaurantsQuery.data.map((restaurant) => (
+              {visibleRestaurants.map((restaurant) => (
                 <li
                   className="flex flex-col rounded-2xl border border-line bg-card p-6"
                   key={restaurant.slug}
@@ -172,7 +209,10 @@ export function LandingPage() {
                       </span>
                     )}
                     <div className="min-w-0 flex-1">
-                      <h3 className="font-display text-xl font-semibold">{restaurant.name}</h3>
+                      <span className="inline-block rounded-full border border-sage/30 bg-sage/10 px-2.5 py-0.5 text-[11px] font-semibold text-sage">
+                        Accepting pickup orders
+                      </span>
+                      <h3 className="mt-1.5 font-display text-xl font-semibold">{restaurant.name}</h3>
                     </div>
                   </div>
                   {restaurant.description ? (
@@ -187,7 +227,7 @@ export function LandingPage() {
                     className={buttonClassName('primary', 'mt-5 self-start')}
                     to={`/r/${encodeURIComponent(restaurant.slug)}`}
                   >
-                    View menu
+                    View menu &amp; order
                   </Link>
                 </li>
               ))}
@@ -200,8 +240,7 @@ export function LandingPage() {
         <Container>
           <h2 className="font-display text-3xl font-semibold tracking-tight">How BiteLane works</h2>
           <p className="mt-3 max-w-2xl text-ink-muted">
-            The marketplace stays a single application. Identity will use Supabase Auth.
-            PostgreSQL remains the source of truth. FastAPI authorizes every privileged action.
+            One application backed by Supabase Auth, PostgreSQL, and FastAPI authorization.
           </p>
           <ol className="mt-10 grid gap-6 md:grid-cols-3">
             {steps.map((step, index) => (
@@ -219,7 +258,7 @@ export function LandingPage() {
         <Container>
           <h2 className="font-display text-3xl font-semibold tracking-tight">Three interfaces, one product</h2>
           <p className="mt-3 max-w-2xl text-ink-muted">
-            Role dashboards are not shipping in Phase 1. The role model is already fixed.
+            Every signed-in account sees the exact controls authorized for its role.
           </p>
           <div className="mt-10 grid gap-6 md:grid-cols-3">
             {roles.map((role) => (
@@ -241,9 +280,8 @@ export function LandingPage() {
               Restaurants stay operators, not plugins.
             </h2>
             <p className="mt-4 text-ink-muted">
-              Each restaurant works through the restaurant interface. Settlements will
-              follow the approved Razorpay Route marketplace model once provider
-              eligibility is confirmed. Nothing here simulates a payout.
+              Approved restaurant owners, managers, and staff manage menus, item availability,
+              live incoming orders, and counter pickup verification from one workspace.
             </p>
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
@@ -256,9 +294,9 @@ export function LandingPage() {
             </div>
             <div className="rounded-3xl bg-chili p-6 text-white">
               <ShieldCheck size={24} aria-hidden />
-              <h3 className="mt-4 font-display text-xl">No fake rails</h3>
+              <h3 className="mt-4 font-display text-xl">Authoritative ledger</h3>
               <p className="mt-2 text-sm text-white/85">
-                Payments, commissions, and refunds wait for the approved later phases.
+                Verified Razorpay payments, recorded commission entries, and durable refunds without fake states.
               </p>
             </div>
           </div>

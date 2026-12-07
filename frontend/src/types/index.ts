@@ -51,6 +51,21 @@ export type RestaurantMembership = {
   role: RestaurantMemberRole
 }
 
+export type RestaurantDashboardSummary = {
+  id: string
+  name: string
+  slug: string
+  status: RestaurantStatus
+  role: RestaurantMemberRole
+  pending_acceptance_count: number
+  accepted_count: number
+  preparing_count: number
+  ready_for_pickup_count: number
+  completed_count: number
+  total_menu_items: number
+  available_menu_items: number
+}
+
 export type RestaurantProfile = {
   id: string
   name: string
@@ -333,4 +348,173 @@ export type OrderRealtimeEventPayload = {
   order_status: OrderStatus
   paid_at?: string | null
   created_at?: string | null
+}
+
+export type AdminOverview = {
+  restaurants_by_status: Record<string, number>
+  customers: {
+    total: number
+    profile_completed: number
+    disabled: number
+  }
+  orders_by_status: Record<string, number>
+  payments_by_status: Record<string, number>
+  refunds_by_status: Record<string, number>
+  commission_summary: {
+    gross_commission: string
+    reversed_commission: string
+    net_commission: string
+  }
+  settlement_status: {
+    settlement_mode: string
+    razorpay_route_configured: boolean
+    message: string
+  }
+  audit_capabilities: {
+    supported_sources: string[]
+    missing_sources: string[]
+  }
+}
+
+export type AdminRestaurantSummary = {
+  id: string
+  name: string
+  slug: string
+  description: string | null
+  address: string | null
+  phone: string | null
+  status: RestaurantStatus
+  member_count: number
+  order_count: number
+  available_menu_items: number
+  total_menu_items: number
+  created_at: string
+  updated_at: string
+}
+
+export type AdminOrderPaymentSummary = {
+  id: string
+  status: PaymentStatus
+  amount: string
+  currency: string
+  provider_order_id: string | null
+  provider_payment_id: string | null
+}
+
+export type AdminOrderRefundSummary = {
+  id: string
+  status: string
+  source: RefundSource
+  amount: string
+  reason: string
+  attempt_count: number
+  provider_error_code: string | null
+  processed_at: string | null
+}
+
+export type AdminOrderSummary = {
+  id: string
+  order_number: string
+  restaurant_id: string
+  restaurant_name: string
+  subtotal: string
+  commission_amount: string
+  restaurant_amount: string
+  total_amount: string
+  order_status: OrderStatus
+  payment_status: PaymentStatus
+  order_location_type: OrderLocationType | null
+  reconciliation_reason: string | null
+  cancellation_reason: string | null
+  paid_at: string | null
+  created_at: string
+  latest_payment: AdminOrderPaymentSummary | null
+  latest_refund: AdminOrderRefundSummary | null
+}
+
+export type AdminRefundRecord = {
+  id: string
+  order_id: string
+  order_number: string
+  restaurant_name: string
+  amount: string
+  currency: string
+  status: string
+  source: RefundSource
+  reason: string
+  provider_status: string | null
+  provider_error_code: string | null
+  attempt_count: number
+  created_at: string
+  processed_at: string | null
+}
+
+export type AdminCommissionRecord = {
+  id: string
+  order_id: string
+  order_number: string
+  restaurant_name: string
+  entry_type: 'commission' | 'commission_reversal'
+  amount: string
+  description: string | null
+  created_at: string
+}
+
+export type AdminRefundsAndCommissionsResponse = {
+  refunds: AdminRefundRecord[]
+  commissions: AdminCommissionRecord[]
+  commission_summary: {
+    gross_commission: string
+    reversed_commission: string
+    net_commission: string
+  }
+  settlement_status: {
+    settlement_mode: string
+    razorpay_route_configured: boolean
+    message: string
+  }
+}
+
+export type AdminManualRefundResponse = {
+  id: string
+  order_id: string
+  payment_id: string
+  amount: string
+  currency: string
+  status: string
+  reason: string
+  source: RefundSource
+  provider_status: string | null
+  created_at: string
+  processed_at: string | null
+}
+
+export type AdminCustomerSummary = {
+  id: string
+  full_name: string | null
+  email: string | null
+  phone_verified: boolean
+  profile_completed: boolean
+  default_location_type: OrderLocationType | null
+  disabled_at: string | null
+  order_count: number
+  created_at: string
+}
+
+export type AdminAuditCategory = 'all' | 'order_status' | 'pickup_verification' | 'webhook'
+
+export type AdminAuditEvent = {
+  id: string
+  category: Exclude<AdminAuditCategory, 'all'>
+  occurred_at: string
+  event_name: string
+  subject: string
+  detail: string
+  actor_id: string | null
+}
+
+export type AdminAuditResponse = {
+  events: AdminAuditEvent[]
+  supported_sources: string[]
+  unsupported_sources: string[]
 }

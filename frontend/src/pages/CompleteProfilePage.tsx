@@ -63,7 +63,7 @@ export function CompleteProfilePage() {
         if (profile.role !== 'customer') {
           clearSavedOAuthReturnPath()
           navigate(
-            returnPath === '/app' ? '/admin/restaurant-applications' : returnPath,
+            returnPath === '/app' ? '/admin' : returnPath,
             { replace: true },
           )
           return

@@ -2,7 +2,9 @@
 
 Campus food marketplace. One web app, three roles — customer, restaurant, and admin — with FastAPI as the business-logic authority and PostgreSQL as the source of truth.
 
-Phase 1 established the engineering foundation and Phases 2A–G implement authentication, restaurant onboarding, public browsing, checkout, Razorpay payment verification and webhooks, pickup-code fulfilment, automatic timeout cancellation/refunds, and Realtime + Web Push notifications.
+Implemented through Phase I: Google OAuth customer authentication, restaurant onboarding and admin moderation, public discovery, one-kitchen cart and checkout, Razorpay payment verification and webhooks, four-digit pickup verification, automatic 5-minute timeout cancellation/refunds, private Realtime + Web Push updates, Phase H performance/caching hardening, and role-aware customer, restaurant, and admin workspaces.
+
+> **Staging / external setup note:** Live Razorpay Route settlements/payouts are not yet configured (recorded commission/reversal ledgers only), and live Supabase migrations `0007`–`0012` + staging push/webhook delivery must be applied and verified before production traffic.
 
 ## Quick start
 

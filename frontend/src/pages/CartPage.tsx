@@ -603,9 +603,16 @@ export function CartPage() {
                 </p>
               ) : null}
 
-              <p className="mb-4 text-sm text-ink-muted">
-                Restaurant: {menuQuery.data?.restaurant.name ?? restaurantSlug}
-              </p>
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-sm text-ink-muted">
+                <span>
+                  Kitchen: <strong className="text-ink">{menuQuery.data?.restaurant.name ?? restaurantSlug}</strong> (one restaurant per checkout)
+                </span>
+                {restaurantSlug ? (
+                  <Link className="font-semibold underline" to={`/r/${encodeURIComponent(restaurantSlug)}`}>
+                    Add more items
+                  </Link>
+                ) : null}
+              </div>
               {cartLocked ? (
                 <p
                   className="mb-4 rounded-xl border border-line bg-card px-4 py-3 text-sm text-ink-muted"
@@ -703,16 +710,34 @@ export function CartPage() {
                 ))}
               </ul>
 
-              <div className="mt-6 rounded-2xl border border-line bg-card p-6">
-                <div className="flex justify-between gap-4 font-semibold">
-                  <span>Estimated subtotal</span>
+              <div className="mt-6 space-y-2 rounded-2xl border border-line bg-card p-6">
+                <div className="flex justify-between gap-4 text-sm text-ink-muted">
+                  <span>Food subtotal</span>
                   <span>
-                    {menuQuery.data ? formatPaise(estimatedSubtotal) : '—'}
+                    {savedOrderQuery.data
+                      ? formatRupees(savedOrderQuery.data.subtotal)
+                      : menuQuery.data
+                        ? formatPaise(estimatedSubtotal)
+                        : '—'}
                   </span>
                 </div>
-                <p className="mt-3 text-sm leading-relaxed text-ink-muted">
+                <div className="flex justify-between gap-4 text-sm text-ink-muted">
+                  <span>Pickup fee (no delivery charge)</span>
+                  <span>₹0.00</span>
+                </div>
+                <div className="flex justify-between gap-4 border-t border-line pt-2 font-semibold text-ink">
+                  <span>{savedOrderQuery.data ? 'Final order total' : 'Estimated total'}</span>
+                  <span>
+                    {savedOrderQuery.data
+                      ? formatRupees(savedOrderQuery.data.total_amount)
+                      : menuQuery.data
+                        ? formatPaise(estimatedSubtotal)
+                        : '—'}
+                  </span>
+                </div>
+                <p className="pt-1 text-sm leading-relaxed text-ink-muted">
                   Displayed prices are estimates from the public menu. The
-                  server will revalidate price and availability at checkout.
+                  server revalidates item availability and final totals at checkout.
                 </p>
               </div>
             </section>

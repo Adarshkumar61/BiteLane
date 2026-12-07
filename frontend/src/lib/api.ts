@@ -8,12 +8,14 @@ import type {
   MenuCategoryUpdate,
   RestaurantApplication,
   RestaurantApplicationInput,
+  RestaurantDashboardSummary,
   RestaurantMembership,
   RestaurantMenuItem,
   RestaurantMenuItemCreate,
   RestaurantMenuItemUpdate,
   RestaurantProfile,
   RestaurantProfileUpdate,
+  RestaurantStatus,
   PublicRestaurant,
   PublicRestaurantMenu,
   CustomerOrder,
@@ -21,11 +23,20 @@ import type {
   OrderStatus,
   CustomerPickupCode,
   PaymentAttempt,
+  PaymentStatus,
   CheckoutVerification,
   RestaurantOrder,
   PushStatus,
   PushSubscriptionRegistration,
   PushSubscriptionSummary,
+  AdminOverview,
+  AdminRestaurantSummary,
+  AdminOrderSummary,
+  AdminRefundsAndCommissionsResponse,
+  AdminManualRefundResponse,
+  AdminCustomerSummary,
+  AdminAuditCategory,
+  AdminAuditResponse,
 } from '@/types'
 
 export type HealthResponse = {
@@ -314,6 +325,186 @@ export function fetchMyRestaurants(options?: {
   return authenticatedRequest<RestaurantMembership[]>('/restaurants/mine', {
     signal: options?.signal,
   })
+}
+
+export function fetchMyRestaurantSummaries(options?: {
+  signal?: AbortSignal
+}): Promise<RestaurantDashboardSummary[]> {
+  return authenticatedRequest<RestaurantDashboardSummary[]>('/restaurants/mine/summary', {
+    signal: options?.signal,
+  })
+}
+
+export function fetchAdminOverview(options?: {
+  signal?: AbortSignal
+}): Promise<AdminOverview> {
+  return authenticatedRequest<AdminOverview>('/admin/overview', {
+    signal: options?.signal,
+  })
+}
+
+export function fetchAdminRestaurants(options?: {
+  status?: RestaurantStatus
+  search?: string
+  limit?: number
+  offset?: number
+  signal?: AbortSignal
+}): Promise<AdminRestaurantSummary[]> {
+  const params = new URLSearchParams()
+  if (options?.status !== undefined) {
+    params.set('status', options.status)
+  }
+  if (options?.search?.trim()) {
+    params.set('search', options.search.trim())
+  }
+  if (options?.limit !== undefined) {
+    params.set('limit', String(options.limit))
+  }
+  if (options?.offset !== undefined) {
+    params.set('offset', String(options.offset))
+  }
+  const query = params.toString()
+  return authenticatedRequest<AdminRestaurantSummary[]>(
+    query ? `/admin/restaurants?${query}` : '/admin/restaurants',
+    { signal: options?.signal },
+  )
+}
+
+export function suspendAdminRestaurant(
+  restaurantId: string,
+): Promise<AdminRestaurantSummary> {
+  return authenticatedRequest<AdminRestaurantSummary>(
+    `/admin/restaurants/${encodeURIComponent(restaurantId)}/suspend`,
+    { method: 'POST' },
+  )
+}
+
+export function reactivateAdminRestaurant(
+  restaurantId: string,
+): Promise<AdminRestaurantSummary> {
+  return authenticatedRequest<AdminRestaurantSummary>(
+    `/admin/restaurants/${encodeURIComponent(restaurantId)}/reactivate`,
+    { method: 'POST' },
+  )
+}
+
+export function fetchAdminOrders(options?: {
+  orderStatus?: OrderStatus
+  paymentStatus?: PaymentStatus
+  restaurantId?: string
+  limit?: number
+  offset?: number
+  signal?: AbortSignal
+}): Promise<AdminOrderSummary[]> {
+  const params = new URLSearchParams()
+  if (options?.orderStatus !== undefined) {
+    params.set('order_status', options.orderStatus)
+  }
+  if (options?.paymentStatus !== undefined) {
+    params.set('payment_status', options.paymentStatus)
+  }
+  if (options?.restaurantId !== undefined) {
+    params.set('restaurant_id', options.restaurantId)
+  }
+  if (options?.limit !== undefined) {
+    params.set('limit', String(options.limit))
+  }
+  if (options?.offset !== undefined) {
+    params.set('offset', String(options.offset))
+  }
+  const query = params.toString()
+  return authenticatedRequest<AdminOrderSummary[]>(
+    query ? `/admin/orders?${query}` : '/admin/orders',
+    { signal: options?.signal },
+  )
+}
+
+export function fetchAdminRefundsAndCommissions(options?: {
+  refundStatus?: 'pending' | 'processed' | 'failed' | 'reconciliation_required'
+  limit?: number
+  offset?: number
+  signal?: AbortSignal
+}): Promise<AdminRefundsAndCommissionsResponse> {
+  const params = new URLSearchParams()
+  if (options?.refundStatus !== undefined) {
+    params.set('refund_status', options.refundStatus)
+  }
+  if (options?.limit !== undefined) {
+    params.set('limit', String(options.limit))
+  }
+  if (options?.offset !== undefined) {
+    params.set('offset', String(options.offset))
+  }
+  const query = params.toString()
+  return authenticatedRequest<AdminRefundsAndCommissionsResponse>(
+    query ? `/admin/refunds-and-commissions?${query}` : '/admin/refunds-and-commissions',
+    { signal: options?.signal },
+  )
+}
+
+export function createAdminManualRefund(
+  orderId: string,
+  reason: string,
+): Promise<AdminManualRefundResponse> {
+  return authenticatedRequest<AdminManualRefundResponse>(
+    `/admin/orders/${encodeURIComponent(orderId)}/refund`,
+    { method: 'POST', body: JSON.stringify({ reason }) },
+  )
+}
+
+export function retryAdminRefund(
+  refundId: string,
+): Promise<AdminManualRefundResponse> {
+  return authenticatedRequest<AdminManualRefundResponse>(
+    `/admin/refunds/${encodeURIComponent(refundId)}/retry`,
+    { method: 'POST' },
+  )
+}
+
+export function fetchAdminCustomers(options?: {
+  status?: 'all' | 'active' | 'disabled'
+  search?: string
+  limit?: number
+  offset?: number
+  signal?: AbortSignal
+}): Promise<AdminCustomerSummary[]> {
+  const params = new URLSearchParams()
+  if (options?.status !== undefined) {
+    params.set('status', options.status)
+  }
+  if (options?.search?.trim()) {
+    params.set('search', options.search.trim())
+  }
+  if (options?.limit !== undefined) {
+    params.set('limit', String(options.limit))
+  }
+  if (options?.offset !== undefined) {
+    params.set('offset', String(options.offset))
+  }
+  const query = params.toString()
+  return authenticatedRequest<AdminCustomerSummary[]>(
+    query ? `/admin/customers?${query}` : '/admin/customers',
+    { signal: options?.signal },
+  )
+}
+
+export function fetchAdminAudit(options?: {
+  category?: AdminAuditCategory
+  limit?: number
+  signal?: AbortSignal
+}): Promise<AdminAuditResponse> {
+  const params = new URLSearchParams()
+  if (options?.category !== undefined) {
+    params.set('category', options.category)
+  }
+  if (options?.limit !== undefined) {
+    params.set('limit', String(options.limit))
+  }
+  const query = params.toString()
+  return authenticatedRequest<AdminAuditResponse>(
+    query ? `/admin/audit?${query}` : '/admin/audit',
+    { signal: options?.signal },
+  )
 }
 
 export function fetchRestaurant(

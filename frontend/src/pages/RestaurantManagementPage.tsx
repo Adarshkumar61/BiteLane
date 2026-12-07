@@ -435,8 +435,18 @@ function MenuItemManager({
   const [editingId, setEditingId] = useState<string | null>(null)
 
   return (
-    <section className="mt-8 rounded-2xl border border-line bg-card p-6">
-      <h2 className="font-display text-2xl font-semibold">Menu items</h2>
+    <section
+      id="availability"
+      className="mt-8 scroll-mt-28 rounded-2xl border border-line bg-card p-6"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="font-display text-2xl font-semibold">
+          Menu items &amp; availability controls
+        </h2>
+        <span className="text-xs font-medium text-ink-muted">
+          {items.filter((entry) => entry.is_available).length} of {items.length} available
+        </span>
+      </div>
       {canManage ? (
         <div className="mt-5 border-b border-line pb-6">
           <h3 className="mb-4 font-semibold">Add an item</h3>
@@ -716,13 +726,16 @@ export function RestaurantManagementPage() {
             <p className="mt-2 text-sm text-ink-muted">
               Your role: <span className="capitalize">{membership.role}</span>
             </p>
-            <div className="mt-4">
+            <div className="mt-4 flex flex-wrap gap-2.5">
               <Link
                 className={buttonClassName('primary')}
                 to={`/restaurants/${encodeURIComponent(restaurantId)}/orders`}
               >
-                Manage orders
+                Incoming orders
               </Link>
+              <a className={buttonClassName('ghost')} href="#availability">
+                Availability controls
+              </a>
             </div>
             {success ? <p className="mt-5 text-sm text-sage" role="status">{success}</p> : null}
             {mutation.isError ? (

@@ -425,10 +425,13 @@ export function RestaurantOrdersPage() {
               {(
                 [
                   { value: 'all', label: 'All orders' },
-                  { value: 'pending_acceptance', label: 'Pending' },
-                  { value: 'accepted', label: 'Accepted' },
+                  { value: 'pending_acceptance', label: 'Pending orders' },
+                  { value: 'accepted', label: 'Accepted orders' },
                   { value: 'preparing', label: 'Preparing' },
                   { value: 'ready_for_pickup', label: 'Ready for pickup' },
+                  { value: 'completed', label: 'Completed orders' },
+                  { value: 'rejected', label: 'Rejected orders' },
+                  { value: 'cancelled', label: 'Cancelled orders' },
                 ] as const
               ).map((option) => (
                 <Button
@@ -806,6 +809,19 @@ export function RestaurantOrdersPage() {
                             </p>
                           ) : null}
                         </form>
+                      ) : activeOrder.order_status === 'rejected' ? (
+                        <div
+                          className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-950"
+                          role="status"
+                        >
+                          <p className="font-semibold">
+                            Rejected ({activeOrder.payment_status === 'refunded' ? 'Refund processed' : 'Refund initiated'})
+                          </p>
+                          <p className="mt-1">
+                            {activeOrder.cancellation_reason ??
+                              'This order was rejected by the restaurant and queued for a full customer refund.'}
+                          </p>
+                        </div>
                       ) : activeOrder.order_status === 'cancelled' ? (
                         <div
                           className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-950"

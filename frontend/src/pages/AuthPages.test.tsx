@@ -214,7 +214,7 @@ describe('Google-only authentication pages, callback, and profile completion', (
     expect(screen.queryByText('Complete profile screen')).not.toBeInTheDocument()
   })
 
-  it('routes restaurant owner/manager/staff to /restaurants and admins to /admin/restaurant-applications without customer onboarding', async () => {
+  it('routes restaurant owner/manager/staff to /restaurants and admins to /admin without customer onboarding', async () => {
     // Restaurant operator (has_restaurant_access=true, even without customer default location)
     vi.mocked(fetchCurrentProfile).mockResolvedValueOnce({
       ...incompleteProfile,
@@ -239,7 +239,7 @@ describe('Google-only authentication pages, callback, and profile completion', (
     expect(screen.queryByText('Complete profile screen')).not.toBeInTheDocument()
     unmount()
 
-    // Admin user lands on /admin/restaurant-applications
+    // Admin user lands on /admin
     vi.mocked(fetchCurrentProfile).mockResolvedValueOnce({
       ...incompleteProfile,
       role: 'admin',
@@ -255,8 +255,8 @@ describe('Google-only authentication pages, callback, and profile completion', (
               <Route path="/auth/callback" element={<AuthCallbackPage />} />
               <Route path="/complete-profile" element={<p>Complete profile screen</p>} />
               <Route
-                path="/admin/restaurant-applications"
-                element={<p>Admin applications console</p>}
+                path="/admin"
+                element={<p>Admin workspace dashboard</p>}
               />
             </Routes>
           </MemoryRouter>
@@ -264,7 +264,7 @@ describe('Google-only authentication pages, callback, and profile completion', (
       </QueryClientProvider>,
     )
 
-    expect(await screen.findByText('Admin applications console')).toBeInTheDocument()
+    expect(await screen.findByText('Admin workspace dashboard')).toBeInTheDocument()
     expect(screen.queryByText('Complete profile screen')).not.toBeInTheDocument()
   })
 

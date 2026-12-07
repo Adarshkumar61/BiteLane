@@ -2,7 +2,7 @@
 
 Approved technical architecture for implementation. Do not silently change the stack, database, authentication, payments, order workflow, roles, or business model.
 
-The current implementation includes Phase E pickup verification, Phase F automatic cancellation and durable refund processing, Phase G Realtime private-channel broadcasts with encrypted Web Push notifications, and Google OAuth–only customer authentication with profile completion (`0012_google_oauth_profiles`). Migrations `0001`–`0012` define the schema chain through `0012_google_oauth_profiles`; live Supabase preflight confirmed the connected project currently sits at `0006_refund_lifecycle` (`0007`–`0012` have not been executed against live Supabase).
+The current implementation spans Phases 1 through I: Google OAuth customer authentication with profile completion (`0012_google_oauth_profiles`), public discovery and menus, one-restaurant pickup cart/checkout, Razorpay Test Mode verification and webhooks, four-digit pickup-code fulfilment, Phase F automatic cancellation and durable refund worker, Phase G Realtime private-channel broadcasts with encrypted Web Push notifications, Phase H caching/code-splitting/mobile UX hardening, and Phase I role-aware Customer, Restaurant, and Admin workspaces. Migrations `0001`–`0012` define the schema chain through `0012_google_oauth_profiles`; live Supabase preflight confirmed the connected project currently sits at `0006_refund_lifecycle` (`0007`–`0012` have not been executed against live Supabase).
 
 ## System shape
 
@@ -78,7 +78,7 @@ frontend/src/
   types/
 ```
 
-The SPA talks to FastAPI for business operations. Public Supabase values (project URL and anon key) may be used later for Auth; they are not required to render the Phase 1 landing page.
+The SPA communicates with FastAPI for all authoritative business operations and reads public Supabase URL/publishable key settings strictly for Supabase Auth and private Realtime channels.
 
 ## Configuration
 
@@ -217,7 +217,25 @@ Restaurant order transitions lock and update the order and record the acting mem
 - **Route code splitting, mobile UX & safe optimistic mutations**: `frontend/src/app/router.tsx` splits secondary and role dashboards via `React.lazy` + `Suspense` and `frontend/vite.config.ts` separates vendor chunks (`vendor-react`, `vendor-supabase`, `vendor-query`, `vendor-forms`), shrinking the initial entry script from `661.34 kB` (`184.45 kB` gzip) to `54.93 kB` (`16.07 kB` gzip). `AppShell` renders a live online/offline banner (`useOnlineStatus`), pages use layout-matched reduced-motion skeletons (`Skeleton.tsx`), `SiteHeader` and `Button` enforce mobile-friendly 44 px minimum touch targets, `AccountPage` and `AdminRestaurantApplicationsPage` run on TanStack Query with retry/status filtering, and safe optimistic updates with error rollback & server reconciliation are restricted strictly to menu item availability (`RestaurantManagementPage`) and kitchen `accept` / `preparing` transitions (`RestaurantOrdersPage`).
 - **Backend query efficiency & bounded pagination (`backend/app/api/`)**: `orders.py` loads `Order.restaurant` via `joinedload` inside the main `SELECT` instead of an extra `selectinload` round-trip, and `/public/restaurants` (`limit` default `100`, max `200`) and `/admin/restaurant-applications` (`limit` default `50`, max `100`) expose deterministic bounded `limit`/`offset` pagination.
 
-## Phase 3A and 3B boundaries
+## Phase I role-based workspaces and routes
+
+- **Role-aware navigation (`frontend/src/components/layout/SiteHeader.tsx`, `frontend/src/hooks/useCurrentProfile.ts`)**: Navigation is driven solely by FastAPI `GET /auth/me` (`role`, `has_restaurant_access`), never Supabase user metadata. While the authoritative profile is pending, navigation renders safe skeletons without flashing privileged controls. Multi-role `customer` + approved `RestaurantMember` users receive both customer discovery/orders links and a dedicated Restaurant Workspace bar; `admin` users receive the 7-section Admin Workspace navigation without customer cart clutter.
+- **Route authorization (`frontend/src/app/router.tsx`, `frontend/src/auth/ProtectedRoute.tsx`)**:
+  - Public: `/`, `/r/:slug`, `/cart`, `/login`, `/signup`, `/auth/callback`
+  - Customer (`allowedRole="customer"`): `/complete-profile` (`requireCompleteProfile={false}`), `/orders`, `/orders/:orderId`, `/restaurants/apply`, `/restaurants`
+  - Restaurant operator (`allowedRole="customer"`, `requireRestaurantAccess`): `/restaurants/:restaurantId`, `/restaurants/:restaurantId/orders`
+  - Admin (`allowedRole="admin"`): `/admin`, `/admin/restaurant-applications`, `/admin/restaurants`, `/admin/orders`, `/admin/refunds`, `/admin/customers`, `/admin/audit`
+  - Shared authenticated profile: `/app`
+- **Restaurant dashboard API (`GET /restaurants/mine/summary`)**: Returns per-membership status/role alongside SQL `GROUP BY` order counts (filtered by `paid_restaurant_order_clause` in `backend/app/api/order_filters.py` so unpaid orders never appear) and available/total menu item counts in O(1) bounded queries without N+1 calls.
+- **Admin workspace APIs (`backend/app/api/admin.py`)**: All routes require `get_admin_profile`, emit `Cache-Control: no-store, private`, enforce bounded pagination (`limit <= 100`), and redact customer street addresses, phone numbers, raw webhook payloads, and pickup codes/ciphertexts:
+  - `GET /admin/overview` — aggregated restaurant, customer, order, payment, refund, and `CommissionLedger` totals plus honest settlement/audit capability flags (`razorpay_route_configured: false`).
+  - `GET /admin/restaurants`, `POST /admin/restaurants/{restaurant_id}/suspend`, `POST /admin/restaurants/{restaurant_id}/reactivate` — searchable kitchen directory with member/order/menu counts and atomic conditional status transitions (`approved` <-> `suspended`).
+  - `GET /admin/orders` — filterable orders paired with latest redacted payment/refund records (manual refunds continue through `POST /admin/orders/{order_id}/refund`).
+  - `GET /admin/refunds-and-commissions` — refunds queue (retryable via `POST /admin/refunds/{refund_id}/retry`) alongside `CommissionLedger` entries.
+  - `GET /admin/customers` — privacy-safe customer profile list with completion/disabled status and order counts.
+  - `GET /admin/audit` — persisted audit stream aggregating `OrderStatusHistory`, `PickupVerificationEvent`, and `RazorpayWebhookEvent`, alongside an explicit gap notice noting that admin approval/suspension/account-moderation events do not yet write to a dedicated `admin_audit_logs` table.
+
+## Phase 3A–3D baseline notes
 
 Phase 3A added restaurant application submission and status viewing, an admin approval queue, and approve/reject actions. Phase 3B adds member-scoped restaurant operations and menu management. Phase 3C adds public discovery and menu browsing; Phase 3D-1 adds customer cart and order creation; Phase 3D-2B adds Test Mode payment attempts and server verification; Phase 3D-2C adds signed webhook reconciliation; Phase 3D-3A adds paid restaurant-order reads, accept, prepare, reject, and ready actions. Pickup verification, collection, settlements, and delivery remain out of scope.
 

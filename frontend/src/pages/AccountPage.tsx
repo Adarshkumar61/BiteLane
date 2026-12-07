@@ -248,15 +248,23 @@ export function AccountPage() {
             </section>
           </>
         ) : profile?.role === 'admin' ? (
-          <Link
-            className="mt-8 inline-flex min-h-11 items-center rounded-full bg-chili px-4 py-2 text-sm font-semibold text-white"
-            to="/admin/restaurant-applications"
-          >
-            Review restaurant applications
-          </Link>
+          <div className="mt-8 flex flex-wrap gap-3">
+            <Link
+              className="inline-flex min-h-11 items-center rounded-full bg-chili px-4 py-2 text-sm font-semibold text-white"
+              to="/admin"
+            >
+              Admin dashboard
+            </Link>
+            <Link
+              className="inline-flex min-h-11 items-center rounded-full border border-line px-4 py-2 text-sm font-semibold"
+              to="/admin/restaurant-applications"
+            >
+              Review restaurant applications
+            </Link>
+          </div>
         ) : null}
 
-        {profile ? (
+        {profile && profile.role === 'customer' ? (
           <>
             <div className="mt-8">
               <PushNotificationSettings context="account" />
@@ -268,6 +276,10 @@ export function AccountPage() {
               Restaurant management
             </Link>
           </>
+        ) : profile ? (
+          <div className="mt-8">
+            <PushNotificationSettings context="account" />
+          </div>
         ) : null}
 
         {error ? (
