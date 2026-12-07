@@ -18,7 +18,7 @@ from fastapi import (
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.auth.dependencies import get_customer_profile
 from app.core.config import PLATFORM_COMMISSION_RATE, Settings, get_settings
@@ -187,7 +187,7 @@ def _load_order(
     return db.scalar(
         select(Order)
         .options(
-            selectinload(Order.restaurant),
+            joinedload(Order.restaurant),
             selectinload(Order.items),
             selectinload(Order.refunds),
             selectinload(Order.pickup_verification),
@@ -209,7 +209,7 @@ def _find_idempotent_order(
     return db.scalar(
         select(Order)
         .options(
-            selectinload(Order.restaurant),
+            joinedload(Order.restaurant),
             selectinload(Order.items),
             selectinload(Order.refunds),
             selectinload(Order.pickup_verification),
@@ -545,7 +545,7 @@ def list_my_orders(
     orders = db.scalars(
         select(Order)
         .options(
-            selectinload(Order.restaurant),
+            joinedload(Order.restaurant),
             selectinload(Order.items),
             selectinload(Order.refunds),
             selectinload(Order.pickup_verification),

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useOptionalAuth } from '@/auth/AuthContext'
 import { Button } from '@/components/ui/Button'
 import { fetchPushStatus } from '@/lib/api'
 import { env } from '@/lib/env'
@@ -16,6 +17,8 @@ type PushNotificationSettingsProps = {
 }
 
 export function PushNotificationSettings({ context }: PushNotificationSettingsProps) {
+  const auth = useOptionalAuth()
+  const userId = auth?.session?.user.id ?? 'anonymous'
   const queryClient = useQueryClient()
   const [capabilities, setCapabilities] = useState<PushCapabilities>(() =>
     getPushCapabilities(),
@@ -26,7 +29,7 @@ export function PushNotificationSettings({ context }: PushNotificationSettingsPr
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
   const pushStatusQuery = useQuery({
-    queryKey: ['push', 'status'],
+    queryKey: ['push', 'status', userId],
     queryFn: ({ signal }) => fetchPushStatus({ signal }),
     staleTime: 30_000,
     retry: false,
@@ -83,7 +86,7 @@ export function PushNotificationSettings({ context }: PushNotificationSettingsPr
     try {
       const result = await subscribeCurrentDevicePush(vapidPublicKey)
       await refreshBrowserState()
-      await queryClient.invalidateQueries({ queryKey: ['push', 'status'] })
+      await queryClient.invalidateQueries({ queryKey: ['push', 'status', userId] })
       if (result.status === 'subscribed') {
         setStatusMessage('Push notifications are active on this device.')
       } else if (result.status === 'denied') {
@@ -114,7 +117,7 @@ export function PushNotificationSettings({ context }: PushNotificationSettingsPr
     try {
       await unsubscribeCurrentDevicePush()
       await refreshBrowserState()
-      await queryClient.invalidateQueries({ queryKey: ['push', 'status'] })
+      await queryClient.invalidateQueries({ queryKey: ['push', 'status', userId] })
       setStatusMessage('Push notifications turned off for this browser.')
     } catch (caught: unknown) {
       setErrorMessage(

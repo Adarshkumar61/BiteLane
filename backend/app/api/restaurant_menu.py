@@ -2,12 +2,13 @@ from decimal import Decimal
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.headers import set_no_store_headers
 from app.auth.dependencies import (
     get_approved_restaurant_member,
     get_approved_restaurant_owner_or_manager,
@@ -158,9 +159,11 @@ def _reject_null_patch_values(
 @router.get("/categories", response_model=list[CategoryResponse])
 def list_categories(
     restaurant_id: UUID,
+    response: Response,
     _membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
 ) -> list[MenuCategory]:
+    set_no_store_headers(response)
     statement = (
         select(MenuCategory)
         .where(MenuCategory.restaurant_id == restaurant_id)
@@ -266,9 +269,11 @@ def delete_category(
 @router.get("/items", response_model=list[MenuItemResponse])
 def list_menu_items(
     restaurant_id: UUID,
+    response: Response,
     _membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
 ) -> list[MenuItem]:
+    set_no_store_headers(response)
     statement = (
         select(MenuItem)
         .where(MenuItem.restaurant_id == restaurant_id)

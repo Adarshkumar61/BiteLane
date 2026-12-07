@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Link, Navigate, useLocation } from 'react-router-dom'
 import { useAuth } from '@/auth/AuthContext'
 import { Button } from '@/components/ui/Button'
+import { RouteSuspenseFallback } from '@/components/ui/Skeleton'
 import { ApiError, fetchCurrentProfile } from '@/lib/api'
 import type { Profile, UserRole } from '@/types'
 
@@ -32,29 +33,32 @@ export function ProtectedRoute({
       return
     }
 
+    const controller = new AbortController()
     let active = true
-    void fetchCurrentProfile()
+    void fetchCurrentProfile({ signal: controller.signal })
       .then((profile) => {
         if (active) {
           setProfileCheck({ userId, profile })
         }
       })
       .catch((error: unknown) => {
-        if (active) {
+        if (active && !(error instanceof DOMException && error.name === 'AbortError')) {
           setProfileCheck({ userId, error })
         }
       })
 
     return () => {
       active = false
+      controller.abort()
     }
   }, [needsProfileCheck, reloadNonce, userId])
 
   if (loading) {
     return (
-      <p className="p-8 text-center text-ink-muted" role="status">
-        Restoring session…
-      </p>
+      <div role="status" aria-busy="true">
+        <span className="sr-only">Restoring session…</span>
+        <RouteSuspenseFallback />
+      </div>
     )
   }
 
@@ -68,9 +72,10 @@ export function ProtectedRoute({
 
   if (!userId || profileCheck?.userId !== userId) {
     return (
-      <p className="p-8 text-center text-ink-muted" role="status">
-        Checking your account…
-      </p>
+      <div role="status" aria-busy="true">
+        <span className="sr-only">Checking your account…</span>
+        <RouteSuspenseFallback />
+      </div>
     )
   }
 

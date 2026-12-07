@@ -11,6 +11,60 @@ export type NormalizedPushPayload = {
 
 const DEFAULT_FALLBACK_URL = '/orders'
 const ALLOWED_ROUTE_PREFIXES = ['/orders', '/restaurants', '/app']
+export const PUBLIC_IMAGE_CACHE_NAME = 'bitelane-public-images-v1'
+
+const SENSITIVE_API_PATH_PREFIXES = [
+  '/api',
+  '/auth',
+  '/orders',
+  '/payments',
+  '/refunds',
+  '/webhooks',
+  '/push',
+  '/restaurants',
+  '/restaurant-applications',
+  '/admin',
+  '/rest/v1',
+  '/realtime/v1',
+]
+
+const STATIC_IMAGE_EXTENSION_PATTERN = /\.(?:png|jpe?g|webp|avif|gif|svg)$/i
+
+export type SwRequestCheck = {
+  url: URL
+  method?: string
+  destination?: string
+  hasAuthorizationHeader?: boolean
+}
+
+export function isSensitiveApiRequest({
+  url,
+  method = 'GET',
+  hasAuthorizationHeader = false,
+}: SwRequestCheck): boolean {
+  if (hasAuthorizationHeader || method.toUpperCase() !== 'GET') {
+    return true
+  }
+  const normalizedPath = url.pathname
+  return SENSITIVE_API_PATH_PREFIXES.some(
+    (prefix) => normalizedPath === prefix || normalizedPath.startsWith(`${prefix}/`),
+  )
+}
+
+export function isPublicImageCacheCandidate({
+  url,
+  method = 'GET',
+  destination = '',
+  hasAuthorizationHeader = false,
+}: SwRequestCheck): boolean {
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return false
+  }
+  if (isSensitiveApiRequest({ url, method, hasAuthorizationHeader })) {
+    return false
+  }
+  return destination === 'image' || STATIC_IMAGE_EXTENSION_PATTERN.test(url.pathname)
+}
 
 export function isSameOriginUrl(rawUrl: string, origin: string): boolean {
   try {

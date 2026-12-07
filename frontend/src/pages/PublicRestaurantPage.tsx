@@ -1,9 +1,14 @@
 import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
+import {
+  PUBLIC_DISCOVERY_GC_TIME_MS,
+  PUBLIC_DISCOVERY_STALE_TIME_MS,
+} from '@/app/query-client'
 import { AppShell } from '@/components/layout/AppShell'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
+import { PublicMenuSkeleton } from '@/components/ui/Skeleton'
 import { fetchPublicRestaurant } from '@/lib/api'
 import { formatRupees } from '@/lib/money'
 import { useCartStore } from '@/stores/cart-store'
@@ -18,11 +23,10 @@ export function PublicRestaurantPage() {
   const [cartMessage, setCartMessage] = useState<string | null>(null)
   const restaurantQuery = useQuery({
     queryKey: ['public-restaurant', slug],
-    queryFn: () => fetchPublicRestaurant(slug),
+    queryFn: ({ signal }) => fetchPublicRestaurant(slug, { signal }),
     enabled: Boolean(slug),
-    retry: false,
-    refetchOnWindowFocus: false,
-    staleTime: 60_000,
+    staleTime: PUBLIC_DISCOVERY_STALE_TIME_MS,
+    gcTime: PUBLIC_DISCOVERY_GC_TIME_MS,
   })
 
   function addMenuItem(item: PublicMenuItem) {
@@ -42,27 +46,42 @@ export function PublicRestaurantPage() {
   function renderMenuItem(item: PublicMenuItem) {
     return (
       <li
-        className="flex flex-wrap items-center justify-between gap-4 p-5 sm:p-6"
+        className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6"
         key={item.id}
       >
-        <div className="min-w-0 flex-1">
-          <h4 className="font-semibold">{item.name}</h4>
-          {item.description ? (
-            <p className="mt-1 text-sm leading-relaxed text-ink-muted">
-              {item.description}
-            </p>
+        <div className="flex min-w-0 flex-1 items-start gap-4">
+          {item.image_url ? (
+            <img
+              src={item.image_url}
+              alt=""
+              width={64}
+              height={64}
+              loading="lazy"
+              decoding="async"
+              className="h-16 w-16 shrink-0 rounded-xl border border-line bg-paper object-cover"
+            />
           ) : null}
+          <div className="min-w-0 flex-1">
+            <h4 className="font-semibold">{item.name}</h4>
+            {item.description ? (
+              <p className="mt-1 text-sm leading-relaxed text-ink-muted">
+                {item.description}
+              </p>
+            ) : null}
+          </div>
         </div>
-        <span className="shrink-0 font-semibold">
-          {formatRupees(item.price)}
-        </span>
-        <Button
-          variant="secondary"
-          className="px-4 py-2"
-          onClick={() => addMenuItem(item)}
-        >
-          Add to cart
-        </Button>
+        <div className="flex items-center justify-between gap-4 sm:justify-end">
+          <span className="shrink-0 font-semibold">
+            {formatRupees(item.price)}
+          </span>
+          <Button
+            variant="secondary"
+            className="px-4 py-2"
+            onClick={() => addMenuItem(item)}
+          >
+            Add to cart
+          </Button>
+        </div>
       </li>
     )
   }
@@ -82,7 +101,7 @@ export function PublicRestaurantPage() {
           All restaurants
         </a>
         {restaurantQuery.isPending ? (
-          <p className="mt-6 text-ink-muted" role="status">Loading restaurant menu…</p>
+          <PublicMenuSkeleton label="Loading restaurant menu…" />
         ) : restaurantQuery.isError ? (
           <section className="mt-6 rounded-2xl border border-line bg-card p-6">
             <p className="text-sm text-red-700" role="alert">
@@ -99,23 +118,35 @@ export function PublicRestaurantPage() {
           </section>
         ) : restaurantQuery.data ? (
           <>
-            <header className="border-b border-line pb-8">
-              <p className="text-xs font-semibold tracking-[0.18em] text-chili uppercase">
-                Campus restaurant
-              </p>
-              <h1 className="mt-3 font-display text-4xl font-semibold tracking-tight">
-                {restaurantQuery.data.restaurant.name}
-              </h1>
-              {restaurantQuery.data.restaurant.description ? (
-                <p className="mt-4 max-w-2xl leading-relaxed text-ink-muted">
-                  {restaurantQuery.data.restaurant.description}
-                </p>
+            <header className="flex flex-col gap-4 border-b border-line pb-8 sm:flex-row sm:items-start">
+              {restaurantQuery.data.restaurant.logo_url ? (
+                <img
+                  src={restaurantQuery.data.restaurant.logo_url}
+                  alt=""
+                  width={64}
+                  height={64}
+                  decoding="async"
+                  className="h-16 w-16 shrink-0 rounded-2xl border border-line bg-paper object-cover"
+                />
               ) : null}
-              {restaurantQuery.data.restaurant.address ? (
-                <p className="mt-3 text-sm text-ink-muted">
-                  {restaurantQuery.data.restaurant.address}
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-semibold tracking-[0.18em] text-chili uppercase">
+                  Campus restaurant
                 </p>
-              ) : null}
+                <h1 className="mt-3 font-display text-3xl font-semibold tracking-tight sm:text-4xl">
+                  {restaurantQuery.data.restaurant.name}
+                </h1>
+                {restaurantQuery.data.restaurant.description ? (
+                  <p className="mt-4 max-w-2xl leading-relaxed text-ink-muted">
+                    {restaurantQuery.data.restaurant.description}
+                  </p>
+                ) : null}
+                {restaurantQuery.data.restaurant.address ? (
+                  <p className="mt-3 text-sm text-ink-muted">
+                    {restaurantQuery.data.restaurant.address}
+                  </p>
+                ) : null}
+              </div>
             </header>
 
             <section className="mt-8" aria-labelledby="menu-heading">

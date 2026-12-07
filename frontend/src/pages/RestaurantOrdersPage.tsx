@@ -59,8 +59,11 @@ function formatTimestamp(iso: string): string {
 export function RestaurantOrdersPage() {
   const { restaurantId = '' } = useParams()
   const { session } = useAuth()
+  const userId = session?.user.id ?? 'anonymous'
   const queryClient = useQueryClient()
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null)
+  const [statusFilter, setStatusFilter] = useState<'all' | OrderStatus>('all')
+  const [visibleLimit, setVisibleLimit] = useState(50)
   const [pickupCodeInput, setPickupCodeInput] = useState('')
   const [rejectingOrderId, setRejectingOrderId] = useState<string | null>(null)
   const [rejectReason, setRejectReason] = useState('')
@@ -75,21 +78,33 @@ export function RestaurantOrdersPage() {
   }, [])
 
   const membershipsQuery = useQuery({
-    queryKey: ['restaurants', 'mine'],
-    queryFn: fetchMyRestaurants,
+    queryKey: ['restaurants', userId, 'mine'],
+    queryFn: ({ signal }) => fetchMyRestaurants({ signal }),
   })
   const membership = membershipsQuery.data?.find((entry) => entry.id === restaurantId)
   const approved = membership?.status === 'approved'
 
   const restaurantQuery = useQuery({
-    queryKey: ['restaurant', restaurantId],
-    queryFn: () => fetchRestaurant(restaurantId),
+    queryKey: ['restaurant', userId, restaurantId],
+    queryFn: ({ signal }) => fetchRestaurant(restaurantId, { signal }),
     enabled: approved,
   })
 
   const ordersQuery = useQuery({
-    queryKey: ['restaurant', restaurantId, 'orders'],
-    queryFn: ({ signal }) => fetchRestaurantOrders(restaurantId, { signal }),
+    queryKey: [
+      'restaurant',
+      userId,
+      restaurantId,
+      'orders',
+      statusFilter,
+      visibleLimit,
+    ],
+    queryFn: ({ signal }) =>
+      fetchRestaurantOrders(restaurantId, {
+        limit: visibleLimit,
+        orderStatus: statusFilter === 'all' ? undefined : statusFilter,
+        signal,
+      }),
     enabled: approved,
     staleTime: 0,
     gcTime: 60_000,
@@ -100,9 +115,9 @@ export function RestaurantOrdersPage() {
       return
     }
     void queryClient.invalidateQueries({
-      queryKey: ['restaurant', restaurantId, 'orders'],
+      queryKey: ['restaurant', userId, restaurantId, 'orders'],
     })
-  }, [queryClient, restaurantId])
+  }, [queryClient, restaurantId, userId])
 
   const realtimeState = useOrderRealtime({
     topic: approved && restaurantId ? `restaurant:${restaurantId}` : null,
@@ -146,9 +161,32 @@ export function RestaurantOrdersPage() {
           )
       }
     },
+    onMutate: async (action) => {
+      if (action.kind !== 'accept' && action.kind !== 'preparing') {
+        return undefined
+      }
+      const ordersPrefix = ['restaurant', userId, restaurantId, 'orders'] as const
+      await queryClient.cancelQueries({ queryKey: ordersPrefix })
+      const previousQueries = queryClient.getQueriesData<RestaurantOrder[]>({
+        queryKey: ordersPrefix,
+      })
+      const optimisticStatus: OrderStatus =
+        action.kind === 'accept' ? 'accepted' : 'preparing'
+      queryClient.setQueriesData<RestaurantOrder[]>(
+        { queryKey: ordersPrefix },
+        (current) =>
+          current?.map((entry) =>
+            entry.id === action.orderId
+              ? { ...entry, order_status: optimisticStatus }
+              : entry,
+          ),
+      )
+      return { previousQueries }
+    },
     onSuccess: (updatedOrder, action) => {
-      queryClient.setQueryData<RestaurantOrder[]>(
-        ['restaurant', restaurantId, 'orders'],
+      const ordersPrefix = ['restaurant', userId, restaurantId, 'orders'] as const
+      queryClient.setQueriesData<RestaurantOrder[]>(
+        { queryKey: ordersPrefix },
         (current) => {
           if (!current) {
             return [updatedOrder]
@@ -187,10 +225,15 @@ export function RestaurantOrdersPage() {
         )
       }
     },
-    onError: (_error, action) => {
+    onError: (_error, action, context) => {
+      if (context?.previousQueries) {
+        for (const [queryKey, data] of context.previousQueries) {
+          queryClient.setQueryData(queryKey, data)
+        }
+      }
       if (action.kind === 'verify-pickup' || action.kind === 'reissue') {
         void queryClient.invalidateQueries({
-          queryKey: ['restaurant', restaurantId, 'orders'],
+          queryKey: ['restaurant', userId, restaurantId, 'orders'],
         })
       }
     },
@@ -374,6 +417,34 @@ export function RestaurantOrdersPage() {
               <PushNotificationSettings context="restaurant" />
             </div>
 
+            <div
+              className="mt-6 flex flex-wrap gap-2"
+              role="group"
+              aria-label="Filter restaurant orders by status"
+            >
+              {(
+                [
+                  { value: 'all', label: 'All orders' },
+                  { value: 'pending_acceptance', label: 'Pending' },
+                  { value: 'accepted', label: 'Accepted' },
+                  { value: 'preparing', label: 'Preparing' },
+                  { value: 'ready_for_pickup', label: 'Ready for pickup' },
+                ] as const
+              ).map((option) => (
+                <Button
+                  key={option.value}
+                  variant={statusFilter === option.value ? 'primary' : 'ghost'}
+                  className="px-4 py-2 text-xs sm:text-sm"
+                  onClick={() => {
+                    setStatusFilter(option.value)
+                    setVisibleLimit(50)
+                  }}
+                >
+                  {option.label}
+                </Button>
+              ))}
+            </div>
+
             {actionMessage ? (
               <p className="mt-5 text-sm text-sage" role="status">
                 {actionMessage}
@@ -449,6 +520,18 @@ export function RestaurantOrdersPage() {
                       )
                     })}
                   </ul>
+                  {ordersQuery.data.length >= visibleLimit ? (
+                    <div className="mt-4">
+                      <Button
+                        variant="ghost"
+                        className="w-full"
+                        disabled={ordersQuery.isFetching}
+                        onClick={() => setVisibleLimit((current) => current + 50)}
+                      >
+                        {ordersQuery.isFetching ? 'Loading more…' : 'Load more orders'}
+                      </Button>
+                    </div>
+                  ) : null}
                 </section>
 
                 {activeOrder ? (

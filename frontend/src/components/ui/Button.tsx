@@ -14,7 +14,7 @@ const variants: Record<ButtonVariant, string> = {
 
 export function buttonClassName(variant: ButtonVariant = 'primary', className?: string): string {
   return cn(
-    'inline-flex items-center justify-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold tracking-wide transition',
+    'inline-flex min-h-11 items-center justify-center gap-2 rounded-full px-5 py-2.5 text-sm font-semibold tracking-wide transition sm:min-h-10',
     'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2',
     'disabled:cursor-not-allowed disabled:opacity-50',
     variants[variant],

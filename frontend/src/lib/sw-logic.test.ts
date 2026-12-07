@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { isSameOriginUrl, parsePushPayload, sanitizeNotificationPath } from '@/lib/sw-logic'
+import {
+  PUBLIC_IMAGE_CACHE_NAME,
+  isPublicImageCacheCandidate,
+  isSameOriginUrl,
+  isSensitiveApiRequest,
+  parsePushPayload,
+  sanitizeNotificationPath,
+} from '@/lib/sw-logic'
 
 const ORIGIN = 'https://bitelane.app'
 
@@ -64,5 +71,91 @@ describe('parsePushPayload', () => {
       ORIGIN,
     )
     expect(unsafeUrl.url).toBe('/orders')
+  })
+})
+
+describe('Phase H service worker request classification', () => {
+  it('treats API, auth, payment, order, and non-GET/Authorization requests as NetworkOnly sensitive', () => {
+    expect(PUBLIC_IMAGE_CACHE_NAME).toBe('bitelane-public-images-v1')
+
+    for (const path of [
+      '/api/public/restaurants',
+      '/auth/me',
+      '/orders/mine',
+      '/orders/ord-1/pickup-code',
+      '/payments/webhook',
+      '/refunds/ref-1',
+      '/webhooks/razorpay',
+      '/push/status',
+      '/restaurants/mine',
+      '/restaurant-applications/mine',
+      '/admin/restaurant-applications',
+      '/rest/v1/profiles',
+      '/realtime/v1/websocket',
+    ]) {
+      expect(
+        isSensitiveApiRequest({
+          url: new URL(`${ORIGIN}${path}`),
+          method: 'GET',
+        }),
+      ).toBe(true)
+    }
+
+    expect(
+      isSensitiveApiRequest({
+        url: new URL(`${ORIGIN}/assets/dish.png`),
+        method: 'GET',
+        hasAuthorizationHeader: true,
+      }),
+    ).toBe(true)
+
+    expect(
+      isSensitiveApiRequest({
+        url: new URL(`${ORIGIN}/assets/dish.png`),
+        method: 'POST',
+      }),
+    ).toBe(true)
+  })
+
+  it('caches only unauthenticated GET public image requests', () => {
+    expect(
+      isPublicImageCacheCandidate({
+        url: new URL('https://cdn.bitelane.app/menus/dosa.webp'),
+        method: 'GET',
+        destination: 'image',
+      }),
+    ).toBe(true)
+
+    expect(
+      isPublicImageCacheCandidate({
+        url: new URL(`${ORIGIN}/images/campus-cafe.jpg`),
+        method: 'GET',
+      }),
+    ).toBe(true)
+
+    expect(
+      isPublicImageCacheCandidate({
+        url: new URL('https://cdn.bitelane.app/menus/dosa.webp'),
+        method: 'GET',
+        destination: 'image',
+        hasAuthorizationHeader: true,
+      }),
+    ).toBe(false)
+
+    expect(
+      isPublicImageCacheCandidate({
+        url: new URL(`${ORIGIN}/api/orders/receipt.png`),
+        method: 'GET',
+        destination: 'image',
+      }),
+    ).toBe(false)
+
+    expect(
+      isPublicImageCacheCandidate({
+        url: new URL('data:image/png;base64,AAAA'),
+        method: 'GET',
+        destination: 'image',
+      }),
+    ).toBe(false)
   })
 })

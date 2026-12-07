@@ -2,12 +2,13 @@ from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.headers import set_no_store_headers
 from app.auth.dependencies import (
     get_approved_restaurant_member,
     get_current_profile,
@@ -56,9 +57,11 @@ class RestaurantProfileUpdate(BaseModel):
 
 @router.get("/mine", response_model=list[RestaurantMembershipResponse])
 def list_my_restaurants(
+    response: Response,
     profile: Profile = Depends(get_current_profile),
     db: Session = Depends(get_db),
 ) -> list[RestaurantMembershipResponse]:
+    set_no_store_headers(response)
     statement = (
         select(Restaurant, RestaurantMember.role)
         .join(RestaurantMember, RestaurantMember.restaurant_id == Restaurant.id)
@@ -82,9 +85,11 @@ def list_my_restaurants(
 )
 def read_restaurant_profile(
     restaurant_id: UUID,
+    response: Response,
     _membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
 ) -> Restaurant:
+    set_no_store_headers(response)
     restaurant = db.get(Restaurant, restaurant_id)
     if restaurant is None:
         raise HTTPException(

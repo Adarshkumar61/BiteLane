@@ -47,6 +47,37 @@ export default defineConfig({
       '@': path.resolve(import.meta.dirname, 'src'),
     },
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/@supabase/')) {
+            return 'vendor-supabase'
+          }
+          if (
+            id.includes('node_modules/@tanstack/') ||
+            id.includes('node_modules/zustand/')
+          ) {
+            return 'vendor-query'
+          }
+          if (
+            id.includes('node_modules/react-hook-form/') ||
+            id.includes('node_modules/zod/')
+          ) {
+            return 'vendor-forms'
+          }
+          if (
+            id.includes('node_modules/react/') ||
+            id.includes('node_modules/react-dom/') ||
+            id.includes('node_modules/react-router')
+          ) {
+            return 'vendor-react'
+          }
+          return undefined
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
   },

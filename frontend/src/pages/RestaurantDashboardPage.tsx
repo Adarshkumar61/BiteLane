@@ -1,4 +1,5 @@
 import { Link } from 'react-router-dom'
+import { useAuth } from '@/auth/AuthContext'
 import { AppShell } from '@/components/layout/AppShell'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
@@ -7,9 +8,12 @@ import { useQuery } from '@tanstack/react-query'
 import { fetchMyRestaurants } from '@/lib/api'
 
 export function RestaurantDashboardPage() {
+  const { session } = useAuth()
+  const userId = session?.user.id ?? 'anonymous'
   const restaurantsQuery = useQuery({
-    queryKey: ['restaurants', 'mine'],
-    queryFn: fetchMyRestaurants,
+    queryKey: ['restaurants', userId, 'mine'],
+    queryFn: ({ signal }) => fetchMyRestaurants({ signal }),
+    enabled: Boolean(session?.user.id),
   })
 
   return (

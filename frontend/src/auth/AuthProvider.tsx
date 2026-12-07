@@ -29,6 +29,7 @@ function getConfiguredClient() {
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const authStateRevision = useRef(0)
+  const previousUserIdRef = useRef<string | null>(null)
   const [state, setState] = useState<AuthState>({
     session: null,
     loading: Boolean(supabase),
@@ -47,9 +48,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } = supabase.auth.onAuthStateChange((_event, session) => {
       if (active) {
         authStateRevision.current += 1
-        if (!session) {
+        const nextUserId = session?.user?.id ?? null
+        if (!nextUserId || (previousUserIdRef.current && previousUserIdRef.current !== nextUserId)) {
           queryClient.clear()
         }
+        previousUserIdRef.current = nextUserId
         setState({ session, loading: false, initializationError: null })
       }
     })
@@ -58,6 +61,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .getSession()
       .then(({ data, error }) => {
         if (active && authStateRevision.current === initialRevision) {
+          previousUserIdRef.current = error ? null : (data.session?.user?.id ?? null)
           setState({
             session: error ? null : data.session,
             loading: false,
@@ -67,6 +71,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
       .catch((error: unknown) => {
         if (active && authStateRevision.current === initialRevision) {
+          previousUserIdRef.current = null
           setState({
             session: null,
             loading: false,
@@ -117,6 +122,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           throw error
         }
         authStateRevision.current += 1
+        previousUserIdRef.current = null
         clearSavedOAuthReturnPath()
         queryClient.clear()
         setState({

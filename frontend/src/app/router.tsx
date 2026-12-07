@@ -1,103 +1,152 @@
+import { Suspense, lazy } from 'react'
 import { Route, Routes } from 'react-router-dom'
 import { ProtectedRoute } from '@/auth/ProtectedRoute'
-import { AccountPage } from '@/pages/AccountPage'
-import { AdminRestaurantApplicationsPage } from '@/pages/AdminRestaurantApplicationsPage'
-import { AuthCallbackPage } from '@/pages/AuthCallbackPage'
-import { CartPage } from '@/pages/CartPage'
-import { CompleteProfilePage } from '@/pages/CompleteProfilePage'
-import { CustomerOrdersPage } from '@/pages/CustomerOrdersPage'
+import { RouteSuspenseFallback } from '@/components/ui/Skeleton'
 import { LandingPage } from '@/pages/LandingPage'
-import { LoginPage } from '@/pages/LoginPage'
 import { NotFoundPage } from '@/pages/NotFoundPage'
-import { RestaurantApplicationPage } from '@/pages/RestaurantApplicationPage'
-import { RestaurantDashboardPage } from '@/pages/RestaurantDashboardPage'
-import { RestaurantManagementPage } from '@/pages/RestaurantManagementPage'
-import { RestaurantOrdersPage } from '@/pages/RestaurantOrdersPage'
-import { PublicRestaurantPage } from '@/pages/PublicRestaurantPage'
-import { SignupPage } from '@/pages/SignupPage'
+
+const AccountPage = lazy(() =>
+  import('@/pages/AccountPage').then((module) => ({ default: module.AccountPage })),
+)
+const AdminRestaurantApplicationsPage = lazy(() =>
+  import('@/pages/AdminRestaurantApplicationsPage').then((module) => ({
+    default: module.AdminRestaurantApplicationsPage,
+  })),
+)
+const AuthCallbackPage = lazy(() =>
+  import('@/pages/AuthCallbackPage').then((module) => ({
+    default: module.AuthCallbackPage,
+  })),
+)
+const CartPage = lazy(() =>
+  import('@/pages/CartPage').then((module) => ({ default: module.CartPage })),
+)
+const CompleteProfilePage = lazy(() =>
+  import('@/pages/CompleteProfilePage').then((module) => ({
+    default: module.CompleteProfilePage,
+  })),
+)
+const CustomerOrdersPage = lazy(() =>
+  import('@/pages/CustomerOrdersPage').then((module) => ({
+    default: module.CustomerOrdersPage,
+  })),
+)
+const LoginPage = lazy(() =>
+  import('@/pages/LoginPage').then((module) => ({ default: module.LoginPage })),
+)
+const PublicRestaurantPage = lazy(() =>
+  import('@/pages/PublicRestaurantPage').then((module) => ({
+    default: module.PublicRestaurantPage,
+  })),
+)
+const RestaurantApplicationPage = lazy(() =>
+  import('@/pages/RestaurantApplicationPage').then((module) => ({
+    default: module.RestaurantApplicationPage,
+  })),
+)
+const RestaurantDashboardPage = lazy(() =>
+  import('@/pages/RestaurantDashboardPage').then((module) => ({
+    default: module.RestaurantDashboardPage,
+  })),
+)
+const RestaurantManagementPage = lazy(() =>
+  import('@/pages/RestaurantManagementPage').then((module) => ({
+    default: module.RestaurantManagementPage,
+  })),
+)
+const RestaurantOrdersPage = lazy(() =>
+  import('@/pages/RestaurantOrdersPage').then((module) => ({
+    default: module.RestaurantOrdersPage,
+  })),
+)
+const SignupPage = lazy(() =>
+  import('@/pages/SignupPage').then((module) => ({ default: module.SignupPage })),
+)
 
 export function AppRouter() {
   return (
-    <Routes>
-      <Route path="/" element={<LandingPage />} />
-      <Route path="/r/:slug" element={<PublicRestaurantPage />} />
-      <Route path="/cart" element={<CartPage />} />
-      <Route
-        path="/orders"
-        element={
-          <ProtectedRoute allowedRole="customer" requireCompleteProfile>
-            <CustomerOrdersPage />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/orders/:orderId"
-        element={
-          <ProtectedRoute allowedRole="customer" requireCompleteProfile>
-            <CustomerOrdersPage />
-          </ProtectedRoute>
-        }
-      />
-      <Route path="/login" element={<LoginPage />} />
-      <Route path="/signup" element={<SignupPage />} />
-      <Route path="/auth/callback" element={<AuthCallbackPage />} />
-      <Route
-        path="/complete-profile"
-        element={
-          <ProtectedRoute requireCompleteProfile={false}>
-            <CompleteProfilePage />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/restaurants/apply"
-        element={
-          <ProtectedRoute allowedRole="customer" requireCompleteProfile>
-            <RestaurantApplicationPage />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/restaurants"
-        element={
-          <ProtectedRoute>
-            <RestaurantDashboardPage />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/restaurants/:restaurantId"
-        element={
-          <ProtectedRoute>
-            <RestaurantManagementPage />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/restaurants/:restaurantId/orders"
-        element={
-          <ProtectedRoute>
-            <RestaurantOrdersPage />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/admin/restaurant-applications"
-        element={
-          <ProtectedRoute allowedRole="admin">
-            <AdminRestaurantApplicationsPage />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/app"
-        element={
-          <ProtectedRoute requireCompleteProfile>
-            <AccountPage />
-          </ProtectedRoute>
-        }
-      />
-      <Route path="*" element={<NotFoundPage />} />
-    </Routes>
+    <Suspense fallback={<RouteSuspenseFallback />}>
+      <Routes>
+        <Route path="/" element={<LandingPage />} />
+        <Route path="/r/:slug" element={<PublicRestaurantPage />} />
+        <Route path="/cart" element={<CartPage />} />
+        <Route
+          path="/orders"
+          element={
+            <ProtectedRoute allowedRole="customer" requireCompleteProfile>
+              <CustomerOrdersPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/orders/:orderId"
+          element={
+            <ProtectedRoute allowedRole="customer" requireCompleteProfile>
+              <CustomerOrdersPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route path="/login" element={<LoginPage />} />
+        <Route path="/signup" element={<SignupPage />} />
+        <Route path="/auth/callback" element={<AuthCallbackPage />} />
+        <Route
+          path="/complete-profile"
+          element={
+            <ProtectedRoute requireCompleteProfile={false}>
+              <CompleteProfilePage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/restaurants/apply"
+          element={
+            <ProtectedRoute allowedRole="customer" requireCompleteProfile>
+              <RestaurantApplicationPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/restaurants"
+          element={
+            <ProtectedRoute>
+              <RestaurantDashboardPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/restaurants/:restaurantId"
+          element={
+            <ProtectedRoute>
+              <RestaurantManagementPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/restaurants/:restaurantId/orders"
+          element={
+            <ProtectedRoute>
+              <RestaurantOrdersPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/admin/restaurant-applications"
+          element={
+            <ProtectedRoute allowedRole="admin">
+              <AdminRestaurantApplicationsPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/app"
+          element={
+            <ProtectedRoute requireCompleteProfile>
+              <AccountPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route path="*" element={<NotFoundPage />} />
+      </Routes>
+    </Suspense>
   )
 }

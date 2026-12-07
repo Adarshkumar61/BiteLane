@@ -58,8 +58,10 @@ function formatLocationType(type: CustomerOrder['order_location_type']): string 
 export function CustomerOrdersPage() {
   const { orderId: routeOrderId } = useParams()
   const { session } = useAuth()
+  const userId = session?.user.id ?? 'anonymous'
   const queryClient = useQueryClient()
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null)
+  const [visibleLimit, setVisibleLimit] = useState(25)
   const [pickupCodeError, setPickupCodeError] = useState<string | null>(null)
   const [refreshingOrderId, setRefreshingOrderId] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -67,8 +69,8 @@ export function CustomerOrdersPage() {
   const refreshSequenceRef = useRef(0)
 
   const ordersQuery = useQuery({
-    queryKey: ['customer-orders', 'mine'],
-    queryFn: ({ signal }) => fetchMyOrders({ signal }),
+    queryKey: ['customer-orders', userId, 'mine', visibleLimit],
+    queryFn: ({ signal }) => fetchMyOrders({ limit: visibleLimit, signal }),
     staleTime: 0,
     gcTime: 60_000,
   })
@@ -82,19 +84,19 @@ export function CustomerOrdersPage() {
   const handleRealtimeEvent = useCallback(
     (payload?: OrderRealtimeEventPayload) => {
       void queryClient.invalidateQueries({
-        queryKey: ['customer-orders', 'mine'],
+        queryKey: ['customer-orders', userId, 'mine'],
       })
       const targetId = payload?.order_id ?? effectiveOrderId
       if (targetId) {
         void queryClient.invalidateQueries({
-          queryKey: ['customer-order', 'detail', targetId],
+          queryKey: ['customer-order', userId, 'detail', targetId],
         })
         void queryClient.invalidateQueries({
-          queryKey: ['customer-order-pickup-code', targetId],
+          queryKey: ['customer-order-pickup-code', userId, targetId],
         })
       }
     },
-    [queryClient, effectiveOrderId],
+    [queryClient, effectiveOrderId, userId],
   )
 
   const realtimeState = useOrderRealtime({
@@ -121,7 +123,7 @@ export function CustomerOrdersPage() {
   }, [effectiveOrderId])
 
   const orderDetailQuery = useQuery({
-    queryKey: ['customer-order', 'detail', effectiveOrderId],
+    queryKey: ['customer-order', userId, 'detail', effectiveOrderId],
     queryFn: ({ signal }) => fetchOrder(effectiveOrderId ?? '', { signal }),
     enabled: Boolean(effectiveOrderId),
     staleTime: 0,
@@ -135,7 +137,7 @@ export function CustomerOrdersPage() {
     null
 
   const pickupCodeQuery = useQuery({
-    queryKey: ['customer-order-pickup-code', activeOrder?.id],
+    queryKey: ['customer-order-pickup-code', userId, activeOrder?.id],
     queryFn: ({ signal }) =>
       fetchMyOrderPickupCode(activeOrder?.id ?? '', { signal }),
     enabled: Boolean(
@@ -205,14 +207,14 @@ export function CustomerOrdersPage() {
         return
       }
       queryClient.setQueryData(
-        ['customer-order-pickup-code', targetOrderId],
+        ['customer-order-pickup-code', userId, targetOrderId],
         codeData,
       )
       await queryClient.invalidateQueries({
-        queryKey: ['customer-order', 'detail', targetOrderId],
+        queryKey: ['customer-order', userId, 'detail', targetOrderId],
       })
       await queryClient.invalidateQueries({
-        queryKey: ['customer-orders', 'mine'],
+        queryKey: ['customer-orders', userId, 'mine'],
       })
     } catch (caught: unknown) {
       if (
@@ -344,6 +346,18 @@ export function CustomerOrdersPage() {
                   )
                 })}
               </ul>
+              {ordersQuery.data.length >= visibleLimit ? (
+                <div className="mt-4">
+                  <Button
+                    variant="ghost"
+                    className="w-full"
+                    disabled={ordersQuery.isFetching}
+                    onClick={() => setVisibleLimit((current) => current + 25)}
+                  >
+                    {ordersQuery.isFetching ? 'Loading more…' : 'Load more orders'}
+                  </Button>
+                </div>
+              ) : null}
             </section>
 
             {activeOrder ? (

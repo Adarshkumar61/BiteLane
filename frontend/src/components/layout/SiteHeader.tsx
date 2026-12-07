@@ -38,40 +38,40 @@ export function SiteHeader() {
           ))}
         </nav>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           <Link
             to="/cart"
             className={buttonClassName(
               'ghost',
-              'relative h-9 w-9 px-0 py-0 sm:w-auto sm:pr-4 sm:pl-3',
+              'relative min-h-11 min-w-11 px-2.5 py-0 sm:w-auto sm:pr-4 sm:pl-3',
             )}
             aria-label={`Cart, ${cartItemCount} items`}
           >
             <ShoppingCart size={18} aria-hidden />
             <span className="hidden sm:inline">Cart</span>
-            <span className="absolute -top-1 -right-1 min-w-4 rounded-full bg-chili px-1 text-center text-[10px] leading-4 text-white">
+            <span className="absolute -top-1 -right-1 min-w-5 rounded-full bg-chili px-1 text-center text-[11px] leading-5 text-white">
               {cartItemCount}
             </span>
           </Link>
           {!loading ? (
             session ? (
               <>
-                <Link to="/orders" className={buttonClassName('ghost', 'px-4 py-2')}>
+                <Link to="/orders" className={buttonClassName('ghost', 'min-h-11 px-3 py-2 text-xs sm:px-4 sm:text-sm')}>
                   Orders
                 </Link>
-                <Link to="/app" className={buttonClassName('ghost', 'px-4 py-2')}>
+                <Link to="/app" className={buttonClassName('ghost', 'min-h-11 px-3 py-2 text-xs sm:px-4 sm:text-sm')}>
                   Account
                 </Link>
               </>
             ) : (
-              <Link to="/login" className={buttonClassName('primary', 'px-4 py-2')}>
+              <Link to="/login" className={buttonClassName('primary', 'min-h-11 px-3.5 py-2 text-xs sm:px-4 sm:text-sm')}>
                 Sign in
               </Link>
             )
           ) : null}
           <button
             type="button"
-            className="rounded-full p-2 text-ink md:hidden"
+            className="inline-flex h-11 w-11 items-center justify-center rounded-full text-ink md:hidden"
             aria-expanded={mobileNavOpen}
             aria-controls="mobile-nav"
             onClick={() => setMobileNavOpen(!mobileNavOpen)}
@@ -84,12 +84,12 @@ export function SiteHeader() {
 
       {mobileNavOpen ? (
         <nav id="mobile-nav" className="border-t border-line bg-paper px-5 py-4 md:hidden" aria-label="Mobile">
-          <div className="flex flex-col gap-3 text-base">
+          <div className="flex flex-col gap-1 text-base">
             {links.map((link) => (
               <a
                 key={link.href}
                 href={`/${link.href}`}
-                className="py-1 text-ink"
+                className="inline-flex min-h-11 items-center text-ink"
                 onClick={() => setMobileNavOpen(false)}
               >
                 {link.label}

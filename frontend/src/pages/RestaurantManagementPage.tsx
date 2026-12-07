@@ -1,9 +1,14 @@
-import { useState, type FormEvent, type ReactNode } from 'react'
+import { useState, type FormEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useOptionalAuth } from '@/auth/AuthContext'
 import { AppShell } from '@/components/layout/AppShell'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
+import {
+  AccountProfileSkeleton,
+  ManagementSkeleton,
+} from '@/components/ui/Skeleton'
 import {
   createRestaurantCategory,
   createRestaurantMenuItem,
@@ -527,32 +532,30 @@ function MenuItemManager({
   )
 }
 
-function SectionMessage({ children }: { children: ReactNode }) {
-  return <p className="mt-6 text-ink-muted" role="status">{children}</p>
-}
-
 export function RestaurantManagementPage() {
   const { restaurantId = '' } = useParams()
+  const auth = useOptionalAuth()
+  const userId = auth?.session?.user.id ?? 'anonymous'
   const queryClient = useQueryClient()
   const membershipsQuery = useQuery({
-    queryKey: ['restaurants', 'mine'],
-    queryFn: fetchMyRestaurants,
+    queryKey: ['restaurants', userId, 'mine'],
+    queryFn: ({ signal }) => fetchMyRestaurants({ signal }),
   })
   const membership = membershipsQuery.data?.find((item) => item.id === restaurantId)
   const approved = membership?.status === 'approved'
   const restaurantQuery = useQuery({
-    queryKey: ['restaurant', restaurantId],
-    queryFn: () => fetchRestaurant(restaurantId),
+    queryKey: ['restaurant', userId, restaurantId],
+    queryFn: ({ signal }) => fetchRestaurant(restaurantId, { signal }),
     enabled: Boolean(approved),
   })
   const categoriesQuery = useQuery({
-    queryKey: ['restaurant', restaurantId, 'categories'],
-    queryFn: () => fetchRestaurantCategories(restaurantId),
+    queryKey: ['restaurant', userId, restaurantId, 'categories'],
+    queryFn: ({ signal }) => fetchRestaurantCategories(restaurantId, { signal }),
     enabled: Boolean(approved),
   })
   const itemsQuery = useQuery({
-    queryKey: ['restaurant', restaurantId, 'items'],
-    queryFn: () => fetchRestaurantMenuItems(restaurantId),
+    queryKey: ['restaurant', userId, restaurantId, 'items'],
+    queryFn: ({ signal }) => fetchRestaurantMenuItems(restaurantId, { signal }),
     enabled: Boolean(approved),
   })
   const [success, setSuccess] = useState<string | null>(null)
@@ -589,15 +592,72 @@ export function RestaurantManagementPage() {
           )
       }
     },
-    onSuccess: async () => {
+    onMutate: async (operation) => {
+      if (operation.kind !== 'availability') {
+        return undefined
+      }
+      const itemsKey = ['restaurant', userId, restaurantId, 'items'] as const
+      await queryClient.cancelQueries({ queryKey: itemsKey })
+      const previousItems = queryClient.getQueryData<RestaurantMenuItem[]>(itemsKey)
+      queryClient.setQueryData<RestaurantMenuItem[]>(itemsKey, (current) =>
+        current?.map((entry) =>
+          entry.id === operation.itemId
+            ? { ...entry, is_available: operation.isAvailable }
+            : entry,
+        ),
+      )
+      return { previousItems }
+    },
+    onError: (_error, operation, context) => {
+      if (operation.kind === 'availability' && context?.previousItems !== undefined) {
+        queryClient.setQueryData(
+          ['restaurant', userId, restaurantId, 'items'],
+          context.previousItems,
+        )
+      }
+    },
+    onSuccess: async (result, operation) => {
+      if (operation.kind === 'availability') {
+        const updatedItem = result as RestaurantMenuItem
+        queryClient.setQueryData<RestaurantMenuItem[]>(
+          ['restaurant', userId, restaurantId, 'items'],
+          (current) =>
+            current?.map((entry) =>
+              entry.id === updatedItem.id ? updatedItem : entry,
+            ) ?? [updatedItem],
+        )
+        void queryClient.invalidateQueries({ queryKey: ['public-restaurant'] })
+        return
+      }
+
+      if (operation.kind === 'profile') {
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['restaurant', userId, restaurantId] }),
+          queryClient.invalidateQueries({ queryKey: ['restaurants', userId, 'mine'] }),
+          queryClient.invalidateQueries({ queryKey: ['public-restaurants'] }),
+        ])
+        return
+      }
+
+      if (
+        operation.kind === 'category-create' ||
+        operation.kind === 'category-update' ||
+        operation.kind === 'category-delete'
+      ) {
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: ['restaurant', userId, restaurantId, 'categories'],
+          }),
+          queryClient.invalidateQueries({ queryKey: ['public-restaurant'] }),
+        ])
+        return
+      }
+
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['restaurant', restaurantId] }),
         queryClient.invalidateQueries({
-          queryKey: ['restaurant', restaurantId, 'categories'],
+          queryKey: ['restaurant', userId, restaurantId, 'items'],
         }),
-        queryClient.invalidateQueries({
-          queryKey: ['restaurant', restaurantId, 'items'],
-        }),
+        queryClient.invalidateQueries({ queryKey: ['public-restaurant'] }),
       ])
     },
   })
@@ -607,6 +667,9 @@ export function RestaurantManagementPage() {
     message: string,
     onSuccess?: () => void,
   ) {
+    if (mutation.isPending) {
+      return
+    }
     setSuccess(null)
     mutation.mutate(operation, {
       onSuccess: () => {
@@ -623,7 +686,7 @@ export function RestaurantManagementPage() {
           Back to your restaurants
         </Link>
         {membershipsQuery.isPending ? (
-          <SectionMessage>Checking restaurant access…</SectionMessage>
+          <ManagementSkeleton label="Checking restaurant access…" />
         ) : membershipsQuery.isError ? (
           <p className="mt-6 text-sm text-red-700" role="alert">
             {membershipsQuery.error.message}
@@ -640,7 +703,7 @@ export function RestaurantManagementPage() {
             </p>
           </section>
         ) : restaurantQuery.isPending ? (
-          <SectionMessage>Loading restaurant profile…</SectionMessage>
+          <AccountProfileSkeleton label="Loading restaurant profile…" />
         ) : restaurantQuery.isError ? (
           <p className="mt-6 text-sm text-red-700" role="alert">
             {restaurantQuery.error.message}
@@ -697,7 +760,7 @@ export function RestaurantManagementPage() {
               </section>
             )}
             {categoriesQuery.isPending || itemsQuery.isPending ? (
-              <SectionMessage>Loading menu…</SectionMessage>
+              <ManagementSkeleton label="Loading menu…" />
             ) : categoriesQuery.data && itemsQuery.data ? (
               <>
                 <CategoryManager

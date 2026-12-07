@@ -3,12 +3,13 @@ from datetime import datetime
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.headers import set_no_store_headers
 from app.auth.dependencies import get_current_profile, get_customer_profile
 from app.db.session import get_db
 from app.models import Profile, Restaurant, RestaurantMember, RestaurantMemberRole, RestaurantStatus
@@ -113,9 +114,11 @@ def create_restaurant_application(
     response_model=list[RestaurantApplicationResponse],
 )
 def list_my_restaurant_applications(
+    response: Response,
     profile: Profile = Depends(get_current_profile),
     db: Session = Depends(get_db),
 ) -> list[RestaurantApplicationResponse]:
+    set_no_store_headers(response)
     statement = (
         select(Restaurant)
         .join(RestaurantMember, RestaurantMember.restaurant_id == Restaurant.id)

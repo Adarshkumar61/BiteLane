@@ -118,13 +118,14 @@ async function authenticatedRequest<T>(
   return (await response.json()) as T
 }
 
-async function publicRequest<T>(path: string): Promise<T> {
+async function publicRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!env.apiBaseUrl) {
     throw new Error('VITE_API_BASE_URL is not configured.')
   }
 
   const response = await fetch(
     `${env.apiBaseUrl.replace(/\/$/, '')}${path}`,
+    init,
   )
   if (!response.ok) {
     throw new ApiError(response.status, await readErrorMessage(response))
@@ -132,8 +133,8 @@ async function publicRequest<T>(path: string): Promise<T> {
   return (await response.json()) as T
 }
 
-export function fetchCurrentProfile(): Promise<Profile> {
-  return authenticatedRequest<Profile>('/auth/me')
+export function fetchCurrentProfile(options?: { signal?: AbortSignal }): Promise<Profile> {
+  return authenticatedRequest<Profile>('/auth/me', { signal: options?.signal })
 }
 
 export function updateCurrentProfile(
@@ -145,13 +146,35 @@ export function updateCurrentProfile(
   })
 }
 
-export function fetchPublicRestaurants(): Promise<PublicRestaurant[]> {
-  return publicRequest<PublicRestaurant[]>('/public/restaurants')
+export function fetchPublicRestaurants(options?: {
+  limit?: number
+  offset?: number
+  signal?: AbortSignal
+}): Promise<PublicRestaurant[]> {
+  const params = new URLSearchParams()
+  if (options?.limit !== undefined) {
+    params.set('limit', String(options.limit))
+  }
+  if (options?.offset !== undefined) {
+    params.set('offset', String(options.offset))
+  }
+  const query = params.toString()
+  return publicRequest<PublicRestaurant[]>(
+    query ? `/public/restaurants?${query}` : '/public/restaurants',
+    { signal: options?.signal },
+  )
 }
 
-export function fetchPublicRestaurant(slug: string): Promise<PublicRestaurantMenu> {
+export function fetchPublicRestaurant(
+  slug: string,
+  options?: { signal?: AbortSignal; cache?: RequestCache },
+): Promise<PublicRestaurantMenu> {
   return publicRequest<PublicRestaurantMenu>(
     `/public/restaurants/${encodeURIComponent(slug)}`,
+    {
+      signal: options?.signal,
+      ...(options?.cache ? { cache: options.cache } : {}),
+    },
   )
 }
 
@@ -219,9 +242,11 @@ export function startPaymentAttempt(
 export function fetchPaymentAttempt(
   orderId: string,
   paymentId: string,
+  options?: { signal?: AbortSignal },
 ): Promise<PaymentAttempt> {
   return authenticatedRequest<PaymentAttempt>(
     `/orders/${encodeURIComponent(orderId)}/payments/${encodeURIComponent(paymentId)}`,
+    { signal: options?.signal },
   )
 }
 
@@ -245,13 +270,31 @@ export function createRestaurantApplication(
   })
 }
 
-export function fetchMyRestaurantApplications(): Promise<RestaurantApplication[]> {
-  return authenticatedRequest<RestaurantApplication[]>('/restaurant-applications/mine')
+export function fetchMyRestaurantApplications(options?: {
+  signal?: AbortSignal
+}): Promise<RestaurantApplication[]> {
+  return authenticatedRequest<RestaurantApplication[]>('/restaurant-applications/mine', {
+    signal: options?.signal,
+  })
 }
 
-export function fetchAdminRestaurantApplications(): Promise<RestaurantApplication[]> {
+export function fetchAdminRestaurantApplications(options?: {
+  status?: 'pending' | 'approved' | 'rejected'
+  limit?: number
+  offset?: number
+  signal?: AbortSignal
+}): Promise<RestaurantApplication[]> {
+  const params = new URLSearchParams()
+  params.set('status', options?.status ?? 'pending')
+  if (options?.limit !== undefined) {
+    params.set('limit', String(options.limit))
+  }
+  if (options?.offset !== undefined) {
+    params.set('offset', String(options.offset))
+  }
   return authenticatedRequest<RestaurantApplication[]>(
-    '/admin/restaurant-applications?status=pending',
+    `/admin/restaurant-applications?${params.toString()}`,
+    { signal: options?.signal },
   )
 }
 
@@ -265,15 +308,21 @@ export function decideRestaurantApplication(
   )
 }
 
-export function fetchMyRestaurants(): Promise<RestaurantMembership[]> {
-  return authenticatedRequest<RestaurantMembership[]>('/restaurants/mine')
+export function fetchMyRestaurants(options?: {
+  signal?: AbortSignal
+}): Promise<RestaurantMembership[]> {
+  return authenticatedRequest<RestaurantMembership[]>('/restaurants/mine', {
+    signal: options?.signal,
+  })
 }
 
 export function fetchRestaurant(
   restaurantId: string,
+  options?: { signal?: AbortSignal },
 ): Promise<RestaurantProfile> {
   return authenticatedRequest<RestaurantProfile>(
     `/restaurants/${encodeURIComponent(restaurantId)}`,
+    { signal: options?.signal },
   )
 }
 
@@ -289,9 +338,11 @@ export function updateRestaurant(
 
 export function fetchRestaurantCategories(
   restaurantId: string,
+  options?: { signal?: AbortSignal },
 ): Promise<MenuCategory[]> {
   return authenticatedRequest<MenuCategory[]>(
     `/restaurants/${encodeURIComponent(restaurantId)}/menu/categories`,
+    { signal: options?.signal },
   )
 }
 
@@ -328,9 +379,11 @@ export function deleteRestaurantCategory(
 
 export function fetchRestaurantMenuItems(
   restaurantId: string,
+  options?: { signal?: AbortSignal },
 ): Promise<RestaurantMenuItem[]> {
   return authenticatedRequest<RestaurantMenuItem[]>(
     `/restaurants/${encodeURIComponent(restaurantId)}/menu/items`,
+    { signal: options?.signal },
   )
 }
 

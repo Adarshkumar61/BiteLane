@@ -1,10 +1,11 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.headers import set_no_store_headers
 from app.api.restaurant_applications import RestaurantApplicationResponse
 from app.auth.dependencies import get_admin_profile
 from app.db.session import get_db
@@ -15,17 +16,23 @@ router = APIRouter(prefix="/admin/restaurant-applications", tags=["admin"])
 
 @router.get("", response_model=list[RestaurantApplicationResponse])
 def list_restaurant_applications(
+    response: Response,
     application_status: RestaurantStatus = Query(
         default=RestaurantStatus.PENDING,
         alias="status",
     ),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     _admin: Profile = Depends(get_admin_profile),
     db: Session = Depends(get_db),
 ) -> list[RestaurantApplicationResponse]:
+    set_no_store_headers(response)
     statement = (
         select(Restaurant)
         .where(Restaurant.status == application_status.value)
         .order_by(Restaurant.created_at.asc(), Restaurant.id)
+        .offset(offset)
+        .limit(limit)
     )
     return [
         RestaurantApplicationResponse.model_validate(restaurant)

@@ -2,11 +2,12 @@ from decimal import Decimal
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.api.headers import set_public_cache_headers
 from app.db.session import get_db
 from app.models import MenuCategory, MenuItem, Restaurant, RestaurantStatus
 
@@ -43,8 +44,12 @@ class PublicRestaurantDetail(BaseModel):
 
 @router.get("", response_model=list[PublicRestaurantSummary])
 def list_public_restaurants(
+    response: Response,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> list[PublicRestaurantSummary]:
+    set_public_cache_headers(response, max_age_seconds=30, stale_while_revalidate_seconds=180)
     statement = (
         select(
             Restaurant.name,
@@ -59,6 +64,8 @@ def list_public_restaurants(
             Restaurant.name,
             Restaurant.slug,
         )
+        .offset(offset)
+        .limit(limit)
     )
     return [
         PublicRestaurantSummary(
@@ -75,8 +82,10 @@ def list_public_restaurants(
 @router.get("/{slug}", response_model=PublicRestaurantDetail)
 def read_public_restaurant(
     slug: str,
+    response: Response,
     db: Session = Depends(get_db),
 ) -> PublicRestaurantDetail:
+    set_public_cache_headers(response, max_age_seconds=30, stale_while_revalidate_seconds=180)
     restaurant = db.scalar(
         select(Restaurant).where(
             Restaurant.slug == slug,

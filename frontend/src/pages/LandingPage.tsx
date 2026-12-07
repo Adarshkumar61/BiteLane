@@ -9,9 +9,14 @@ import {
 import { useEffect } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
+import {
+  PUBLIC_DISCOVERY_GC_TIME_MS,
+  PUBLIC_DISCOVERY_STALE_TIME_MS,
+} from '@/app/query-client'
 import { AppShell } from '@/components/layout/AppShell'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
+import { RestaurantCardGridSkeleton } from '@/components/ui/Skeleton'
 import { fetchPublicRestaurants } from '@/lib/api'
 
 const steps = [
@@ -51,10 +56,9 @@ export function LandingPage() {
   const location = useLocation()
   const restaurantsQuery = useQuery({
     queryKey: ['public-restaurants'],
-    queryFn: fetchPublicRestaurants,
-    retry: false,
-    refetchOnWindowFocus: false,
-    staleTime: 60_000,
+    queryFn: ({ signal }) => fetchPublicRestaurants({ signal }),
+    staleTime: PUBLIC_DISCOVERY_STALE_TIME_MS,
+    gcTime: PUBLIC_DISCOVERY_GC_TIME_MS,
   })
 
   useEffect(() => {
@@ -123,9 +127,7 @@ export function LandingPage() {
           </div>
 
           {restaurantsQuery.isPending ? (
-            <p className="mt-8 text-ink-muted" role="status">
-              Loading restaurants…
-            </p>
+            <RestaurantCardGridSkeleton label="Loading restaurants…" />
           ) : restaurantsQuery.isError ? (
             <div className="mt-8 rounded-2xl border border-line bg-card p-6">
               <p className="text-sm text-red-700" role="alert">
@@ -150,9 +152,31 @@ export function LandingPage() {
                   className="flex flex-col rounded-2xl border border-line bg-card p-6"
                   key={restaurant.slug}
                 >
-                  <h3 className="font-display text-xl font-semibold">{restaurant.name}</h3>
+                  <div className="flex items-start gap-4">
+                    {restaurant.logo_url ? (
+                      <img
+                        src={restaurant.logo_url}
+                        alt=""
+                        width={56}
+                        height={56}
+                        loading="lazy"
+                        decoding="async"
+                        className="h-14 w-14 shrink-0 rounded-2xl border border-line bg-paper object-cover"
+                      />
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-line bg-paper text-chili"
+                      >
+                        <UtensilsCrossed size={20} />
+                      </span>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <h3 className="font-display text-xl font-semibold">{restaurant.name}</h3>
+                    </div>
+                  </div>
                   {restaurant.description ? (
-                    <p className="mt-2 flex-1 text-sm leading-relaxed text-ink-muted">
+                    <p className="mt-3 flex-1 text-sm leading-relaxed text-ink-muted">
                       {restaurant.description}
                     </p>
                   ) : <div className="flex-1" />}

@@ -6,6 +6,7 @@ import { useAuth } from '@/auth/AuthContext'
 import { AppShell } from '@/components/layout/AppShell'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
+import { CartSkeleton } from '@/components/ui/Skeleton'
 import {
   ApiError,
   createOrder,
@@ -85,12 +86,14 @@ export function CartPage() {
   const checkoutStarting = useRef(false)
 
   const menuQuery = useQuery({
-    queryKey: ['public-restaurant', restaurantSlug],
-    queryFn: () => fetchPublicRestaurant(restaurantSlug ?? ''),
+    queryKey: ['public-restaurant', 'checkout', restaurantSlug],
+    queryFn: ({ signal }) =>
+      fetchPublicRestaurant(restaurantSlug ?? '', { signal, cache: 'no-store' }),
     enabled: Boolean(restaurantSlug && items.length > 0),
     retry: false,
     refetchOnWindowFocus: false,
     staleTime: 0,
+    gcTime: 30_000,
   })
 
   const paymentAttemptQuery = useQuery({
@@ -100,8 +103,8 @@ export function CartPage() {
       checkout.orderId,
       checkout.paymentId,
     ],
-    queryFn: () =>
-      fetchPaymentAttempt(checkout.orderId ?? '', checkout.paymentId ?? ''),
+    queryFn: ({ signal }) =>
+      fetchPaymentAttempt(checkout.orderId ?? '', checkout.paymentId ?? '', { signal }),
     enabled: Boolean(session && checkout.orderId && checkout.paymentId),
     retry: false,
     refetchOnWindowFocus: false,
@@ -109,7 +112,7 @@ export function CartPage() {
 
   const savedOrderQuery = useQuery({
     queryKey: ['customer-order', session?.user.id, checkout.orderId],
-    queryFn: () => fetchOrder(checkout.orderId ?? ''),
+    queryFn: ({ signal }) => fetchOrder(checkout.orderId ?? '', { signal }),
     enabled: Boolean(session && checkout.orderId && !checkout.customerLocation),
     retry: false,
     refetchOnWindowFocus: false,
@@ -117,7 +120,7 @@ export function CartPage() {
 
   const profileQuery = useQuery({
     queryKey: ['current-profile', session?.user.id],
-    queryFn: fetchCurrentProfile,
+    queryFn: ({ signal }) => fetchCurrentProfile({ signal }),
     enabled: Boolean(session),
     retry: false,
     refetchOnWindowFocus: false,
@@ -571,9 +574,7 @@ export function CartPage() {
                 Cart items
               </h2>
               {menuQuery.isPending ? (
-                <p className="mb-4 text-sm text-ink-muted" role="status">
-                  Loading current menu prices…
-                </p>
+                <CartSkeleton label="Loading current menu prices…" />
               ) : null}
               {menuQuery.isFetching && !menuQuery.isPending ? (
                 <p className="mb-4 text-sm text-ink-muted" role="status">
@@ -642,7 +643,7 @@ export function CartPage() {
                       <Button
                         aria-label={`Decrease quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
                         variant="ghost"
-                        className="h-9 w-9 px-0 py-0"
+                        className="h-11 w-11 px-0 py-0"
                         disabled={checkoutBusy || cartLocked || cartItem.quantity <= 1}
                         onClick={() => {
                           if (!checkoutBusy && !cartLocked) {
@@ -661,7 +662,7 @@ export function CartPage() {
                       <Button
                         aria-label={`Increase quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
                         variant="ghost"
-                        className="h-9 w-9 px-0 py-0"
+                        className="h-11 w-11 px-0 py-0"
                         disabled={checkoutBusy || cartLocked || cartItem.quantity >= 99}
                         onClick={() => {
                           if (!checkoutBusy && !cartLocked) {

@@ -1,13 +1,23 @@
 /// <reference lib="webworker" />
 
+import { CacheableResponsePlugin } from 'workbox-cacheable-response'
 import { clientsClaim } from 'workbox-core'
+import { ExpirationPlugin } from 'workbox-expiration'
 import {
   cleanupOutdatedCaches,
   createHandlerBoundToURL,
   precacheAndRoute,
 } from 'workbox-precaching'
 import { NavigationRoute, registerRoute } from 'workbox-routing'
-import { isSameOriginUrl, parsePushPayload, sanitizeNotificationPath } from './lib/sw-logic'
+import { NetworkOnly, StaleWhileRevalidate } from 'workbox-strategies'
+import {
+  PUBLIC_IMAGE_CACHE_NAME,
+  isPublicImageCacheCandidate,
+  isSameOriginUrl,
+  isSensitiveApiRequest,
+  parsePushPayload,
+  sanitizeNotificationPath,
+} from './lib/sw-logic'
 
 declare let self: ServiceWorkerGlobalScope & {
   __WB_MANIFEST: Array<{ url: string; revision: string | null }>
@@ -20,6 +30,41 @@ precacheAndRoute(self.__WB_MANIFEST)
 registerRoute(
   new NavigationRoute(createHandlerBoundToURL('/index.html'), {
     denylist: [/^\/api\//],
+  }),
+)
+
+// Strictly bypass Cache Storage for all API, auth, payment, order, and non-GET requests.
+registerRoute(
+  ({ request, url }) =>
+    isSensitiveApiRequest({
+      url,
+      method: request.method,
+      hasAuthorizationHeader: request.headers.has('authorization'),
+    }),
+  new NetworkOnly(),
+)
+
+// Cache public unauthenticated images only (logo_url / menu image_url) with bounded expiry.
+registerRoute(
+  ({ request, url }) =>
+    isPublicImageCacheCandidate({
+      url,
+      method: request.method,
+      destination: request.destination,
+      hasAuthorizationHeader: request.headers.has('authorization'),
+    }),
+  new StaleWhileRevalidate({
+    cacheName: PUBLIC_IMAGE_CACHE_NAME,
+    plugins: [
+      new CacheableResponsePlugin({
+        statuses: [0, 200],
+      }),
+      new ExpirationPlugin({
+        maxEntries: 60,
+        maxAgeSeconds: 7 * 24 * 60 * 60,
+        purgeOnQuotaError: true,
+      }),
+    ],
   }),
 )
 
