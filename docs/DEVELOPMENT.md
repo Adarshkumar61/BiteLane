@@ -423,7 +423,7 @@ WHERE schemaname = 'realtime' AND tablename = 'messages'
 ORDER BY policyname;
 ```
 
-   Migration `0011` fails closed unless a non-owner migrator (`postgres`) passes strict semantic validation verifying target table, command, role (`authenticated`), no unexpected/write policies, Broadcast-only `extension`, topic binding, approved restaurant membership, and `(to_jsonb(p) ->> 'disabled_at') IS NULL`.
+   Migration `0011` inspects `realtime.messages` before modifying any policies or creating tables: it rejects unexpected or write policies for **both** owner and non-owner roles without deleting unrelated policies, and requires a non-owner migrator (`postgres`) to pass strict semantic validation verifying target table, command, role (`authenticated`), Broadcast-only `extension`, topic binding, approved restaurant membership, and `(to_jsonb(p) ->> 'disabled_at') IS NULL`.
 
 4. **Run Alembic upgrade (`0007` -> `0012`) as the migration role (`postgres` / table owner of `public.*`)**:
 

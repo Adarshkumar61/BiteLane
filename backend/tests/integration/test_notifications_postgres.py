@@ -1361,6 +1361,127 @@ def test_migration_0011_postgres_missing_realtime_helpers_and_pre_0012_disabled_
         engine.dispose()
 
 
+def test_migration_0011_postgres_owner_rejects_unexpected_policies_before_destructive_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify owner-path upgrade rejects unexpected policies (SELECT/INSERT/UPDATE/DELETE/ALL) without touching unrelated or stale policies."""
+    raw_url = os.getenv("BITELANE_TEST_DATABASE_URL")
+    if not raw_url:
+        pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
+
+    engine = create_engine(_validated_database_url(raw_url), pool_pre_ping=True)
+    suffix = uuid4().hex[:10]
+    pub_schema = f"mig11_own_pub_{suffix}"
+    rt_schema = f"mig11_own_rt_{suffix}"
+    auth_schema = f"mig11_own_auth_{suffix}"
+    owner_role = f"mig11_own_owner_{suffix}"
+    auth_role = f"mig11_own_client_{suffix}"
+
+    policy_variants = [
+        ("unexpected_permissive_select", f'CREATE POLICY unexpected_permissive_select ON "{rt_schema}".messages AS PERMISSIVE FOR SELECT TO "{auth_role}" USING (true)'),
+        ("unexpected_client_insert", f'CREATE POLICY unexpected_client_insert ON "{rt_schema}".messages FOR INSERT TO "{auth_role}" WITH CHECK (true)'),
+        ("unexpected_client_update", f'CREATE POLICY unexpected_client_update ON "{rt_schema}".messages FOR UPDATE TO "{auth_role}" USING (true) WITH CHECK (true)'),
+        ("unexpected_client_delete", f'CREATE POLICY unexpected_client_delete ON "{rt_schema}".messages FOR DELETE TO "{auth_role}" USING (true)'),
+        ("unexpected_client_all", f'CREATE POLICY unexpected_client_all ON "{rt_schema}".messages FOR ALL TO "{auth_role}" USING (true) WITH CHECK (true)'),
+    ]
+
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'CREATE ROLE "{owner_role}" NOLOGIN')
+            conn.exec_driver_sql(f'CREATE ROLE "{auth_role}" NOLOGIN')
+            _create_prereq_public_tables(conn, schema=pub_schema)
+            conn.exec_driver_sql(
+                f"""
+                ALTER SCHEMA "{pub_schema}" OWNER TO "{owner_role}";
+                ALTER TABLE "{pub_schema}".profiles OWNER TO "{owner_role}";
+                ALTER TABLE "{pub_schema}".restaurants OWNER TO "{owner_role}";
+                ALTER TABLE "{pub_schema}".restaurant_members OWNER TO "{owner_role}";
+                ALTER TABLE "{pub_schema}".orders OWNER TO "{owner_role}";
+                """
+            )
+            _setup_realtime_and_auth_stubs(
+                conn,
+                realtime_schema=rt_schema,
+                auth_schema=auth_schema,
+                owner_role=owner_role,
+                rls_enabled=True,
+                authenticated_role=auth_role,
+                seed_stale_policies=True,
+            )
+            conn.exec_driver_sql(
+                f'GRANT USAGE ON SCHEMA "{pub_schema}", "{rt_schema}", "{auth_schema}" TO "{owner_role}"'
+            )
+
+        for policy_name, create_sql in policy_variants:
+            with engine.begin() as conn:
+                conn.exec_driver_sql(f'SET LOCAL ROLE "{owner_role}"')
+                conn.exec_driver_sql(create_sql)
+
+            with engine.connect() as conn:
+                trans = conn.begin()
+                conn.exec_driver_sql(f'SET LOCAL ROLE "{owner_role}"')
+                conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+                with pytest.raises(ProgrammingError, match="Unsafe or unexpected RLS policy"):
+                    _run_0011_in_isolated_schemas(
+                        conn,
+                        direction="upgrade",
+                        public_schema=pub_schema,
+                        realtime_schema=rt_schema,
+                        auth_schema=auth_schema,
+                        authenticated_role=auth_role,
+                        monkeypatch=monkeypatch,
+                    )
+                trans.rollback()
+
+            # Verify neither the unexpected policy nor stale BiteLane policies were deleted/modified, and no Phase G tables remain.
+            with engine.begin() as conn:
+                existing_policies = dict(
+                    conn.exec_driver_sql(
+                        f"SELECT policyname, qual FROM pg_policies WHERE schemaname = '{rt_schema}' AND tablename = 'messages'"
+                    ).all()
+                )
+                assert policy_name in existing_policies
+                assert existing_policies.get("bitelane_realtime_customer_select") == "true"
+                assert existing_policies.get("bitelane_realtime_restaurant_select") == "true"
+                assert "push_subscriptions" not in set(inspect(conn).get_table_names(schema=pub_schema))
+
+                conn.exec_driver_sql(f'SET LOCAL ROLE "{owner_role}"')
+                conn.exec_driver_sql(f'DROP POLICY "{policy_name}" ON "{rt_schema}".messages')
+
+        # Once unexpected policies are absent, owner cleanly replaces the two stale BiteLane SELECT policies.
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{owner_role}"')
+            conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+            _run_0011_in_isolated_schemas(
+                conn,
+                direction="upgrade",
+                public_schema=pub_schema,
+                realtime_schema=rt_schema,
+                auth_schema=auth_schema,
+                authenticated_role=auth_role,
+                monkeypatch=monkeypatch,
+            )
+            conn.exec_driver_sql("RESET ROLE")
+            assert "push_subscriptions" in set(inspect(conn).get_table_names(schema=pub_schema))
+            final_policies = dict(
+                conn.exec_driver_sql(
+                    f"SELECT policyname, cmd FROM pg_policies WHERE schemaname = '{rt_schema}' AND tablename = 'messages'"
+                ).all()
+            )
+            assert final_policies == {
+                "bitelane_realtime_customer_select": "SELECT",
+                "bitelane_realtime_restaurant_select": "SELECT",
+            }
+    finally:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{pub_schema}" CASCADE')
+            conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{rt_schema}" CASCADE')
+            conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{auth_schema}" CASCADE')
+            conn.exec_driver_sql(f'DROP ROLE IF EXISTS "{auth_role}"')
+            conn.exec_driver_sql(f'DROP ROLE IF EXISTS "{owner_role}"')
+        engine.dispose()
+
+
 def test_postgres_channel_anti_starvation_and_retention_pruning(
     pg_schema_db: PostgreSQLDatabase,
 ) -> None:
