@@ -14,7 +14,11 @@ from sqlalchemy import delete, exists, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import DEFAULT_PUSH_ALLOWED_HOST_PATTERN_LIST, Settings
+from app.core.config import (
+    DEFAULT_PUSH_ALLOWED_HOST_PATTERN_LIST,
+    Settings,
+    parse_vapid_private_key,
+)
 from app.models import (
     NotificationChannel,
     NotificationDelivery,
@@ -28,6 +32,7 @@ from app.models import (
     PushSubscription,
     Restaurant,
     RestaurantMember,
+    RestaurantMemberRole,
     RestaurantStatus,
 )
 from app.services.db_concurrency import run_with_concurrency_retry
@@ -190,10 +195,15 @@ class PyWebPushSender:
             allowed_host_patterns=self._allowed_host_patterns,
         )
         try:
+            vapid_key_arg: Any = (
+                parse_vapid_private_key(self._vapid_private_key)
+                if "BEGIN" in self._vapid_private_key
+                else self._vapid_private_key
+            )
             response = webpush(
                 subscription_info=subscription_info,
                 data=data,
-                vapid_private_key=self._vapid_private_key,
+                vapid_private_key=vapid_key_arg,
                 vapid_claims={"sub": self._vapid_subject},
                 content_encoding=content_encoding,
                 ttl=ttl,
@@ -378,6 +388,13 @@ def enqueue_order_paid_event(
             )
             .where(
                 RestaurantMember.restaurant_id == order.restaurant_id,
+                RestaurantMember.role.in_(
+                    (
+                        RestaurantMemberRole.OWNER.value,
+                        RestaurantMemberRole.MANAGER.value,
+                        RestaurantMemberRole.STAFF.value,
+                    )
+                ),
                 Restaurant.status == RestaurantStatus.APPROVED.value,
                 Profile.disabled_at.is_(None),
                 PushSubscription.is_active.is_(True),
@@ -482,6 +499,13 @@ def _check_delivery_relevance(
                 .where(
                     RestaurantMember.restaurant_id == outbox.restaurant_id,
                     RestaurantMember.user_id == sub.user_id,
+                    RestaurantMember.role.in_(
+                        (
+                            RestaurantMemberRole.OWNER.value,
+                            RestaurantMemberRole.MANAGER.value,
+                            RestaurantMemberRole.STAFF.value,
+                        )
+                    ),
                     Restaurant.status == RestaurantStatus.APPROVED.value,
                 )
             )

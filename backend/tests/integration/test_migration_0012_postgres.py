@@ -71,6 +71,7 @@ def _rewrite_sql_schema(
     rewritten = rewritten.replace("realtime.", f'"{rt_schema}".')
     rewritten = rewritten.replace("'realtime'", f"'{rt_schema}'")
     rewritten = rewritten.replace("TO authenticated", f'TO "{auth_role}"')
+    rewritten = rewritten.replace("ARRAY['authenticated']", f"ARRAY['{auth_role}']")
     return rewritten
 
 

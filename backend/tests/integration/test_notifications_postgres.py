@@ -94,6 +94,7 @@ def _rewrite_sql_for_isolated_schemas(
     rewritten = rewritten.replace("auth.", f'"{auth_schema}".')
     rewritten = rewritten.replace("'auth'", f"'{auth_schema}'")
     rewritten = rewritten.replace("TO authenticated", f'TO "{authenticated_role}"')
+    rewritten = rewritten.replace("ARRAY['authenticated']", f"ARRAY['{authenticated_role}']")
     return rewritten
 
 
@@ -717,21 +718,31 @@ def test_migration_0011_postgres_rls_enabled_replaces_policies_broadcast_only_an
             ]
             assert all(p[1] == "SELECT" for p in policies)
             assert all("extension = 'broadcast'::text" in p[2] for p in policies)
+            assert all("disabled_at" in p[2] for p in policies)
 
-            # Seed sample rows as owner and verify client-role access under FORCE RLS / non-owner role.
+            # Seed sample rows as owner and verify client-role access across statuses/roles.
+            owner_user = uuid4()
+            pending_rest = uuid4()
+            rejected_rest = uuid4()
             conn.exec_driver_sql("RESET ROLE")
             conn.exec_driver_sql(
                 f"""
                 INSERT INTO "{pub_schema}".profiles (id, role) VALUES
                     ('{customer_a}', 'customer'),
                     ('{customer_b}', 'customer'),
+                    ('{owner_user}', 'customer'),
                     ('{staff_user}', 'customer'),
                     ('{outsider}', 'customer');
                 INSERT INTO "{pub_schema}".restaurants (id, name, slug, status) VALUES
                     ('{approved_rest}', 'Cafe OK', 'cafe-ok', 'approved'),
+                    ('{pending_rest}', 'Cafe Pend', 'cafe-pend', 'pending'),
+                    ('{rejected_rest}', 'Cafe Rej', 'cafe-rej', 'rejected'),
                     ('{suspended_rest}', 'Cafe Susp', 'cafe-susp', 'suspended');
                 INSERT INTO "{pub_schema}".restaurant_members (id, restaurant_id, user_id, role) VALUES
+                    ('{uuid4()}', '{approved_rest}', '{owner_user}', 'owner'),
                     ('{uuid4()}', '{approved_rest}', '{staff_user}', 'staff'),
+                    ('{uuid4()}', '{pending_rest}', '{staff_user}', 'owner'),
+                    ('{uuid4()}', '{rejected_rest}', '{staff_user}', 'owner'),
                     ('{uuid4()}', '{suspended_rest}', '{staff_user}', 'owner');
                 INSERT INTO "{rt_schema}".messages (id, topic, extension, event, payload) VALUES
                     ('{uuid4()}', 'customer:{customer_a}', 'broadcast', 'order.ready_for_pickup', '{{}}'::jsonb),
@@ -739,6 +750,8 @@ def test_migration_0011_postgres_rls_enabled_replaces_policies_broadcast_only_an
                     ('{uuid4()}', 'customer:{customer_b}', 'broadcast', 'order.ready_for_pickup', '{{}}'::jsonb),
                     ('{uuid4()}', 'restaurant:{approved_rest}', 'broadcast', 'order.paid', '{{}}'::jsonb),
                     ('{uuid4()}', 'restaurant:{approved_rest}', 'presence', 'sync', '{{}}'::jsonb),
+                    ('{uuid4()}', 'restaurant:{pending_rest}', 'broadcast', 'order.paid', '{{}}'::jsonb),
+                    ('{uuid4()}', 'restaurant:{rejected_rest}', 'broadcast', 'order.paid', '{{}}'::jsonb),
                     ('{uuid4()}', 'restaurant:{suspended_rest}', 'broadcast', 'order.paid', '{{}}'::jsonb);
                 """
             )
@@ -774,26 +787,29 @@ def test_migration_0011_postgres_rls_enabled_replaces_policies_broadcast_only_an
                 == []
             )
 
-            # Staff joining restaurant:approved_rest passes ONLY for extension='broadcast' (presence excluded).
-            conn.exec_driver_sql(f"SELECT set_config('bitelane.test_uid', '{staff_user}', true)")
-            conn.exec_driver_sql(
-                f"SELECT set_config('bitelane.test_topic', 'restaurant:{approved_rest}', true)"
-            )
-            staff_exts = conn.exec_driver_sql(
-                f"SELECT extension FROM \"{rt_schema}\".messages WHERE topic = 'restaurant:{approved_rest}'"
-            ).scalars().all()
-            assert staff_exts == ["broadcast"]
-
-            # Staff joining suspended restaurant is rejected cleanly.
-            conn.exec_driver_sql(
-                f"SELECT set_config('bitelane.test_topic', 'restaurant:{suspended_rest}', true)"
-            )
-            assert (
+            # Owner and staff joining restaurant:approved_rest pass ONLY for extension='broadcast'.
+            for rest_uid in (owner_user, staff_user):
+                conn.exec_driver_sql(f"SELECT set_config('bitelane.test_uid', '{rest_uid}', true)")
                 conn.exec_driver_sql(
-                    f"SELECT extension FROM \"{rt_schema}\".messages WHERE topic = 'restaurant:{suspended_rest}'"
-                ).all()
-                == []
-            )
+                    f"SELECT set_config('bitelane.test_topic', 'restaurant:{approved_rest}', true)"
+                )
+                member_exts = conn.exec_driver_sql(
+                    f"SELECT extension FROM \"{rt_schema}\".messages WHERE topic = 'restaurant:{approved_rest}'"
+                ).scalars().all()
+                assert member_exts == ["broadcast"]
+
+            # Staff joining pending, rejected, or suspended restaurants is rejected cleanly.
+            conn.exec_driver_sql(f"SELECT set_config('bitelane.test_uid', '{staff_user}', true)")
+            for blocked_rest in (pending_rest, rejected_rest, suspended_rest):
+                conn.exec_driver_sql(
+                    f"SELECT set_config('bitelane.test_topic', 'restaurant:{blocked_rest}', true)"
+                )
+                assert (
+                    conn.exec_driver_sql(
+                        f"SELECT extension FROM \"{rt_schema}\".messages WHERE topic = 'restaurant:{blocked_rest}'"
+                    ).all()
+                    == []
+                )
 
             # Outsider or malformed topic sees 0 rows.
             conn.exec_driver_sql(f"SELECT set_config('bitelane.test_uid', '{outsider}', true)")
@@ -966,7 +982,7 @@ def test_migration_0011_postgres_rls_disabled_and_permission_error_paths(
             ).scalar_one()
             assert rls_after is True
 
-        # Case 4: RLS and both policies already pre-applied by owner_role -> non-owner migrator succeeds cleanly.
+        # Case 4: RLS and both valid owner-created policies pre-applied -> non-owner migrator succeeds cleanly.
         with engine.begin() as conn:
             conn.exec_driver_sql(f'DROP TABLE "{pub_schema}".notification_deliveries')
             conn.exec_driver_sql(f'DROP TABLE "{pub_schema}".notification_outbox')
@@ -988,6 +1004,352 @@ def test_migration_0011_postgres_rls_disabled_and_permission_error_paths(
             )
             conn.exec_driver_sql("RESET ROLE")
             assert "push_subscriptions" in set(inspect(conn).get_table_names(schema=pub_schema))
+
+        # Case 5: Only one pre-applied policy -> non-owner migrator fails closed.
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'DROP TABLE "{pub_schema}".notification_deliveries')
+            conn.exec_driver_sql(f'DROP TABLE "{pub_schema}".notification_outbox')
+            conn.exec_driver_sql(f'DROP TABLE "{pub_schema}".push_subscriptions')
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{owner_role}"')
+            conn.exec_driver_sql(f'DROP POLICY bitelane_realtime_restaurant_select ON "{rt_schema}".messages')
+            conn.exec_driver_sql("RESET ROLE")
+
+        with engine.connect() as conn:
+            trans = conn.begin()
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{migrator_role}"')
+            conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+            with pytest.raises(
+                ProgrammingError,
+                match="lacks permission to replace or create Broadcast SELECT RLS policies",
+            ):
+                _run_0011_in_isolated_schemas(
+                    conn,
+                    direction="upgrade",
+                    public_schema=pub_schema,
+                    realtime_schema=rt_schema,
+                    auth_schema=auth_schema,
+                    authenticated_role=auth_role,
+                    monkeypatch=monkeypatch,
+                )
+            trans.rollback()
+
+        # Case 6: Correct policy name with unsafe/corrupted expression -> fails closed semantic validation.
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{owner_role}"')
+            conn.exec_driver_sql(f'DROP POLICY IF EXISTS bitelane_realtime_customer_select ON "{rt_schema}".messages')
+            conn.exec_driver_sql(
+                f'''
+                CREATE POLICY bitelane_realtime_customer_select
+                    ON "{rt_schema}".messages FOR SELECT TO "{auth_role}"
+                    USING (
+                        extension = 'broadcast'
+                        AND (SELECT "{auth_schema}".uid()) IS NOT NULL
+                        AND "{rt_schema}".topic() = ('customer:' || (SELECT "{auth_schema}".uid())::text)
+                        OR true
+                    );
+                CREATE POLICY bitelane_realtime_restaurant_select
+                    ON "{rt_schema}".messages FOR SELECT TO "{auth_role}"
+                    USING (true);
+                '''
+            )
+            conn.exec_driver_sql("RESET ROLE")
+
+        with engine.connect() as conn:
+            trans = conn.begin()
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{migrator_role}"')
+            conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+            with pytest.raises(ProgrammingError, match="failed semantic validation"):
+                _run_0011_in_isolated_schemas(
+                    conn,
+                    direction="upgrade",
+                    public_schema=pub_schema,
+                    realtime_schema=rt_schema,
+                    auth_schema=auth_schema,
+                    authenticated_role=auth_role,
+                    monkeypatch=monkeypatch,
+                )
+            trans.rollback()
+
+        # Case 7: Incorrect target role (PUBLIC instead of authenticated) -> fails closed role/command validation.
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{owner_role}"')
+            conn.exec_driver_sql(f'DROP POLICY bitelane_realtime_customer_select ON "{rt_schema}".messages')
+            conn.exec_driver_sql(
+                f'''
+                CREATE POLICY bitelane_realtime_customer_select
+                    ON "{rt_schema}".messages FOR SELECT TO PUBLIC
+                    USING (true);
+                '''
+            )
+            conn.exec_driver_sql("RESET ROLE")
+
+        with engine.connect() as conn:
+            trans = conn.begin()
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{migrator_role}"')
+            conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+            with pytest.raises(ProgrammingError, match="failed role/command validation"):
+                _run_0011_in_isolated_schemas(
+                    conn,
+                    direction="upgrade",
+                    public_schema=pub_schema,
+                    realtime_schema=rt_schema,
+                    auth_schema=auth_schema,
+                    authenticated_role=auth_role,
+                    monkeypatch=monkeypatch,
+                )
+            trans.rollback()
+
+        # Case 8: Extra client INSERT policy on realtime.messages -> fails closed immediately.
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{owner_role}"')
+            conn.exec_driver_sql(
+                f'CREATE POLICY spoof_client_insert ON "{rt_schema}".messages FOR INSERT TO "{auth_role}" WITH CHECK (true)'
+            )
+            conn.exec_driver_sql("RESET ROLE")
+
+        with engine.connect() as conn:
+            trans = conn.begin()
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{migrator_role}"')
+            conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+            with pytest.raises(ProgrammingError, match="Unsafe or unexpected RLS policy"):
+                _run_0011_in_isolated_schemas(
+                    conn,
+                    direction="upgrade",
+                    public_schema=pub_schema,
+                    realtime_schema=rt_schema,
+                    auth_schema=auth_schema,
+                    authenticated_role=auth_role,
+                    monkeypatch=monkeypatch,
+                )
+            trans.rollback()
+    finally:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{pub_schema}" CASCADE')
+            conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{rt_schema}" CASCADE')
+            conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{auth_schema}" CASCADE')
+            conn.exec_driver_sql(f'DROP ROLE IF EXISTS "{auth_role}"')
+            conn.exec_driver_sql(f'DROP ROLE IF EXISTS "{migrator_role}"')
+            conn.exec_driver_sql(f'DROP ROLE IF EXISTS "{owner_role}"')
+        engine.dispose()
+
+
+def test_migration_0011_postgres_missing_realtime_helpers_and_pre_0012_disabled_enforcement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify missing realtime helper functions skip cleanly, and owner policies created before 0012 enforce disabled_at dynamically after 0012."""
+    raw_url = os.getenv("BITELANE_TEST_DATABASE_URL")
+    if not raw_url:
+        pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
+
+    engine = create_engine(_validated_database_url(raw_url), pool_pre_ping=True)
+    suffix = uuid4().hex[:10]
+    pub_schema = f"mig11_seq_pub_{suffix}"
+    rt_schema = f"mig11_seq_rt_{suffix}"
+    auth_schema = f"mig11_seq_auth_{suffix}"
+    owner_role = f"mig11_seq_owner_{suffix}"
+    migrator_role = f"mig11_seq_mig_{suffix}"
+    auth_role = f"mig11_seq_client_{suffix}"
+
+    try:
+        # 1. realtime.messages exists but realtime.topic() helper absent -> upgrade creates public tables cleanly without error.
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'CREATE ROLE "{owner_role}" NOLOGIN')
+            conn.exec_driver_sql(f'CREATE ROLE "{migrator_role}" NOLOGIN')
+            conn.exec_driver_sql(f'CREATE ROLE "{auth_role}" NOLOGIN')
+            _create_prereq_public_tables(conn, schema=pub_schema)
+            conn.exec_driver_sql(f'CREATE SCHEMA "{rt_schema}"')
+            conn.exec_driver_sql(f'CREATE SCHEMA "{auth_schema}"')
+            conn.exec_driver_sql(
+                f"""
+                CREATE FUNCTION "{auth_schema}".uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+                    SELECT NULLIF(current_setting('bitelane.test_uid', true), '')::uuid;
+                $$;
+                CREATE TABLE "{rt_schema}".messages (
+                    id uuid PRIMARY KEY,
+                    topic text NOT NULL,
+                    extension text NOT NULL,
+                    event text,
+                    payload jsonb
+                );
+                """
+            )
+            conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+            _run_0011_in_isolated_schemas(
+                conn,
+                direction="upgrade",
+                public_schema=pub_schema,
+                realtime_schema=rt_schema,
+                auth_schema=auth_schema,
+                authenticated_role=auth_role,
+                monkeypatch=monkeypatch,
+            )
+            assert "notification_outbox" in set(inspect(conn).get_table_names(schema=pub_schema))
+
+        # 2. Owner installs approved policies BEFORE 0011 & 0012 -> non-owner runs 0011 -> simulated 0012 adds disabled_at -> disabled customer/staff & revoked member immediately denied.
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f'DROP TABLE "{pub_schema}".notification_deliveries')
+            conn.exec_driver_sql(f'DROP TABLE "{pub_schema}".notification_outbox')
+            conn.exec_driver_sql(f'DROP TABLE "{pub_schema}".push_subscriptions')
+            conn.exec_driver_sql(f'ALTER SCHEMA "{pub_schema}" OWNER TO "{migrator_role}"')
+            conn.exec_driver_sql(f'ALTER TABLE "{pub_schema}".profiles OWNER TO "{migrator_role}"')
+            conn.exec_driver_sql(f'ALTER TABLE "{pub_schema}".restaurants OWNER TO "{migrator_role}"')
+            conn.exec_driver_sql(f'ALTER TABLE "{pub_schema}".restaurant_members OWNER TO "{migrator_role}"')
+            conn.exec_driver_sql(f'ALTER TABLE "{pub_schema}".orders OWNER TO "{migrator_role}"')
+            conn.exec_driver_sql(
+                f"""
+                CREATE FUNCTION "{rt_schema}".topic() RETURNS text LANGUAGE sql STABLE AS $$
+                    SELECT NULLIF(current_setting('bitelane.test_topic', true), '');
+                $$;
+                ALTER TABLE "{rt_schema}".messages OWNER TO "{owner_role}";
+                ALTER TABLE "{rt_schema}".messages ENABLE ROW LEVEL SECURITY;
+                GRANT USAGE ON SCHEMA "{pub_schema}", "{rt_schema}", "{auth_schema}" TO "{owner_role}", "{migrator_role}", "{auth_role}";
+                GRANT SELECT ON "{pub_schema}".profiles, "{pub_schema}".restaurants, "{pub_schema}".restaurant_members TO "{owner_role}", "{auth_role}";
+                GRANT SELECT, INSERT ON "{rt_schema}".messages TO "{auth_role}";
+                GRANT EXECUTE ON FUNCTION "{auth_schema}".uid() TO "{auth_role}";
+                GRANT EXECUTE ON FUNCTION "{rt_schema}".topic() TO "{auth_role}";
+                GRANT CREATE ON SCHEMA "{pub_schema}" TO "{migrator_role}";
+                GRANT REFERENCES ON "{pub_schema}".profiles, "{pub_schema}".restaurants, "{pub_schema}".orders TO "{migrator_role}";
+                """
+            )
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{owner_role}"')
+            conn.exec_driver_sql(
+                f"""
+                CREATE POLICY bitelane_realtime_customer_select
+                    ON "{rt_schema}".messages
+                    AS PERMISSIVE FOR SELECT TO "{auth_role}"
+                    USING (
+                        "{rt_schema}".messages.extension = 'broadcast'
+                        AND (SELECT "{auth_schema}".uid()) IS NOT NULL
+                        AND "{rt_schema}".topic() = ('customer:' || (SELECT "{auth_schema}".uid())::text)
+                        AND EXISTS (
+                            SELECT 1 FROM "{pub_schema}".profiles AS p
+                            WHERE p.id = (SELECT "{auth_schema}".uid())
+                              AND (to_jsonb(p) ->> 'disabled_at') IS NULL
+                        )
+                    );
+                CREATE POLICY bitelane_realtime_restaurant_select
+                    ON "{rt_schema}".messages
+                    AS PERMISSIVE FOR SELECT TO "{auth_role}"
+                    USING (
+                        "{rt_schema}".messages.extension = 'broadcast'
+                        AND (SELECT "{auth_schema}".uid()) IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1 FROM "{pub_schema}".restaurant_members AS rm
+                            INNER JOIN "{pub_schema}".restaurants AS r ON r.id = rm.restaurant_id
+                            INNER JOIN "{pub_schema}".profiles AS p ON p.id = rm.user_id
+                            WHERE rm.user_id = (SELECT "{auth_schema}".uid())
+                              AND (to_jsonb(p) ->> 'disabled_at') IS NULL
+                              AND r.status = 'approved'
+                              AND rm.role IN ('owner', 'manager', 'staff')
+                              AND "{rt_schema}".topic() = ('restaurant:' || rm.restaurant_id::text)
+                        )
+                    );
+                """
+            )
+            conn.exec_driver_sql("RESET ROLE")
+
+            # Non-owner migrator runs 0011 BEFORE 0012 -> passes strict semantic validation.
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{migrator_role}"')
+            conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+            _run_0011_in_isolated_schemas(
+                conn,
+                direction="upgrade",
+                public_schema=pub_schema,
+                realtime_schema=rt_schema,
+                auth_schema=auth_schema,
+                authenticated_role=auth_role,
+                monkeypatch=monkeypatch,
+            )
+            conn.exec_driver_sql("RESET ROLE")
+
+            # Seed accounts BEFORE 0012 and verify active access works pre-0012.
+            cust_ok = uuid4()
+            cust_dis = uuid4()
+            owner_ok = uuid4()
+            staff_dis = uuid4()
+            staff_revoked = uuid4()
+            rest_id = uuid4()
+            conn.exec_driver_sql(
+                f"""
+                INSERT INTO "{pub_schema}".profiles (id, role) VALUES
+                    ('{cust_ok}', 'customer'),
+                    ('{cust_dis}', 'customer'),
+                    ('{owner_ok}', 'customer'),
+                    ('{staff_dis}', 'customer'),
+                    ('{staff_revoked}', 'customer');
+                INSERT INTO "{pub_schema}".restaurants VALUES ('{rest_id}', 'Pre12 Cafe', 'pre12', 'approved');
+                INSERT INTO "{pub_schema}".restaurant_members VALUES
+                    ('{uuid4()}', '{rest_id}', '{owner_ok}', 'owner'),
+                    ('{uuid4()}', '{rest_id}', '{staff_dis}', 'staff'),
+                    ('{uuid4()}', '{rest_id}', '{staff_revoked}', 'staff');
+                INSERT INTO "{rt_schema}".messages (id, topic, extension, event, payload) VALUES
+                    ('{uuid4()}', 'customer:{cust_ok}', 'broadcast', 'order.ready_for_pickup', '{{}}'::jsonb),
+                    ('{uuid4()}', 'customer:{cust_dis}', 'broadcast', 'order.ready_for_pickup', '{{}}'::jsonb),
+                    ('{uuid4()}', 'restaurant:{rest_id}', 'broadcast', 'order.paid', '{{}}'::jsonb);
+                """
+            )
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{auth_role}"')
+            conn.exec_driver_sql(f"SELECT set_config('bitelane.test_uid', '{cust_dis}', true)")
+            conn.exec_driver_sql(f"SELECT set_config('bitelane.test_topic', 'customer:{cust_dis}', true)")
+            assert (
+                len(
+                    conn.exec_driver_sql(
+                        f"SELECT id FROM \"{rt_schema}\".messages WHERE topic = 'customer:{cust_dis}'"
+                    ).all()
+                )
+                == 1
+            )
+            conn.exec_driver_sql("RESET ROLE")
+
+            # Simulate 0012 adding disabled_at, disable cust_dis + staff_dis, revoke staff_revoked.
+            conn.exec_driver_sql(f'ALTER TABLE "{pub_schema}".profiles ADD COLUMN disabled_at timestamptz NULL')
+            conn.exec_driver_sql(
+                f"UPDATE \"{pub_schema}\".profiles SET disabled_at = now() WHERE id IN ('{cust_dis}', '{staff_dis}')"
+            )
+            conn.exec_driver_sql(
+                f"DELETE FROM \"{pub_schema}\".restaurant_members WHERE user_id = '{staff_revoked}'"
+            )
+
+            conn.exec_driver_sql(f'SET LOCAL ROLE "{auth_role}"')
+            # Active customer & owner still receive events.
+            conn.exec_driver_sql(f"SELECT set_config('bitelane.test_uid', '{cust_ok}', true)")
+            conn.exec_driver_sql(f"SELECT set_config('bitelane.test_topic', 'customer:{cust_ok}', true)")
+            assert (
+                len(
+                    conn.exec_driver_sql(
+                        f"SELECT id FROM \"{rt_schema}\".messages WHERE topic = 'customer:{cust_ok}'"
+                    ).all()
+                )
+                == 1
+            )
+
+            conn.exec_driver_sql(f"SELECT set_config('bitelane.test_uid', '{owner_ok}', true)")
+            conn.exec_driver_sql(f"SELECT set_config('bitelane.test_topic', 'restaurant:{rest_id}', true)")
+            assert (
+                len(
+                    conn.exec_driver_sql(
+                        f"SELECT id FROM \"{rt_schema}\".messages WHERE topic = 'restaurant:{rest_id}'"
+                    ).all()
+                )
+                == 1
+            )
+
+            # Disabled customer, disabled staff, and revoked staff are ALL denied immediately even with valid uid/topic!
+            conn.exec_driver_sql(f"SELECT set_config('bitelane.test_uid', '{cust_dis}', true)")
+            conn.exec_driver_sql(f"SELECT set_config('bitelane.test_topic', 'customer:{cust_dis}', true)")
+            assert conn.exec_driver_sql(f'SELECT id FROM "{rt_schema}".messages').all() == []
+
+            for denied_rest_uid in (staff_dis, staff_revoked):
+                conn.exec_driver_sql(f"SELECT set_config('bitelane.test_uid', '{denied_rest_uid}', true)")
+                conn.exec_driver_sql(f"SELECT set_config('bitelane.test_topic', 'restaurant:{rest_id}', true)")
+                assert conn.exec_driver_sql(f'SELECT id FROM "{rt_schema}".messages').all() == []
+
+            # Client INSERT spoof remains denied.
+            with pytest.raises(ProgrammingError):
+                with conn.begin_nested():
+                    conn.exec_driver_sql(
+                        f"INSERT INTO \"{rt_schema}\".messages VALUES ('{uuid4()}', 'restaurant:{rest_id}', 'broadcast', 'order.paid', '{{}}'::jsonb)"
+                    )
     finally:
         with engine.begin() as conn:
             conn.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{pub_schema}" CASCADE')

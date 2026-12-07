@@ -28,6 +28,7 @@ DEFAULT_PUSH_ALLOWED_HOST_PATTERNS = (
 PUSH_ALLOWLIST_WILDCARD = "*"
 
 _PUSH_HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 _BLOCKED_ALLOWLIST_INTERNAL_HOSTS = {
     "localhost",
     "metadata",
@@ -208,12 +209,45 @@ class Settings(BaseSettings):
         return self.app_env.lower() in {"prod", "production"}
 
 
+def parse_vapid_private_key(private_key: str) -> Vapid02:
+    """Parse a raw/DER base64url or PEM ECDSA P-256 VAPID private key."""
+    priv_clean = private_key.strip()
+    if not priv_clean:
+        raise ValueError("VAPID_PRIVATE_KEY must not be empty.")
+
+    try:
+        if "BEGIN" in priv_clean:
+            normalized_pem = priv_clean.replace("\\n", "\n").encode("utf-8")
+            loaded_priv = serialization.load_pem_private_key(normalized_pem, password=None)
+            if not isinstance(loaded_priv, ec.EllipticCurvePrivateKey) or not isinstance(
+                loaded_priv.curve, ec.SECP256R1
+            ):
+                raise ValueError("VAPID_PRIVATE_KEY must be an ECDSA P-256 private key.")
+            vapid = Vapid02.from_pem(normalized_pem)
+        else:
+            if not _BASE64URL_RE.fullmatch(priv_clean):
+                raise ValueError("VAPID_PRIVATE_KEY is not valid base64url or PEM.")
+            vapid = Vapid02.from_string(priv_clean)
+    except ValueError:
+        raise
+    except Exception as error:
+        raise ValueError("VAPID_PRIVATE_KEY could not be parsed as an ECDSA P-256 key.") from error
+
+    if not isinstance(vapid.public_key, ec.EllipticCurvePublicKey) or not isinstance(
+        vapid.public_key.curve, ec.SECP256R1
+    ):
+        raise ValueError("VAPID_PRIVATE_KEY must use the ECDSA P-256 curve.")
+    return vapid
+
+
 def validate_vapid_key_pair(public_key: str, private_key: str) -> None:
     """Validate that VAPID public and private keys are valid matching ECDSA P-256 keys."""
     pub_clean = public_key.strip()
     priv_clean = private_key.strip()
     if not pub_clean or not priv_clean:
         raise ValueError("VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must not be empty.")
+    if not _BASE64URL_RE.fullmatch(pub_clean):
+        raise ValueError("VAPID_PUBLIC_KEY is not valid base64url.")
 
     pub_padding = "=" * (-len(pub_clean) % 4)
     try:
@@ -230,24 +264,8 @@ def validate_vapid_key_pair(public_key: str, private_key: str) -> None:
     except ValueError as error:
         raise ValueError("VAPID_PUBLIC_KEY is not a valid P-256 EC public point.") from error
 
-    try:
-        if "BEGIN" in priv_clean:
-            normalized_pem = priv_clean.replace("\\n", "\n").encode("utf-8")
-            loaded_priv = serialization.load_pem_private_key(normalized_pem, password=None)
-            if not isinstance(loaded_priv, ec.EllipticCurvePrivateKey) or not isinstance(
-                loaded_priv.curve, ec.SECP256R1
-            ):
-                raise ValueError("VAPID_PRIVATE_KEY must be an ECDSA P-256 private key.")
-            derived_pub = loaded_priv.public_key()
-        else:
-            vapid = Vapid02.from_string(priv_clean)
-            derived_pub = vapid.public_key
-    except ValueError:
-        raise
-    except Exception as error:
-        raise ValueError("VAPID_PRIVATE_KEY could not be parsed as an ECDSA P-256 key.") from error
-
-    derived_bytes = derived_pub.public_bytes(
+    vapid = parse_vapid_private_key(priv_clean)
+    derived_bytes = vapid.public_key.public_bytes(
         serialization.Encoding.X962,
         serialization.PublicFormat.UncompressedPoint,
     )

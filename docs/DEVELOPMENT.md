@@ -355,12 +355,84 @@ An order expires ten minutes after its original creation time; retries do not re
 
 `POST /webhooks/razorpay` accepts Razorpay's signed raw-body webhook with `X-Razorpay-Signature` and `x-razorpay-event-id` headers. The backend verifies HMAC using `RAZORPAY_WEBHOOK_SECRET`; event IDs and SHA-256 payload hashes provide durable replay handling. Supported payment events are `payment.authorized`, `payment.failed`, and `payment.captured`. Authorization never marks an order paid. Captures are checked against the stored payment attempt and order; expired, competing, or mismatched captures are retained for reconciliation without fulfilment or commission. Identical event replays are acknowledged without reprocessing; conflicting bodies for a previously seen event ID are flagged for reconciliation. The endpoint does not store raw payloads or log provider response bodies.
 
-Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, Phase F adds `0010_phase_f_auto_cancel_refunds`, Phase G adds `0011_phase_g_notifications`, and the Google OAuth redesign adds `0012_google_oauth_profiles`. Unapplied revisions (`0007`–`0012`, and any earlier pending revisions on a target DB) have not been executed against live Supabase, where read-only preflight observed head `0006_refund_lifecycle`. Before running `alembic upgrade head` against a populated database, verify or backfill any pre-`0009` rows in `pickup_verifications` (since `0009` enforces `NOT NULL` security columns without a default) and confirm `realtime.messages` RLS state (`0011` preserves existing RLS on ownership-controlled Supabase `realtime.messages`). The command for a separately approved deployment is:
+Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, Phase F adds `0010_phase_f_auto_cancel_refunds`, Phase G adds `0011_phase_g_notifications`, and the Google OAuth redesign adds `0012_google_oauth_profiles`. Unapplied revisions (`0007`–`0012`, and any earlier pending revisions on a target DB) have not been executed against live Supabase, where read-only preflight observed head `0006_refund_lifecycle`.
+
+### Safe Staging & Production Migration Rollout Sequence (`0007` -> `0012`)
+
+**Warning: Do NOT run `alembic upgrade head` against managed Supabase until the owner-created `realtime.messages` policies below have been applied and verified.** In managed Supabase, `realtime.messages` is owned by `supabase_realtime_admin`, while the Alembic migration role (`postgres`) is not a member of `supabase_realtime_admin` and cannot execute `CREATE POLICY` or `DROP POLICY` on `realtime.messages`.
+
+Execute the rollout strictly in this order:
+
+1. **Pre-flight checks on target PostgreSQL / Supabase**:
+   - Confirm `pickup_verifications` is empty (or plan encrypted code migration if rows exist, because `0009_pickup_verification_security` refuses upgrade when unencrypted legacy rows exist).
+   - Confirm RLS is already enabled on `realtime.messages` (`relrowsecurity = true`) and that `realtime.topic()` and `auth.uid()` exist.
+   - Verify the Realtime dashboard setting **Allow public access** is disabled so private Broadcast channels cannot be bypassed via public channels.
+
+2. **Pre-apply `realtime.messages` `SELECT` policies using Supabase Dashboard / SQL Editor (owner/admin role)**:
+   Because migration `0011` executes before `0012_google_oauth_profiles` adds `profiles.disabled_at`, both policies use `(to_jsonb(p) ->> 'disabled_at') IS NULL`. That expression compiles and succeeds before `0012` (evaluating to `NULL IS NULL -> true` when the column is absent) and dynamically blocks disabled profiles (`disabled_at IS NOT NULL`) immediately once `0012` adds the column — without re-creating policies after `0012`:
+
+```sql
+CREATE POLICY bitelane_realtime_customer_select
+    ON realtime.messages
+    AS PERMISSIVE
+    FOR SELECT
+    TO authenticated
+    USING (
+        realtime.messages.extension = 'broadcast'
+        AND (SELECT auth.uid()) IS NOT NULL
+        AND realtime.topic() = ('customer:' || (SELECT auth.uid())::text)
+        AND EXISTS (
+            SELECT 1
+            FROM public.profiles AS p
+            WHERE p.id = (SELECT auth.uid())
+              AND (to_jsonb(p) ->> 'disabled_at') IS NULL
+        )
+    );
+
+CREATE POLICY bitelane_realtime_restaurant_select
+    ON realtime.messages
+    AS PERMISSIVE
+    FOR SELECT
+    TO authenticated
+    USING (
+        realtime.messages.extension = 'broadcast'
+        AND (SELECT auth.uid()) IS NOT NULL
+        AND EXISTS (
+            SELECT 1
+            FROM public.restaurant_members AS rm
+            INNER JOIN public.restaurants AS r
+                ON r.id = rm.restaurant_id
+            INNER JOIN public.profiles AS p
+                ON p.id = rm.user_id
+            WHERE rm.user_id = (SELECT auth.uid())
+              AND (to_jsonb(p) ->> 'disabled_at') IS NULL
+              AND r.status = 'approved'
+              AND rm.role IN ('owner', 'manager', 'staff')
+              AND realtime.topic() = ('restaurant:' || rm.restaurant_id::text)
+        )
+    );
+```
+
+3. **Verify pre-applied policies before running Alembic**:
+   Confirm that **only** `bitelane_realtime_customer_select` and `bitelane_realtime_restaurant_select` exist on `realtime.messages`, both are `PERMISSIVE` `SELECT` policies targeting `{authenticated}` with no `INSERT`/`UPDATE`/`DELETE`/`ALL` client policies:
+
+```sql
+SELECT policyname, permissive, roles, cmd, qual, with_check
+FROM pg_policies
+WHERE schemaname = 'realtime' AND tablename = 'messages'
+ORDER BY policyname;
+```
+
+   Migration `0011` fails closed unless a non-owner migrator (`postgres`) passes strict semantic validation verifying target table, command, role (`authenticated`), no unexpected/write policies, Broadcast-only `extension`, topic binding, approved restaurant membership, and `(to_jsonb(p) ->> 'disabled_at') IS NULL`.
+
+4. **Run Alembic upgrade (`0007` -> `0012`) as the migration role (`postgres` / table owner of `public.*`)**:
 
 ```powershell
 cd backend
 .\.venv\Scripts\python.exe -m alembic upgrade head
 ```
+
+   `0009_pickup_verification_security` automatically widens `public.alembic_version.version_num` to `VARCHAR(64)` on PostgreSQL so its 33-character revision ID fits cleanly alongside `0007`–`0012`. Deploy application code referencing `0012` columns only after `alembic current` reports `0012_google_oauth_profiles (head)`.
 
 No live migration was executed, no live Supabase Realtime settings were altered, and no live push/Razorpay request was sent during local Phase G implementation. Validate webhook delivery over HTTPS and configure Supabase Realtime / VAPID keys only after migrations have been reviewed and applied.
 

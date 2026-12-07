@@ -1933,3 +1933,129 @@ def test_disabled_profile_excluded_from_push_enqueue_and_dispatch_and_invalid_al
         assert refreshed_staff is not None
         assert refreshed_staff.status == NotificationDeliveryStatus.OBSOLETE.value
         assert refreshed_staff.last_error_code == "user_disabled"
+
+
+def test_vapid_pem_and_invalid_curve_plus_disabled_member_enqueue_exclusion(
+    phase_g_env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session_factory, base_settings = phase_g_env
+    key_p256 = ec.generate_private_key(ec.SECP256R1())
+    pub_p256 = (
+        base64.urlsafe_b64encode(
+            key_p256.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+    pem_p256 = key_p256.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    pem_escaped = pem_p256.replace("\n", "\\n")
+
+    validate_vapid_key_pair(pub_p256, pem_escaped)
+    with pytest.raises(ValueError, match="not valid base64url"):
+        validate_vapid_key_pair(pub_p256[:-2] + "!!", pem_p256)
+    with pytest.raises(ValueError, match="65-byte uncompressed P-256"):
+        validate_vapid_key_pair(pub_p256[:16], pem_p256)
+
+    key_p384 = ec.generate_private_key(ec.SECP384R1())
+    pem_p384 = key_p384.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    with pytest.raises(ValueError, match="ECDSA P-256"):
+        validate_vapid_key_pair(pub_p256, pem_p384)
+
+    # PyWebPushSender must sign & send cleanly when VAPID_PRIVATE_KEY is PEM (including escaped \n).
+    receiver_key = ec.generate_private_key(ec.SECP256R1())
+    receiver_pub_b64 = (
+        base64.urlsafe_b64encode(
+            receiver_key.public_key().public_bytes(
+                serialization.Encoding.X962,
+                serialization.PublicFormat.UncompressedPoint,
+            )
+        )
+        .decode("ascii")
+        .rstrip("=")
+    )
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+    def fake_super_request(self, method: str, url: str, *args: Any, **kwargs: Any):
+        class _Resp:
+            status_code = 201
+            text = ""
+            content = b""
+            headers: dict[str, str] = {}
+            is_redirect = False
+            is_permanent_redirect = False
+
+            def close(self) -> None:
+                pass
+
+        return _Resp()
+
+    monkeypatch.setattr(SafePushRequestsSession.__mro__[1], "request", fake_super_request)
+    sender = PyWebPushSender(
+        vapid_private_key=pem_escaped,
+        vapid_subject="mailto:alerts@bitelane.test",
+        resolve_dns=True,
+        allowed_host_patterns=("fcm.googleapis.com",),
+    )
+    status = sender.send(
+        subscription_info={
+            "endpoint": "https://fcm.googleapis.com/fcm/send/pem-sub",
+            "keys": {"p256dh": receiver_pub_b64, "auth": _VALID_AUTH},
+        },
+        data=json.dumps({"event_id": "evt-pem", "title": "Ready", "body": "Order ready"}),
+        content_encoding="aes128gcm",
+        ttl=60,
+    )
+    assert status == 201
+
+    # Disabled restaurant member does NOT receive an order.paid push delivery at enqueue time.
+    now = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+    with session_factory() as db:
+        _, owner, staff, _, order, _ = _seed_order_graph(
+            db,
+            order_status=OrderStatus.PENDING_ACCEPTANCE.value,
+            payment_status=PaymentStatus.SUCCESS.value,
+            paid_at=now,
+        )
+        staff.disabled_at = now
+        owner_sub = _save_push_subscription(
+            db,
+            user_id=owner.id,
+            endpoint="https://fcm.googleapis.com/fcm/send/enabled-owner",
+            settings=base_settings,
+        )
+        _save_push_subscription(
+            db,
+            user_id=staff.id,
+            endpoint="https://fcm.googleapis.com/fcm/send/disabled-staff",
+            settings=base_settings,
+        )
+        from app.services.notifications import enqueue_order_paid_event
+
+        paid_outbox = enqueue_order_paid_event(db, order, now=now)
+        assert paid_outbox is not None
+        db.commit()
+        paid_push_subs = list(
+            db.scalars(
+                select(NotificationDelivery.push_subscription_id).where(
+                    NotificationDelivery.outbox_id == paid_outbox.id,
+                    NotificationDelivery.channel == NotificationChannel.PUSH.value,
+                )
+            ).all()
+        )
+        assert paid_push_subs == [owner_sub.id]

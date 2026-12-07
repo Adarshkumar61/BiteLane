@@ -277,7 +277,7 @@ def upgrade() -> None:
             "ALTER TABLE public.notification_deliveries ENABLE ROW LEVEL SECURITY;"
         )
         op.execute(
-            """
+            r"""
             DO $block$
             DECLARE
                 v_messages_oid oid;
@@ -286,7 +286,14 @@ def upgrade() -> None:
                 v_has_topic_fn boolean;
                 v_has_uid_fn boolean;
                 v_can_alter_owner boolean;
-                v_preapplied_count integer;
+                v_unexpected_policy record;
+                v_cust_policy record;
+                v_rest_policy record;
+                v_pub_prefix text;
+                v_cust_norm text;
+                v_rest_norm text;
+                v_expected_cust_qual text;
+                v_expected_rest_qual text;
             BEGIN
                 SELECT
                     c.oid,
@@ -344,20 +351,143 @@ def upgrade() -> None:
                 END IF;
 
                 IF NOT COALESCE(v_can_alter_owner, false) THEN
-                    SELECT COUNT(*)
-                    INTO v_preapplied_count
+                    FOR v_unexpected_policy IN
+                        SELECT policyname, cmd
+                        FROM pg_policies
+                        WHERE schemaname = 'realtime'
+                          AND tablename = 'messages'
+                          AND (
+                              policyname NOT IN (
+                                  'bitelane_realtime_customer_select',
+                                  'bitelane_realtime_restaurant_select'
+                              )
+                              OR cmd <> 'SELECT'
+                          )
+                        ORDER BY policyname
+                    LOOP
+                        RAISE EXCEPTION
+                            'Unsafe or unexpected RLS policy "%" (cmd=%) exists on realtime.messages while role % lacks policy management ownership (%).',
+                            v_unexpected_policy.policyname,
+                            v_unexpected_policy.cmd,
+                            current_user,
+                            v_owner_role
+                            USING ERRCODE = '42501',
+                                  HINT = 'Remove unexpected/write policies and install only the approved bitelane_realtime_customer_select and bitelane_realtime_restaurant_select SELECT policies using an owner or Supabase admin role.';
+                    END LOOP;
+
+                    SELECT policyname, permissive, roles::name[] AS roles, cmd, qual, with_check
+                    INTO v_cust_policy
                     FROM pg_policies
                     WHERE schemaname = 'realtime'
                       AND tablename = 'messages'
-                      AND cmd = 'SELECT'
-                      AND policyname IN (
-                          'bitelane_realtime_customer_select',
-                          'bitelane_realtime_restaurant_select'
-                      );
+                      AND policyname = 'bitelane_realtime_customer_select';
 
-                    IF v_preapplied_count = 2 THEN
-                        RETURN;
+                    SELECT policyname, permissive, roles::name[] AS roles, cmd, qual, with_check
+                    INTO v_rest_policy
+                    FROM pg_policies
+                    WHERE schemaname = 'realtime'
+                      AND tablename = 'messages'
+                      AND policyname = 'bitelane_realtime_restaurant_select';
+
+                    IF v_cust_policy.policyname IS NULL OR v_rest_policy.policyname IS NULL THEN
+                        RAISE EXCEPTION
+                            'Role % lacks permission to replace or create Broadcast SELECT RLS policies on realtime.messages (table owner: %). Apply the approved bitelane_realtime_customer_select and bitelane_realtime_restaurant_select policies using an owner or Supabase admin role before running migration 0011_phase_g_notifications.',
+                            current_user,
+                            v_owner_role
+                            USING ERRCODE = '42501';
                     END IF;
+
+                    IF v_cust_policy.cmd <> 'SELECT'
+                       OR v_cust_policy.permissive <> 'PERMISSIVE'
+                       OR v_cust_policy.roles <> ARRAY['authenticated']::name[]
+                       OR v_cust_policy.with_check IS NOT NULL THEN
+                        RAISE EXCEPTION
+                            'Pre-applied policy bitelane_realtime_customer_select on realtime.messages failed role/command validation (cmd=%, permissive=%, roles=%). Expected PERMISSIVE SELECT FOR authenticated.',
+                            v_cust_policy.cmd,
+                            v_cust_policy.permissive,
+                            v_cust_policy.roles
+                            USING ERRCODE = '42501';
+                    END IF;
+
+                    IF v_rest_policy.cmd <> 'SELECT'
+                       OR v_rest_policy.permissive <> 'PERMISSIVE'
+                       OR v_rest_policy.roles <> ARRAY['authenticated']::name[]
+                       OR v_rest_policy.with_check IS NOT NULL THEN
+                        RAISE EXCEPTION
+                            'Pre-applied policy bitelane_realtime_restaurant_select on realtime.messages failed role/command validation (cmd=%, permissive=%, roles=%). Expected PERMISSIVE SELECT FOR authenticated.',
+                            v_rest_policy.cmd,
+                            v_rest_policy.permissive,
+                            v_rest_policy.roles
+                            USING ERRCODE = '42501';
+                    END IF;
+
+                    v_pub_prefix := lower(current_schema()) || '.';
+
+                    v_cust_norm := regexp_replace(
+                        lower(replace(COALESCE(v_cust_policy.qual, ''), '"', '')),
+                        '\s+',
+                        ' ',
+                        'g'
+                    );
+                    v_cust_norm := replace(v_cust_norm, 'public' || '.profiles', 'profiles');
+                    v_cust_norm := replace(v_cust_norm, v_pub_prefix || 'profiles', 'profiles');
+
+                    v_expected_cust_qual := regexp_replace(
+                        lower(
+                            replace(
+                                '((extension = ''broadcast''::text) and (( select auth.uid() as uid) is not null) and (realtime.topic() = (''customer:''::text || (( select auth.uid() as uid))::text)) and (exists ( select 1 from profiles p where ((p.id = ( select auth.uid() as uid)) and ((to_jsonb(p.*) ->> ''disabled_at''::text) is null)))))',
+                                '"',
+                                ''
+                            )
+                        ),
+                        '\s+',
+                        ' ',
+                        'g'
+                    );
+
+                    IF v_cust_norm IS DISTINCT FROM v_expected_cust_qual THEN
+                        RAISE EXCEPTION
+                            'Pre-applied policy bitelane_realtime_customer_select on realtime.messages failed semantic validation (normalized qual=%).',
+                            v_cust_norm
+                            USING ERRCODE = '42501',
+                                  HINT = 'Replace bitelane_realtime_customer_select with the exact documented Broadcast SELECT policy before running migration 0011_phase_g_notifications.';
+                    END IF;
+
+                    v_rest_norm := regexp_replace(
+                        lower(replace(COALESCE(v_rest_policy.qual, ''), '"', '')),
+                        '\s+',
+                        ' ',
+                        'g'
+                    );
+                    v_rest_norm := replace(v_rest_norm, 'public' || '.restaurant_members', 'restaurant_members');
+                    v_rest_norm := replace(v_rest_norm, 'public' || '.restaurants', 'restaurants');
+                    v_rest_norm := replace(v_rest_norm, 'public' || '.profiles', 'profiles');
+                    v_rest_norm := replace(v_rest_norm, v_pub_prefix || 'restaurant_members', 'restaurant_members');
+                    v_rest_norm := replace(v_rest_norm, v_pub_prefix || 'restaurants', 'restaurants');
+                    v_rest_norm := replace(v_rest_norm, v_pub_prefix || 'profiles', 'profiles');
+
+                    v_expected_rest_qual := regexp_replace(
+                        lower(
+                            replace(
+                                '((extension = ''broadcast''::text) and (( select auth.uid() as uid) is not null) and (exists ( select 1 from ((restaurant_members rm join restaurants r on ((r.id = rm.restaurant_id))) join profiles p on ((p.id = rm.user_id))) where ((rm.user_id = ( select auth.uid() as uid)) and ((to_jsonb(p.*) ->> ''disabled_at''::text) is null) and ((r.status)::text = ''approved''::text) and ((rm.role)::text = any ((array[''owner''::character varying, ''manager''::character varying, ''staff''::character varying])::text[])) and (realtime.topic() = (''restaurant:''::text || (rm.restaurant_id)::text))))))',
+                                '"',
+                                ''
+                            )
+                        ),
+                        '\s+',
+                        ' ',
+                        'g'
+                    );
+
+                    IF v_rest_norm IS DISTINCT FROM v_expected_rest_qual THEN
+                        RAISE EXCEPTION
+                            'Pre-applied policy bitelane_realtime_restaurant_select on realtime.messages failed semantic validation (normalized qual=%).',
+                            v_rest_norm
+                            USING ERRCODE = '42501',
+                                  HINT = 'Replace bitelane_realtime_restaurant_select with the exact documented Broadcast SELECT policy before running migration 0011_phase_g_notifications.';
+                    END IF;
+
+                    RETURN;
                 END IF;
 
                 BEGIN
@@ -365,6 +495,7 @@ def upgrade() -> None:
                         ON realtime.messages;
                     CREATE POLICY bitelane_realtime_customer_select
                         ON realtime.messages
+                        AS PERMISSIVE
                         FOR SELECT
                         TO authenticated
                         USING (
@@ -375,6 +506,7 @@ def upgrade() -> None:
                                 SELECT 1
                                 FROM public.profiles AS p
                                 WHERE p.id = (SELECT auth.uid())
+                                  AND (to_jsonb(p) ->> 'disabled_at') IS NULL
                             )
                         );
 
@@ -382,6 +514,7 @@ def upgrade() -> None:
                         ON realtime.messages;
                     CREATE POLICY bitelane_realtime_restaurant_select
                         ON realtime.messages
+                        AS PERMISSIVE
                         FOR SELECT
                         TO authenticated
                         USING (
@@ -392,7 +525,10 @@ def upgrade() -> None:
                                 FROM public.restaurant_members AS rm
                                 INNER JOIN public.restaurants AS r
                                     ON r.id = rm.restaurant_id
+                                INNER JOIN public.profiles AS p
+                                    ON p.id = rm.user_id
                                 WHERE rm.user_id = (SELECT auth.uid())
+                                  AND (to_jsonb(p) ->> 'disabled_at') IS NULL
                                   AND r.status = 'approved'
                                   AND rm.role IN ('owner', 'manager', 'staff')
                                   AND realtime.topic() = ('restaurant:' || rm.restaurant_id::text)
@@ -415,7 +551,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     if _is_postgresql():
         op.execute(
-            """
+            r"""
             DO $block$
             DECLARE
                 v_messages_oid oid;
