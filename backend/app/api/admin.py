@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Literal, Optional
 from uuid import UUID
@@ -7,12 +7,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from app.api.headers import set_no_store_headers
 from app.auth.dependencies import get_admin_profile
 from app.db.session import get_db
 from app.models import (
+    AdminAuditLog,
     CommissionLedger,
     MenuItem,
     Order,
@@ -30,6 +31,9 @@ from app.models import (
     RestaurantMember,
     RestaurantStatus,
 )
+from app.services.admin_audit import record_admin_audit_event
+from app.services.order_deadlines import as_utc
+from app.services.refunds import assess_manual_refund_eligibility, assess_retry_eligibility
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -78,7 +82,14 @@ class AdminOrderRefundSummary(BaseModel):
     reason: str
     attempt_count: int
     provider_error_code: Optional[str]
+    updated_at: datetime
     processed_at: Optional[datetime]
+
+
+class AdminRefundEligibility(BaseModel):
+    eligible: bool
+    action_type: Literal["none", "initiate", "retry"]
+    reason: Optional[str] = None
 
 
 class AdminOrderSummary(BaseModel):
@@ -99,6 +110,7 @@ class AdminOrderSummary(BaseModel):
     created_at: datetime
     latest_payment: Optional[AdminOrderPaymentSummary]
     latest_refund: Optional[AdminOrderRefundSummary]
+    refund_eligibility: AdminRefundEligibility
 
 
 class AdminRefundRecord(BaseModel):
@@ -114,7 +126,11 @@ class AdminRefundRecord(BaseModel):
     provider_status: Optional[str]
     provider_error_code: Optional[str]
     attempt_count: int
+    retry_eligible: bool
+    retry_ineligible_reason: Optional[str] = None
+    reconciliation_required: bool
     created_at: datetime
+    updated_at: datetime
     processed_at: Optional[datetime]
 
 
@@ -150,16 +166,26 @@ class AdminCustomerSummary(BaseModel):
 
 class AdminAuditEvent(BaseModel):
     id: str
-    category: Literal["order_status", "pickup_verification", "webhook"]
+    category: Literal["admin_action", "order_status", "pickup_verification", "webhook"]
     occurred_at: datetime
     event_name: str
     subject: str
     detail: str
     actor_id: Optional[UUID]
+    actor_label: Optional[str] = None
+    target_type: Optional[str] = None
+    target_id: Optional[UUID] = None
+    previous_state: Optional[str] = None
+    new_state: Optional[str] = None
+    reason: Optional[str] = None
+    details: Optional[dict[str, object]] = None
 
 
 class AdminAuditResponse(BaseModel):
     events: list[AdminAuditEvent]
+    total_count: Optional[int] = None
+    has_more: bool = False
+    historical_gap_notice: str
     supported_sources: list[str]
     unsupported_sources: list[str]
 
@@ -254,13 +280,12 @@ def get_admin_overview(
         settlement_status=_settlement_status_payload(),
         audit_capabilities={
             "supported_sources": [
+                "AdminAuditLog",
                 "OrderStatusHistory",
                 "PickupVerificationEvent",
                 "RazorpayWebhookEvent",
             ],
-            "missing_sources": [
-                "Dedicated admin_audit_logs table for application approvals, restaurant suspensions, and account moderation is not yet implemented.",
-            ],
+            "missing_sources": [],
         },
     )
 
@@ -358,6 +383,7 @@ def _transition_restaurant_status(
     restaurant_id: UUID,
     expected_status: RestaurantStatus,
     target_status: RestaurantStatus,
+    actor_id: UUID,
     db: Session,
 ) -> AdminRestaurantSummary:
     try:
@@ -381,6 +407,25 @@ def _transition_restaurant_status(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Restaurant status is {existing.status} and cannot transition to {target_status.value}.",
             )
+        restaurant = db.get(Restaurant, restaurant_id)
+        if restaurant is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Restaurant not found.")
+        action_type = (
+            "restaurant.suspend"
+            if target_status == RestaurantStatus.SUSPENDED
+            else "restaurant.reactivate"
+        )
+        record_admin_audit_event(
+            db,
+            actor_id=actor_id,
+            action_type=action_type,
+            target_type="restaurant",
+            target_id=restaurant.id,
+            target_label=restaurant.name,
+            previous_state=expected_status.value,
+            new_state=target_status.value,
+            details={"restaurant_slug": restaurant.slug},
+        )
         db.commit()
     except HTTPException:
         db.rollback()
@@ -389,9 +434,7 @@ def _transition_restaurant_status(
         db.rollback()
         raise
 
-    restaurant = db.get(Restaurant, restaurant_id)
-    if restaurant is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Restaurant not found.")
+    db.refresh(restaurant)
 
     member_count = int(
         db.scalar(
@@ -431,7 +474,7 @@ def _transition_restaurant_status(
 def suspend_restaurant(
     restaurant_id: UUID,
     response: Response,
-    _admin: Profile = Depends(get_admin_profile),
+    admin: Profile = Depends(get_admin_profile),
     db: Session = Depends(get_db),
 ) -> AdminRestaurantSummary:
     set_no_store_headers(response)
@@ -439,6 +482,7 @@ def suspend_restaurant(
         restaurant_id,
         expected_status=RestaurantStatus.APPROVED,
         target_status=RestaurantStatus.SUSPENDED,
+        actor_id=admin.id,
         db=db,
     )
 
@@ -447,7 +491,7 @@ def suspend_restaurant(
 def reactivate_restaurant(
     restaurant_id: UUID,
     response: Response,
-    _admin: Profile = Depends(get_admin_profile),
+    admin: Profile = Depends(get_admin_profile),
     db: Session = Depends(get_db),
 ) -> AdminRestaurantSummary:
     set_no_store_headers(response)
@@ -455,6 +499,7 @@ def reactivate_restaurant(
         restaurant_id,
         expected_status=RestaurantStatus.SUSPENDED,
         target_status=RestaurantStatus.APPROVED,
+        actor_id=admin.id,
         db=db,
     )
 
@@ -465,18 +510,21 @@ def list_admin_orders(
     order_status: Optional[OrderStatus] = Query(default=None),
     payment_status: Optional[PaymentStatus] = Query(default=None),
     restaurant_id: Optional[UUID] = Query(default=None),
+    search: Optional[str] = Query(default=None, max_length=100),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     _admin: Profile = Depends(get_admin_profile),
     db: Session = Depends(get_db),
 ) -> list[AdminOrderSummary]:
     set_no_store_headers(response)
+    now = datetime.now(timezone.utc)
     statement = (
         select(Order)
         .options(
             joinedload(Order.restaurant),
             selectinload(Order.payments),
             selectinload(Order.refunds),
+            selectinload(Order.commission_entries),
         )
     )
     if order_status is not None:
@@ -485,6 +533,14 @@ def list_admin_orders(
         statement = statement.where(Order.payment_status == payment_status.value)
     if restaurant_id is not None:
         statement = statement.where(Order.restaurant_id == restaurant_id)
+    if search is not None and search.strip():
+        needle = f"%{search.strip().lower()}%"
+        statement = statement.where(
+            or_(
+                func.lower(Order.order_number).like(needle),
+                Order.restaurant.has(func.lower(Restaurant.name).like(needle)),
+            )
+        )
 
     orders = db.scalars(
         statement.order_by(Order.created_at.desc(), Order.id.desc())
@@ -503,6 +559,13 @@ def list_admin_orders(
             max(order.refunds, key=lambda entry: (entry.created_at, entry.id))
             if order.refunds
             else None
+        )
+        eligible, action_type, reason = assess_manual_refund_eligibility(
+            order,
+            list(order.payments),
+            list(order.refunds),
+            list(order.commission_entries),
+            now=now,
         )
         summaries.append(
             AdminOrderSummary(
@@ -542,10 +605,16 @@ def list_admin_orders(
                         reason=latest_refund.reason,
                         attempt_count=latest_refund.attempt_count,
                         provider_error_code=latest_refund.provider_error_code,
+                        updated_at=latest_refund.updated_at,
                         processed_at=latest_refund.processed_at,
                     )
                     if latest_refund is not None
                     else None
+                ),
+                refund_eligibility=AdminRefundEligibility(
+                    eligible=eligible,
+                    action_type=action_type,
+                    reason=reason,
                 ),
             )
         )
@@ -562,9 +631,10 @@ def list_admin_refunds_and_commissions(
     db: Session = Depends(get_db),
 ) -> AdminRefundsAndCommissionsResponse:
     set_no_store_headers(response)
+    now = datetime.now(timezone.utc)
 
     refund_stmt = (
-        select(Refund, Order.order_number, Restaurant.name)
+        select(Refund, Order, Restaurant.name)
         .join(Order, Order.id == Refund.order_id)
         .join(Restaurant, Restaurant.id == Order.restaurant_id)
     )
@@ -574,26 +644,62 @@ def list_admin_refunds_and_commissions(
         refund_stmt.order_by(Refund.created_at.desc(), Refund.id.desc())
         .offset(offset)
         .limit(limit)
-    )
-    refunds = [
-        AdminRefundRecord(
-            id=refund.id,
-            order_id=refund.order_id,
-            order_number=order_number,
-            restaurant_name=restaurant_name,
-            amount=refund.amount,
-            currency=refund.currency,
-            status=refund.status,
-            source=refund.source,
-            reason=refund.reason,
-            provider_status=refund.provider_status,
-            provider_error_code=refund.provider_error_code,
-            attempt_count=refund.attempt_count,
-            created_at=refund.created_at,
-            processed_at=refund.processed_at,
+    ).all()
+
+    payment_ids = {refund.payment_id for refund, _order, _restaurant_name in refund_rows}
+    order_ids = {order.id for _refund, order, _restaurant_name in refund_rows}
+    payments_by_id: dict[UUID, Payment] = {}
+    commissions_by_key: dict[tuple[UUID, UUID], CommissionLedger] = {}
+    if payment_ids:
+        for payment in db.scalars(select(Payment).where(Payment.id.in_(payment_ids))).all():
+            payments_by_id[payment.id] = payment
+    if order_ids and payment_ids:
+        for entry in db.scalars(
+            select(CommissionLedger).where(
+                CommissionLedger.order_id.in_(order_ids),
+                CommissionLedger.payment_id.in_(payment_ids),
+                CommissionLedger.entry_type == "commission",
+            )
+        ).all():
+            if entry.payment_id is not None:
+                commissions_by_key[(entry.order_id, entry.payment_id)] = entry
+
+    refunds: list[AdminRefundRecord] = []
+    for refund, order, restaurant_name in refund_rows:
+        payment = payments_by_id.get(refund.payment_id)
+        commission = commissions_by_key.get((order.id, refund.payment_id))
+        retry_eligible, retry_reason = assess_retry_eligibility(
+            order,
+            payment,
+            refund,
+            commission,
+            now=now,
         )
-        for refund, order_number, restaurant_name in refund_rows
-    ]
+        refunds.append(
+            AdminRefundRecord(
+                id=refund.id,
+                order_id=refund.order_id,
+                order_number=order.order_number,
+                restaurant_name=restaurant_name,
+                amount=refund.amount,
+                currency=refund.currency,
+                status=refund.status,
+                source=refund.source,
+                reason=refund.reason,
+                provider_status=refund.provider_status,
+                provider_error_code=refund.provider_error_code,
+                attempt_count=refund.attempt_count,
+                retry_eligible=retry_eligible,
+                retry_ineligible_reason=retry_reason,
+                reconciliation_required=(
+                    refund.status == RefundStatus.RECONCILIATION_REQUIRED.value
+                    or order.payment_status == PaymentStatus.RECONCILIATION_REQUIRED.value
+                ),
+                created_at=refund.created_at,
+                updated_at=refund.updated_at,
+                processed_at=refund.processed_at,
+            )
+        )
 
     commission_rows = db.execute(
         select(CommissionLedger, Order.order_number, Restaurant.name)
@@ -687,75 +793,255 @@ def list_admin_customers(
     ]
 
 
+def _format_actor_label(full_name: Optional[str], email: Optional[str]) -> Optional[str]:
+    cleaned_name = full_name.strip() if full_name else ""
+    cleaned_email = email.strip() if email else ""
+    if cleaned_name and cleaned_email:
+        return f"{cleaned_name} ({cleaned_email})"
+    return cleaned_name or cleaned_email or None
+
+
 @router.get("/audit", response_model=AdminAuditResponse)
 def list_admin_audit_history(
     response: Response,
-    category: Literal["all", "order_status", "pickup_verification", "webhook"] = Query(
-        default="all"
-    ),
+    category: Literal[
+        "all",
+        "admin_action",
+        "order_status",
+        "pickup_verification",
+        "webhook",
+    ] = Query(default="all"),
+    action_type: Optional[str] = Query(default=None, max_length=64),
+    target_type: Optional[Literal["restaurant", "order", "refund"]] = Query(default=None),
+    actor_id: Optional[UUID] = Query(default=None),
+    search: Optional[str] = Query(default=None, max_length=100),
+    date_from: Optional[date] = Query(default=None),
+    date_to: Optional[date] = Query(default=None),
     limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     _admin: Profile = Depends(get_admin_profile),
     db: Session = Depends(get_db),
 ) -> AdminAuditResponse:
     set_no_store_headers(response)
-    events: list[AdminAuditEvent] = []
-
-    if category in ("all", "order_status"):
-        rows = db.execute(
-            select(OrderStatusHistory, Order.order_number)
-            .join(Order, Order.id == OrderStatusHistory.order_id)
-            .order_by(OrderStatusHistory.created_at.desc(), OrderStatusHistory.id.desc())
-            .limit(limit)
+    if date_from is not None and date_to is not None and date_from > date_to:
+        raise HTTPException(
+            status_code=422,
+            detail="date_from cannot be after date_to.",
         )
-        for row, order_number in rows:
-            transition = (
-                f"{row.old_status} -> {row.new_status}"
-                if row.old_status
-                else row.new_status
-            )
-            events.append(
-                AdminAuditEvent(
-                    id=f"status-{row.id}",
-                    category="order_status",
-                    occurred_at=row.created_at,
-                    event_name=row.new_status,
-                    subject=order_number,
-                    detail=f"Order transitioned {transition}",
-                    actor_id=row.changed_by,
+
+    start_dt = (
+        datetime.combine(date_from, time.min, tzinfo=timezone.utc)
+        if date_from is not None
+        else None
+    )
+    end_dt = (
+        datetime.combine(date_to + timedelta(days=1), time.min, tzinfo=timezone.utc)
+        if date_to is not None
+        else None
+    )
+    cleaned_action = action_type.strip() if action_type and action_type.strip() else None
+    needle = f"%{search.strip().lower()}%" if search and search.strip() else None
+    fetch_window = offset + limit + 1
+    events: list[AdminAuditEvent] = []
+    total_count: Optional[int] = None
+
+    if category in ("all", "admin_action"):
+        actor_profile = aliased(Profile)
+        admin_stmt = select(
+            AdminAuditLog,
+            actor_profile.full_name,
+            actor_profile.email,
+        ).outerjoin(actor_profile, actor_profile.id == AdminAuditLog.actor_id)
+        if cleaned_action is not None:
+            admin_stmt = admin_stmt.where(AdminAuditLog.action_type == cleaned_action)
+        if target_type is not None:
+            admin_stmt = admin_stmt.where(AdminAuditLog.target_type == target_type)
+        if actor_id is not None:
+            admin_stmt = admin_stmt.where(AdminAuditLog.actor_id == actor_id)
+        if start_dt is not None:
+            admin_stmt = admin_stmt.where(AdminAuditLog.created_at >= start_dt)
+        if end_dt is not None:
+            admin_stmt = admin_stmt.where(AdminAuditLog.created_at < end_dt)
+        if needle is not None:
+            admin_stmt = admin_stmt.where(
+                or_(
+                    func.lower(AdminAuditLog.action_type).like(needle),
+                    func.lower(func.coalesce(AdminAuditLog.target_label, "")).like(needle),
+                    func.lower(func.coalesce(AdminAuditLog.reason, "")).like(needle),
+                    func.lower(func.coalesce(actor_profile.full_name, "")).like(needle),
+                    func.lower(func.coalesce(actor_profile.email, "")).like(needle),
                 )
             )
 
-    if category in ("all", "pickup_verification"):
+        if category == "admin_action":
+            count_subq = admin_stmt.with_only_columns(AdminAuditLog.id).subquery()
+            total_count = int(db.scalar(select(func.count()).select_from(count_subq)) or 0)
+
         rows = db.execute(
-            select(PickupVerificationEvent, Order.order_number)
-            .join(Order, Order.id == PickupVerificationEvent.order_id)
-            .order_by(
+            admin_stmt.order_by(AdminAuditLog.created_at.desc(), AdminAuditLog.id.desc())
+            .offset(offset if category == "admin_action" else 0)
+            .limit(limit + 1 if category == "admin_action" else fetch_window)
+        ).all()
+        for row, full_name, email in rows:
+            transition = (
+                f" ({row.previous_state} -> {row.new_state})"
+                if row.previous_state and row.new_state
+                else ""
+            )
+            reason_suffix = f" Reason: {row.reason}" if row.reason else ""
+            events.append(
+                AdminAuditEvent(
+                    id=f"admin-{row.id}",
+                    category="admin_action",
+                    occurred_at=row.created_at,
+                    event_name=row.action_type,
+                    subject=row.target_label or str(row.target_id),
+                    detail=f"Admin action {row.action_type}{transition}.{reason_suffix}".strip(),
+                    actor_id=row.actor_id,
+                    actor_label=_format_actor_label(full_name, email),
+                    target_type=row.target_type,
+                    target_id=row.target_id,
+                    previous_state=row.previous_state,
+                    new_state=row.new_state,
+                    reason=row.reason,
+                    details=row.details if isinstance(row.details, dict) else None,
+                )
+            )
+
+    order_actor_ids: set[UUID] = set()
+    status_rows: list[tuple[OrderStatusHistory, str]] = []
+    pickup_rows: list[tuple[PickupVerificationEvent, str]] = []
+
+    if (
+        category in ("all", "order_status")
+        and target_type in (None, "order")
+    ):
+        status_stmt = select(OrderStatusHistory, Order.order_number).join(
+            Order, Order.id == OrderStatusHistory.order_id
+        )
+        if cleaned_action is not None:
+            status_stmt = status_stmt.where(OrderStatusHistory.new_status == cleaned_action)
+        if actor_id is not None:
+            status_stmt = status_stmt.where(OrderStatusHistory.changed_by == actor_id)
+        if start_dt is not None:
+            status_stmt = status_stmt.where(OrderStatusHistory.created_at >= start_dt)
+        if end_dt is not None:
+            status_stmt = status_stmt.where(OrderStatusHistory.created_at < end_dt)
+        if needle is not None:
+            status_stmt = status_stmt.where(
+                or_(
+                    func.lower(Order.order_number).like(needle),
+                    func.lower(OrderStatusHistory.new_status).like(needle),
+                    func.lower(func.coalesce(OrderStatusHistory.old_status, "")).like(needle),
+                )
+            )
+        status_rows = db.execute(
+            status_stmt.order_by(
+                OrderStatusHistory.created_at.desc(),
+                OrderStatusHistory.id.desc(),
+            ).limit(fetch_window)
+        ).all()
+        order_actor_ids.update(row.changed_by for row, _ in status_rows if row.changed_by is not None)
+
+    if (
+        category in ("all", "pickup_verification")
+        and target_type in (None, "order")
+    ):
+        pickup_stmt = select(PickupVerificationEvent, Order.order_number).join(
+            Order, Order.id == PickupVerificationEvent.order_id
+        )
+        if cleaned_action is not None:
+            pickup_stmt = pickup_stmt.where(PickupVerificationEvent.event_type == cleaned_action)
+        if actor_id is not None:
+            pickup_stmt = pickup_stmt.where(PickupVerificationEvent.actor_id == actor_id)
+        if start_dt is not None:
+            pickup_stmt = pickup_stmt.where(PickupVerificationEvent.created_at >= start_dt)
+        if end_dt is not None:
+            pickup_stmt = pickup_stmt.where(PickupVerificationEvent.created_at < end_dt)
+        if needle is not None:
+            pickup_stmt = pickup_stmt.where(
+                or_(
+                    func.lower(Order.order_number).like(needle),
+                    func.lower(PickupVerificationEvent.event_type).like(needle),
+                )
+            )
+        pickup_rows = db.execute(
+            pickup_stmt.order_by(
                 PickupVerificationEvent.created_at.desc(),
                 PickupVerificationEvent.id.desc(),
-            )
-            .limit(limit)
+            ).limit(fetch_window)
+        ).all()
+        order_actor_ids.update(row.actor_id for row, _ in pickup_rows if row.actor_id is not None)
+
+    actor_labels: dict[UUID, Optional[str]] = {}
+    if order_actor_ids:
+        for prof in db.scalars(select(Profile).where(Profile.id.in_(order_actor_ids))).all():
+            actor_labels[prof.id] = _format_actor_label(prof.full_name, prof.email)
+
+    for row, order_number in status_rows:
+        transition = (
+            f"{row.old_status} -> {row.new_status}"
+            if row.old_status
+            else row.new_status
         )
-        for row, order_number in rows:
-            events.append(
-                AdminAuditEvent(
-                    id=f"pickup-{row.id}",
-                    category="pickup_verification",
-                    occurred_at=row.created_at,
-                    event_name=row.event_type,
-                    subject=order_number,
-                    detail=f"Pickup verification event: {row.event_type}",
-                    actor_id=row.actor_id,
+        events.append(
+            AdminAuditEvent(
+                id=f"status-{row.id}",
+                category="order_status",
+                occurred_at=row.created_at,
+                event_name=row.new_status,
+                subject=order_number,
+                detail=f"Order transitioned {transition}",
+                actor_id=row.changed_by,
+                actor_label=actor_labels.get(row.changed_by) if row.changed_by else None,
+                target_type="order",
+                target_id=row.order_id,
+                previous_state=row.old_status,
+                new_state=row.new_status,
+            )
+        )
+
+    for row, order_number in pickup_rows:
+        events.append(
+            AdminAuditEvent(
+                id=f"pickup-{row.id}",
+                category="pickup_verification",
+                occurred_at=row.created_at,
+                event_name=row.event_type,
+                subject=order_number,
+                detail=f"Pickup verification event: {row.event_type}",
+                actor_id=row.actor_id,
+                actor_label=actor_labels.get(row.actor_id) if row.actor_id else None,
+                target_type="order",
+                target_id=row.order_id,
+            )
+        )
+
+    if (
+        category in ("all", "webhook")
+        and target_type is None
+        and actor_id is None
+    ):
+        webhook_stmt = select(RazorpayWebhookEvent)
+        if cleaned_action is not None:
+            webhook_stmt = webhook_stmt.where(RazorpayWebhookEvent.event_type == cleaned_action)
+        if start_dt is not None:
+            webhook_stmt = webhook_stmt.where(RazorpayWebhookEvent.received_at >= start_dt)
+        if end_dt is not None:
+            webhook_stmt = webhook_stmt.where(RazorpayWebhookEvent.received_at < end_dt)
+        if needle is not None:
+            webhook_stmt = webhook_stmt.where(
+                or_(
+                    func.lower(RazorpayWebhookEvent.event_type).like(needle),
+                    func.lower(RazorpayWebhookEvent.event_id).like(needle),
+                    func.lower(RazorpayWebhookEvent.outcome).like(needle),
                 )
             )
-
-    if category in ("all", "webhook"):
         rows = db.scalars(
-            select(RazorpayWebhookEvent)
-            .order_by(
+            webhook_stmt.order_by(
                 RazorpayWebhookEvent.received_at.desc(),
                 RazorpayWebhookEvent.id.desc(),
-            )
-            .limit(limit)
+            ).limit(fetch_window)
         ).all()
         for row in rows:
             events.append(
@@ -771,15 +1057,29 @@ def list_admin_audit_history(
                 )
             )
 
-    events.sort(key=lambda item: item.occurred_at, reverse=True)
+    if category == "admin_action":
+        has_more = len(events) > limit
+        paged_events = events[:limit]
+    else:
+        events.sort(key=lambda item: (as_utc(item.occurred_at), item.id), reverse=True)
+        has_more = len(events) > offset + limit
+        paged_events = events[offset : offset + limit]
+
     return AdminAuditResponse(
-        events=events[:limit],
+        events=paged_events,
+        total_count=total_count,
+        has_more=has_more,
+        historical_gap_notice=(
+            "Admin decisions (application approvals/rejections, restaurant suspensions/reactivations, "
+            "manual refund initiations, and refund retries) are persisted in admin_audit_logs from "
+            "migration 0013_admin_audit_logs onward. Earlier administrative actions that predate "
+            "0013_admin_audit_logs were not recorded separately and are not reconstructed."
+        ),
         supported_sources=[
+            "AdminAuditLog",
             "OrderStatusHistory",
             "PickupVerificationEvent",
             "RazorpayWebhookEvent",
         ],
-        unsupported_sources=[
-            "Dedicated admin_audit_logs records for application approvals/rejections, restaurant suspensions, and account moderation are not yet persisted by the database schema.",
-        ],
+        unsupported_sources=[],
     )

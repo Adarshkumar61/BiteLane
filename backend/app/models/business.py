@@ -16,6 +16,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    JSON,
     Numeric,
     String,
     Table,
@@ -24,6 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -1204,3 +1206,53 @@ class NotificationDelivery(TimestampMixin, Base):
 
     outbox: Mapped[NotificationOutbox] = relationship(back_populates="deliveries")
     push_subscription: Mapped[Optional[PushSubscription]] = relationship()
+
+
+class AdminAuditLog(Base):
+    __tablename__ = "admin_audit_logs"
+    __table_args__ = (
+        CheckConstraint(
+            "length(trim(action_type)) > 0 AND length(action_type) <= 64",
+            name="ck_admin_audit_logs_action_type_nonblank",
+        ),
+        CheckConstraint(
+            "target_type IN ('restaurant', 'order', 'refund')",
+            name="ck_admin_audit_logs_target_type",
+        ),
+        CheckConstraint(
+            "reason IS NULL OR (length(trim(reason)) > 0 AND length(reason) <= 500)",
+            name="ck_admin_audit_logs_reason_nonblank",
+        ),
+        Index("ix_admin_audit_logs_created_at", "created_at", "id"),
+        Index("ix_admin_audit_logs_actor_created_at", "actor_id", "created_at"),
+        Index("ix_admin_audit_logs_action_created_at", "action_type", "created_at"),
+        Index("ix_admin_audit_logs_target", "target_type", "target_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    actor_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "profiles.id",
+            name="fk_admin_audit_logs_actor_id_profiles",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    action_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    target_label: Mapped[Optional[str]] = mapped_column(String(200))
+    previous_state: Mapped[Optional[str]] = mapped_column(String(64))
+    new_state: Mapped[Optional[str]] = mapped_column(String(64))
+    reason: Mapped[Optional[str]] = mapped_column(String(500))
+    details: Mapped[Optional[dict[str, object]]] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    actor: Mapped[Profile] = relationship()

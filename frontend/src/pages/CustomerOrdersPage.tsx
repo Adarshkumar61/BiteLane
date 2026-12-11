@@ -55,12 +55,20 @@ function formatLocationType(type: CustomerOrder['order_location_type']): string 
   return 'Pickup location'
 }
 
+const ACTIVE_CUSTOMER_STATUSES = new Set([
+  'pending_acceptance',
+  'accepted',
+  'preparing',
+  'ready_for_pickup',
+])
+
 export function CustomerOrdersPage() {
   const { orderId: routeOrderId } = useParams()
   const { session } = useAuth()
   const userId = session?.user.id ?? 'anonymous'
   const queryClient = useQueryClient()
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null)
+  const [orderView, setOrderView] = useState<'all' | 'active'>('all')
   const [visibleLimit, setVisibleLimit] = useState(25)
   const [pickupCodeError, setPickupCodeError] = useState<string | null>(null)
   const [refreshingOrderId, setRefreshingOrderId] = useState<string | null>(null)
@@ -310,42 +318,94 @@ export function CustomerOrdersPage() {
         ) : (
           <div className="mt-8 grid gap-6 lg:grid-cols-[0.95fr_1.05fr] lg:items-start">
             <section aria-label="Order list">
-              <ul className="space-y-3">
-                {ordersQuery.data.map((order) => {
-                  const selected = order.id === activeOrder?.id
-                  return (
-                    <li key={order.id}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedOrderId(order.id)
-                          setPickupCodeError(null)
-                        }}
-                        className={`w-full rounded-2xl border p-4 text-left transition ${
-                          selected
-                            ? 'border-chili bg-card ring-2 ring-chili/25'
-                            : 'border-line bg-card hover:border-ink/40'
-                        }`}
+              {(() => {
+                const allOrders = ordersQuery.data
+                const activeCount = allOrders.filter((entry) =>
+                  ACTIVE_CUSTOMER_STATUSES.has(entry.order_status),
+                ).length
+                const filteredOrders =
+                  orderView === 'active'
+                    ? allOrders.filter((entry) =>
+                        ACTIVE_CUSTOMER_STATUSES.has(entry.order_status),
+                      )
+                    : allOrders
+
+                return (
+                  <>
+                    <div
+                      className="mb-4 flex flex-wrap gap-2"
+                      role="group"
+                      aria-label="Filter customer orders"
+                    >
+                      <Button
+                        variant={orderView === 'all' ? 'primary' : 'ghost'}
+                        className="px-4 py-2 text-xs sm:text-sm"
+                        onClick={() => setOrderView('all')}
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-semibold text-ink">
-                            {order.order_number}
-                          </span>
-                          <span className="rounded-full border border-line bg-paper px-2.5 py-0.5 text-xs font-medium capitalize text-ink">
-                            {formatOrderStatus(order.order_status)}
-                          </span>
-                        </div>
-                        <p className="mt-1 text-sm text-ink-muted">
-                          {order.restaurant.name} · {formatRupees(order.total_amount)}
-                        </p>
-                        <p className="mt-1 text-xs text-ink-muted">
-                          Placed {formatTimestamp(order.created_at)}
-                        </p>
-                      </button>
-                    </li>
-                  )
-                })}
-              </ul>
+                        All orders ({allOrders.length})
+                      </Button>
+                      <Button
+                        variant={orderView === 'active' ? 'primary' : 'ghost'}
+                        className="px-4 py-2 text-xs sm:text-sm"
+                        onClick={() => setOrderView('active')}
+                      >
+                        Active ({activeCount})
+                      </Button>
+                    </div>
+                    {filteredOrders.length === 0 ? (
+                      <p className="rounded-2xl border border-line bg-card p-5 text-sm text-ink-muted">
+                        No active orders in progress right now.
+                      </p>
+                    ) : (
+                      <ul className="space-y-3">
+                        {filteredOrders.map((order) => {
+                          const selected = order.id === activeOrder?.id
+                          const isActiveOrder = ACTIVE_CUSTOMER_STATUSES.has(
+                            order.order_status,
+                          )
+                          return (
+                            <li key={order.id}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedOrderId(order.id)
+                                  setPickupCodeError(null)
+                                }}
+                                className={`w-full rounded-2xl border p-4 text-left transition ${
+                                  selected
+                                    ? 'border-chili bg-card ring-2 ring-chili/25'
+                                    : 'border-line bg-card hover:border-ink/40'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-semibold text-ink">
+                                    {order.order_number}
+                                  </span>
+                                  <span
+                                    className={`rounded-full border px-2.5 py-0.5 text-xs font-medium capitalize ${
+                                      isActiveOrder
+                                        ? 'border-chili/40 bg-chili/10 text-chili'
+                                        : 'border-line bg-paper text-ink'
+                                    }`}
+                                  >
+                                    {formatOrderStatus(order.order_status)}
+                                  </span>
+                                </div>
+                                <p className="mt-1 text-sm text-ink-muted">
+                                  {order.restaurant.name} · {formatRupees(order.total_amount)}
+                                </p>
+                                <p className="mt-1 text-xs text-ink-muted">
+                                  Placed {formatTimestamp(order.created_at)}
+                                </p>
+                              </button>
+                            </li>
+                          )
+                        })}
+                      </ul>
+                    )}
+                  </>
+                )
+              })()}
               {ordersQuery.data.length >= visibleLimit ? (
                 <div className="mt-4">
                   <Button
@@ -458,15 +518,22 @@ export function CustomerOrdersPage() {
                         : 'Your pickup has been verified and completed.'}
                     </p>
                   </div>
-                ) : activeOrder.order_status === 'cancelled' ? (
+                ) : activeOrder.order_status === 'cancelled' ||
+                  activeOrder.order_status === 'rejected' ? (
                   <div
                     className="mt-5 rounded-2xl border border-red-200 bg-red-50 p-4 text-red-950"
                     role="status"
                   >
-                    <p className="font-semibold">Order cancelled</p>
+                    <p className="font-semibold">
+                      {activeOrder.order_status === 'rejected'
+                        ? 'Order rejected'
+                        : 'Order cancelled'}
+                    </p>
                     <p className="mt-1 text-sm">
                       {activeOrder.cancellation_reason ??
-                        'Order automatically cancelled because the restaurant did not confirm within the acceptance window.'}
+                        (activeOrder.order_status === 'rejected'
+                          ? 'This order was rejected and any eligible payment is refunded automatically.'
+                          : 'Order automatically cancelled because the restaurant did not confirm within the acceptance window.')}
                     </p>
                   </div>
                 ) : activeOrder.order_status === 'pending_acceptance' ? (

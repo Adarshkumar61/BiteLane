@@ -10,6 +10,7 @@ from app.api.restaurant_applications import RestaurantApplicationResponse
 from app.auth.dependencies import get_admin_profile
 from app.db.session import get_db
 from app.models import Profile, Restaurant, RestaurantStatus
+from app.services.admin_audit import record_admin_audit_event
 
 router = APIRouter(prefix="/admin/restaurant-applications", tags=["admin"])
 
@@ -43,6 +44,7 @@ def list_restaurant_applications(
 def _decide_pending_application(
     restaurant_id: UUID,
     new_status: RestaurantStatus,
+    actor_id: UUID,
     db: Session,
 ) -> RestaurantApplicationResponse:
     try:
@@ -74,9 +76,25 @@ def _decide_pending_application(
                 detail="Restaurant application not found.",
             )
         db.refresh(restaurant)
-        response = RestaurantApplicationResponse.model_validate(restaurant)
+        action_type = (
+            "restaurant_application.approve"
+            if new_status == RestaurantStatus.APPROVED
+            else "restaurant_application.reject"
+        )
+        record_admin_audit_event(
+            db,
+            actor_id=actor_id,
+            action_type=action_type,
+            target_type="restaurant",
+            target_id=restaurant.id,
+            target_label=restaurant.name,
+            previous_state=RestaurantStatus.PENDING.value,
+            new_state=new_status.value,
+            details={"restaurant_slug": restaurant.slug},
+        )
+        response_payload = RestaurantApplicationResponse.model_validate(restaurant)
         db.commit()
-        return response
+        return response_payload
     except SQLAlchemyError:
         db.rollback()
         raise
@@ -88,12 +106,15 @@ def _decide_pending_application(
 )
 def approve_restaurant_application(
     restaurant_id: UUID,
-    _admin: Profile = Depends(get_admin_profile),
+    response: Response,
+    admin: Profile = Depends(get_admin_profile),
     db: Session = Depends(get_db),
 ) -> RestaurantApplicationResponse:
+    set_no_store_headers(response)
     return _decide_pending_application(
         restaurant_id,
         RestaurantStatus.APPROVED,
+        admin.id,
         db,
     )
 
@@ -104,11 +125,14 @@ def approve_restaurant_application(
 )
 def reject_restaurant_application(
     restaurant_id: UUID,
-    _admin: Profile = Depends(get_admin_profile),
+    response: Response,
+    admin: Profile = Depends(get_admin_profile),
     db: Session = Depends(get_db),
 ) -> RestaurantApplicationResponse:
+    set_no_store_headers(response)
     return _decide_pending_application(
         restaurant_id,
         RestaurantStatus.REJECTED,
+        admin.id,
         db,
     )

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from app.api.headers import set_no_store_headers
 from app.api.payments import get_razorpay_client
 from app.auth.dependencies import get_admin_profile
 from app.db.session import get_db
@@ -78,6 +79,7 @@ def create_order_refund(
     db: Session = Depends(get_db),
     razorpay: RazorpayClient = Depends(get_razorpay_client),
 ) -> RefundResponse:
+    set_no_store_headers(response)
     try:
         result = initiate_full_refund(
             db,
@@ -103,12 +105,18 @@ def create_order_refund(
 def retry_pending_refund(
     refund_id: UUID,
     response: Response,
-    _admin: Profile = Depends(get_admin_profile),
+    admin: Profile = Depends(get_admin_profile),
     db: Session = Depends(get_db),
     razorpay: RazorpayClient = Depends(get_razorpay_client),
 ) -> RefundResponse:
+    set_no_store_headers(response)
     try:
-        result = retry_refund_service(db, razorpay, refund_id)
+        result = retry_refund_service(
+            db,
+            razorpay,
+            refund_id,
+            actor_id=admin.id,
+        )
     except RefundServiceError as error:
         raise HTTPException(
             status_code=error.status_code,
@@ -128,9 +136,11 @@ def retry_pending_refund(
 )
 def get_admin_refund(
     refund_id: UUID,
+    response: Response,
     _admin: Profile = Depends(get_admin_profile),
     db: Session = Depends(get_db),
 ) -> RefundResponse:
+    set_no_store_headers(response)
     refund = db.get(Refund, refund_id)
     if refund is None:
         raise HTTPException(

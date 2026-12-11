@@ -409,7 +409,14 @@ export type AdminOrderRefundSummary = {
   reason: string
   attempt_count: number
   provider_error_code: string | null
+  updated_at: string
   processed_at: string | null
+}
+
+export type AdminRefundEligibility = {
+  eligible: boolean
+  action_type: 'none' | 'initiate' | 'retry'
+  reason: string | null
 }
 
 export type AdminOrderSummary = {
@@ -430,6 +437,7 @@ export type AdminOrderSummary = {
   created_at: string
   latest_payment: AdminOrderPaymentSummary | null
   latest_refund: AdminOrderRefundSummary | null
+  refund_eligibility: AdminRefundEligibility
 }
 
 export type AdminRefundRecord = {
@@ -445,7 +453,11 @@ export type AdminRefundRecord = {
   provider_status: string | null
   provider_error_code: string | null
   attempt_count: number
+  retry_eligible: boolean
+  retry_ineligible_reason: string | null
+  reconciliation_required: boolean
   created_at: string
+  updated_at: string
   processed_at: string | null
 }
 
@@ -501,7 +513,14 @@ export type AdminCustomerSummary = {
   created_at: string
 }
 
-export type AdminAuditCategory = 'all' | 'order_status' | 'pickup_verification' | 'webhook'
+export type AdminAuditCategory =
+  | 'all'
+  | 'admin_action'
+  | 'order_status'
+  | 'pickup_verification'
+  | 'webhook'
+
+export type AdminAuditTargetType = 'restaurant' | 'order' | 'refund'
 
 export type AdminAuditEvent = {
   id: string
@@ -511,10 +530,20 @@ export type AdminAuditEvent = {
   subject: string
   detail: string
   actor_id: string | null
+  actor_label?: string | null
+  target_type?: string | null
+  target_id?: string | null
+  previous_state?: string | null
+  new_state?: string | null
+  reason?: string | null
+  details?: Record<string, unknown> | null
 }
 
 export type AdminAuditResponse = {
   events: AdminAuditEvent[]
+  total_count?: number | null
+  has_more?: boolean
+  historical_gap_notice?: string
   supported_sources: string[]
   unsupported_sources: string[]
 }

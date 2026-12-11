@@ -60,9 +60,14 @@ export function AdminRestaurantApplicationsPage() {
           variables.decision === 'approve' ? 'approved' : 'rejected'
         }.`,
       )
-      await queryClient.invalidateQueries({
-        queryKey: ['admin-restaurant-applications', userId],
-      })
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ['admin-restaurant-applications', userId],
+        }),
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'restaurants'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'overview'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'audit'] }),
+      ])
     },
     onSettled: () => {
       setActiveDecisionId(null)

@@ -37,6 +37,7 @@ import type {
   AdminCustomerSummary,
   AdminAuditCategory,
   AdminAuditResponse,
+  AdminAuditTargetType,
 } from '@/types'
 
 export type HealthResponse = {
@@ -392,6 +393,7 @@ export function fetchAdminOrders(options?: {
   orderStatus?: OrderStatus
   paymentStatus?: PaymentStatus
   restaurantId?: string
+  search?: string
   limit?: number
   offset?: number
   signal?: AbortSignal
@@ -405,6 +407,9 @@ export function fetchAdminOrders(options?: {
   }
   if (options?.restaurantId !== undefined) {
     params.set('restaurant_id', options.restaurantId)
+  }
+  if (options?.search?.trim()) {
+    params.set('search', options.search.trim())
   }
   if (options?.limit !== undefined) {
     params.set('limit', String(options.limit))
@@ -490,15 +495,43 @@ export function fetchAdminCustomers(options?: {
 
 export function fetchAdminAudit(options?: {
   category?: AdminAuditCategory
+  actionType?: string
+  targetType?: AdminAuditTargetType
+  actorId?: string
+  search?: string
+  dateFrom?: string
+  dateTo?: string
   limit?: number
+  offset?: number
   signal?: AbortSignal
 }): Promise<AdminAuditResponse> {
   const params = new URLSearchParams()
   if (options?.category !== undefined) {
     params.set('category', options.category)
   }
+  if (options?.actionType?.trim()) {
+    params.set('action_type', options.actionType.trim())
+  }
+  if (options?.targetType !== undefined) {
+    params.set('target_type', options.targetType)
+  }
+  if (options?.actorId?.trim()) {
+    params.set('actor_id', options.actorId.trim())
+  }
+  if (options?.search?.trim()) {
+    params.set('search', options.search.trim())
+  }
+  if (options?.dateFrom) {
+    params.set('date_from', options.dateFrom)
+  }
+  if (options?.dateTo) {
+    params.set('date_to', options.dateTo)
+  }
   if (options?.limit !== undefined) {
     params.set('limit', String(options.limit))
+  }
+  if (options?.offset !== undefined) {
+    params.set('offset', String(options.offset))
   }
   const query = params.toString()
   return authenticatedRequest<AdminAuditResponse>(

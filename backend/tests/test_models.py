@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, configure_mappers
 
 from app.db.base import Base
 from app.models import (
+    AdminAuditLog,
     CommissionLedger,
     MenuCategory,
     MenuItem,
@@ -60,6 +61,7 @@ EXPECTED_TABLES = {
     "push_subscriptions",
     "notification_outbox",
     "notification_deliveries",
+    "admin_audit_logs",
 }
 
 
@@ -867,6 +869,41 @@ def test_phase_g_notification_model_constraints(db_session: Session) -> None:
                     lease_token=uuid4(),
                     lease_expires_at=None,
                     next_attempt_at=datetime.now(timezone.utc),
+                )
+            )
+            db_session.flush()
+    db_session.rollback()
+
+
+def test_admin_audit_log_constraints_and_defaults(db_session: Session) -> None:
+    actor_id = uuid4()
+    db_session.execute(Base.metadata.tables["auth.users"].insert(), [{"id": actor_id}])
+    db_session.add(Profile(id=actor_id, role="admin"))
+    db_session.flush()
+
+    valid_entry = AdminAuditLog(
+        actor_id=actor_id,
+        action_type="restaurant.suspend",
+        target_type="restaurant",
+        target_id=uuid4(),
+        target_label="Night Canteen",
+        previous_state="approved",
+        new_state="suspended",
+    )
+    db_session.add(valid_entry)
+    db_session.flush()
+    assert valid_entry.id is not None
+    assert valid_entry.created_at is not None
+
+    # Invalid target_type rejected by check constraint.
+    with pytest.raises(IntegrityError):
+        with db_session.begin_nested():
+            db_session.add(
+                AdminAuditLog(
+                    actor_id=actor_id,
+                    action_type="unknown.action",
+                    target_type="invalid_target",
+                    target_id=uuid4(),
                 )
             )
             db_session.flush()

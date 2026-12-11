@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import status
@@ -23,6 +24,7 @@ from app.models import (
     RefundSource,
     RefundStatus,
 )
+from app.services.admin_audit import record_admin_audit_event
 from app.services.db_concurrency import run_with_concurrency_retry
 from app.services.order_deadlines import as_utc
 from app.services.razorpay_client import (
@@ -47,6 +49,213 @@ class RefundServiceError(Exception):
 class RefundOperationResult:
     refund: Refund
     status_code: int
+
+
+def _validate_pending_refund_invariants(
+    db: Session,
+    order: Order,
+    payment: Payment,
+    refund: Refund,
+    *,
+    require_verified_capture: bool,
+    with_for_update: bool = True,
+) -> str | None:
+    if payment.provider_payment_id is None:
+        return "provider_payment_id_missing"
+    amount_paise = amount_to_paise(refund.amount)
+    if (
+        order.order_status
+        not in {OrderStatus.REJECTED.value, OrderStatus.CANCELLED.value}
+        or order.payment_status != PaymentStatus.SUCCESS.value
+        or payment.status != PaymentStatus.SUCCESS.value
+        or payment.provider != "razorpay"
+        or payment.currency != "INR"
+        or refund.currency != "INR"
+        or refund.amount != payment.amount
+        or amount_paise is None
+        or amount_paise < 100
+        or (
+            require_verified_capture
+            and (
+                payment.provider_order_id is None
+                or payment.provider_amount != payment.amount
+                or payment.provider_currency != "INR"
+            )
+        )
+    ):
+        return "refund_state_mismatch"
+
+    commission_stmt = select(CommissionLedger).where(
+        CommissionLedger.payment_id == payment.id,
+        CommissionLedger.order_id == order.id,
+        CommissionLedger.entry_type == "commission",
+    )
+    if with_for_update:
+        commission_stmt = commission_stmt.with_for_update()
+    commission = db.scalar(commission_stmt)
+    if (
+        commission is None
+        or commission.restaurant_id != order.restaurant_id
+        or commission.amount != order.commission_amount
+    ):
+        return "commission_entry_mismatch"
+    return None
+
+
+def assess_retry_eligibility(
+    order: Order,
+    payment: Payment | None,
+    refund: Refund,
+    commission: CommissionLedger | None,
+    *,
+    now: datetime | None = None,
+) -> tuple[bool, str | None]:
+    resolved_now = as_utc(now or datetime.now(timezone.utc))
+    if refund.status == RefundStatus.PROCESSED.value:
+        return False, "Refund has already been processed."
+    if refund.status == RefundStatus.RECONCILIATION_REQUIRED.value:
+        return False, "Refund requires manual reconciliation."
+    if refund.status == RefundStatus.FAILED.value:
+        return False, "Failed refund cannot be retried automatically."
+    if refund.status != RefundStatus.PENDING.value:
+        return False, "Only pending refunds can be retried."
+    if (
+        refund.lease_token is not None
+        and refund.lease_expires_at is not None
+        and as_utc(refund.lease_expires_at) > resolved_now
+    ):
+        return False, "Refund is currently being processed."
+    if payment is None or payment.provider_payment_id is None:
+        return False, "Missing provider payment details; manual reconciliation required."
+    amount_paise = amount_to_paise(refund.amount)
+    if (
+        order.order_status
+        not in {OrderStatus.REJECTED.value, OrderStatus.CANCELLED.value}
+        or order.payment_status != PaymentStatus.SUCCESS.value
+        or payment.status != PaymentStatus.SUCCESS.value
+        or payment.provider != "razorpay"
+        or payment.currency != "INR"
+        or refund.currency != "INR"
+        or refund.amount != payment.amount
+        or amount_paise is None
+        or amount_paise < 100
+    ):
+        return False, "Order or payment state mismatch; manual reconciliation required."
+    if (
+        commission is None
+        or commission.restaurant_id != order.restaurant_id
+        or commission.amount != order.commission_amount
+    ):
+        return False, "Commission ledger mismatch; manual reconciliation required."
+    return True, None
+
+
+def assess_manual_refund_eligibility(
+    order: Order,
+    payments: list[Payment],
+    refunds: list[Refund],
+    commission_entries: list[CommissionLedger],
+    *,
+    now: datetime | None = None,
+) -> tuple[bool, Literal["none", "initiate", "retry"], str | None]:
+    resolved_now = as_utc(now or datetime.now(timezone.utc))
+    successful_payments = [
+        payment for payment in payments if payment.status == PaymentStatus.SUCCESS.value
+    ]
+    latest_refund = (
+        max(refunds, key=lambda entry: (entry.created_at, entry.id))
+        if refunds
+        else None
+    )
+    if latest_refund is not None:
+        payment = next(
+            (entry for entry in payments if entry.id == latest_refund.payment_id),
+            None,
+        )
+        commission = (
+            next(
+                (
+                    entry
+                    for entry in commission_entries
+                    if entry.payment_id == payment.id
+                    and entry.order_id == order.id
+                    and entry.entry_type == "commission"
+                ),
+                None,
+            )
+            if payment is not None
+            else None
+        )
+        retry_eligible, retry_reason = assess_retry_eligibility(
+            order,
+            payment,
+            latest_refund,
+            commission,
+            now=resolved_now,
+        )
+        if retry_eligible:
+            return True, "retry", None
+        return False, "none", retry_reason
+
+    if order.payment_status == PaymentStatus.RECONCILIATION_REQUIRED.value:
+        return False, "none", "Payment requires manual reconciliation."
+    if order.payment_status == PaymentStatus.REFUNDED.value:
+        return False, "none", "Order payment has already been refunded."
+    if order.payment_status != PaymentStatus.SUCCESS.value:
+        return False, "none", "Only successfully paid orders can be refunded."
+
+    if order.order_status == OrderStatus.COMPLETED.value:
+        return False, "none", "Completed orders are not eligible for manual refund."
+    if order.order_status in {
+        OrderStatus.ACCEPTED.value,
+        OrderStatus.PREPARING.value,
+        OrderStatus.READY_FOR_PICKUP.value,
+    }:
+        return (
+            False,
+            "none",
+            "Active orders in preparation or ready for pickup cannot be manually refunded.",
+        )
+    if order.order_status not in {
+        OrderStatus.PENDING_ACCEPTANCE.value,
+        OrderStatus.REJECTED.value,
+    }:
+        return (
+            False,
+            "none",
+            f"Orders in status {order.order_status} cannot initiate a manual refund.",
+        )
+
+    if len(successful_payments) != 1:
+        return False, "none", "Order does not have a single successful payment."
+    payment = successful_payments[0]
+    amount_paise = amount_to_paise(payment.amount)
+    if (
+        payment.provider != "razorpay"
+        or payment.provider_payment_id is None
+        or amount_paise is None
+        or amount_paise < 100
+    ):
+        return False, "none", "This payment cannot be refunded automatically."
+
+    commission = next(
+        (
+            entry
+            for entry in commission_entries
+            if entry.payment_id == payment.id
+            and entry.order_id == order.id
+            and entry.entry_type == "commission"
+        ),
+        None,
+    )
+    if (
+        commission is None
+        or commission.amount != order.commission_amount
+        or commission.restaurant_id != order.restaurant_id
+    ):
+        return False, "none", "Payment requires manual reconciliation."
+
+    return True, "initiate", None
 
 
 @dataclass(frozen=True)
@@ -571,6 +780,7 @@ def initiate_full_refund(
             "This payment requires manual reconciliation.",
         )
 
+    previous_order_status = order.order_status
     if order.order_status == OrderStatus.PENDING_ACCEPTANCE.value:
         old_status = order.order_status
         order.order_status = OrderStatus.REJECTED.value
@@ -605,6 +815,24 @@ def initiate_full_refund(
         provider_payment_id = payment.provider_payment_id
         amount = refund.amount
         idempotency_key = refund.provider_idempotency_key
+        if source == RefundSource.ADMIN_MANUAL:
+            record_admin_audit_event(
+                db,
+                actor_id=initiated_by,
+                action_type="refund.initiate",
+                target_type="order",
+                target_id=order.id,
+                target_label=order.order_number,
+                previous_state=previous_order_status,
+                new_state=order.order_status,
+                reason=reason,
+                details={
+                    "refund_id": str(refund_id),
+                    "amount": str(amount),
+                    "currency": refund.currency,
+                    "provider_idempotency_key": idempotency_key,
+                },
+            )
         _commit_or_unavailable(db)
     except SQLAlchemyError:
         db.rollback()
@@ -631,6 +859,7 @@ def retry_pending_refund(
     razorpay: RazorpayClient,
     refund_id: UUID,
     *,
+    actor_id: UUID | None = None,
     settings: Settings | None = None,
 ) -> RefundOperationResult:
     resolved_settings = settings or get_settings()
@@ -638,7 +867,7 @@ def retry_pending_refund(
     scope = _lock_refund_scope(db, refund_id)
     if scope is None:
         raise RefundServiceError(status.HTTP_404_NOT_FOUND, "Refund not found.")
-    _order, payment, refund = scope
+    order, payment, refund = scope
     if refund.status != RefundStatus.PENDING.value:
         raise RefundServiceError(
             status.HTTP_409_CONFLICT,
@@ -653,14 +882,39 @@ def retry_pending_refund(
             status.HTTP_409_CONFLICT,
             "Refund is currently being processed.",
         )
-    if payment.provider_payment_id is None:
+    invariant_error = _validate_pending_refund_invariants(
+        db,
+        order,
+        payment,
+        refund,
+        require_verified_capture=False,
+    )
+    if invariant_error is not None:
+        previous_refund_status = refund.status
         refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
-        refund.provider_error_code = "provider_payment_id_missing"
+        refund.provider_error_code = invariant_error
         _clear_lease(refund)
         refund.next_attempt_at = None
+        if actor_id is not None:
+            record_admin_audit_event(
+                db,
+                actor_id=actor_id,
+                action_type="refund.retry",
+                target_type="refund",
+                target_id=refund.id,
+                target_label=order.order_number,
+                previous_state=previous_refund_status,
+                new_state=refund.status,
+                details={
+                    "order_id": str(order.id),
+                    "outcome": "reconciliation_required",
+                    "error_code": invariant_error,
+                },
+            )
         _commit_or_unavailable(db)
         return RefundOperationResult(refund, status.HTTP_202_ACCEPTED)
 
+    previous_refund_status = refund.status
     lease_token = uuid4()
     refund.lease_token = lease_token
     refund.lease_expires_at = now + timedelta(seconds=resolved_settings.worker_lease_seconds)
@@ -670,6 +924,22 @@ def retry_pending_refund(
     payment_id = payment.provider_payment_id
     amount = refund.amount
     idempotency_key = refund.provider_idempotency_key
+    if actor_id is not None:
+        record_admin_audit_event(
+            db,
+            actor_id=actor_id,
+            action_type="refund.retry",
+            target_type="refund",
+            target_id=refund.id,
+            target_label=order.order_number,
+            previous_state=previous_refund_status,
+            new_state=refund.status,
+            details={
+                "order_id": str(order.id),
+                "attempt_count": refund.attempt_count,
+                "provider_idempotency_key": idempotency_key,
+            },
+        )
     _commit_or_unavailable(db)
     return _send_refund_request(
         db,
@@ -720,46 +990,16 @@ def claim_due_refund(
             db.commit()
             return None
 
-        amount_paise = amount_to_paise(refund.amount)
-        if (
-            order.order_status
-            not in {OrderStatus.REJECTED.value, OrderStatus.CANCELLED.value}
-            or order.payment_status != PaymentStatus.SUCCESS.value
-            or payment.status != PaymentStatus.SUCCESS.value
-            or payment.provider != "razorpay"
-            or payment.provider_payment_id is None
-            or payment.provider_order_id is None
-            or payment.provider_amount != payment.amount
-            or payment.currency != "INR"
-            or payment.provider_currency != "INR"
-            or refund.currency != "INR"
-            or refund.amount != payment.amount
-            or amount_paise is None
-            or amount_paise < 100
-        ):
-            refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
-            refund.provider_error_code = "refund_state_mismatch"
-            _clear_lease(refund)
-            refund.next_attempt_at = None
-            db.commit()
-            return None
-
-        commission = db.scalar(
-            select(CommissionLedger)
-            .where(
-                CommissionLedger.payment_id == payment.id,
-                CommissionLedger.order_id == order.id,
-                CommissionLedger.entry_type == "commission",
-            )
-            .with_for_update()
+        invariant_error = _validate_pending_refund_invariants(
+            db,
+            order,
+            payment,
+            refund,
+            require_verified_capture=True,
         )
-        if (
-            commission is None
-            or commission.restaurant_id != order.restaurant_id
-            or commission.amount != order.commission_amount
-        ):
+        if invariant_error is not None:
             refund.status = RefundStatus.RECONCILIATION_REQUIRED.value
-            refund.provider_error_code = "commission_entry_mismatch"
+            refund.provider_error_code = invariant_error
             _clear_lease(refund)
             refund.next_attempt_at = None
             db.commit()

@@ -1,6 +1,7 @@
 """ORM models used by the application and Alembic."""
 
 from app.models.business import (
+    AdminAuditLog,
     CommissionLedger,
     MenuCategory,
     MenuItem,
@@ -34,6 +35,7 @@ from app.models.business import (
 )
 
 __all__ = [
+    "AdminAuditLog",
     "CommissionLedger",
     "MenuCategory",
     "MenuItem",

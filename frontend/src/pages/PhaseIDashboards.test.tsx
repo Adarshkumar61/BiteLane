@@ -26,6 +26,7 @@ import {
   fetchPublicRestaurants,
   retryAdminRefund,
   suspendAdminRestaurant,
+  createAdminManualRefund,
 } from '@/lib/api'
 import type { Profile } from '@/types'
 
@@ -33,6 +34,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>()
   return {
     ...actual,
+    createAdminManualRefund: vi.fn(),
     fetchAdminAudit: vi.fn(),
     fetchAdminOrders: vi.fn(),
     fetchAdminOverview: vi.fn(),
@@ -346,8 +348,13 @@ describe('Phase I role-based navigation, restaurant workspace, and admin dashboa
         message: 'Razorpay Route marketplace payouts are not configured yet.',
       },
       audit_capabilities: {
-        supported_sources: ['OrderStatusHistory', 'PickupVerificationEvent', 'RazorpayWebhookEvent'],
-        missing_sources: ['Dedicated admin_audit_logs table is not yet implemented.'],
+        supported_sources: [
+          'AdminAuditLog',
+          'OrderStatusHistory',
+          'PickupVerificationEvent',
+          'RazorpayWebhookEvent',
+        ],
+        missing_sources: [],
       },
     })
 
@@ -363,7 +370,7 @@ describe('Phase I role-based navigation, restaurant workspace, and admin dashboa
 
     expect(await screen.findByText('₹225.00')).toBeInTheDocument()
     expect(screen.getByText(/Razorpay Route marketplace payouts are not configured yet/i)).toBeInTheDocument()
-    expect(screen.getByText(/Dedicated admin_audit_logs table is not yet implemented/i)).toBeInTheDocument()
+    expect(screen.getByText(/AdminAuditLog/)).toBeInTheDocument()
     overviewRender.unmount()
 
     // Admin restaurants suspend action.
@@ -418,7 +425,7 @@ describe('Phase I role-based navigation, restaurant workspace, and admin dashboa
     expect(await screen.findByText(/Night Canteen status updated to suspended/i)).toBeInTheDocument()
     restaurantsRender.unmount()
 
-    // Admin refunds retry & audit views.
+    // Admin refunds retry, reconciliation indicator, and ineligible reasons.
     vi.mocked(fetchAdminRefundsAndCommissions).mockResolvedValue({
       refunds: [
         {
@@ -434,7 +441,31 @@ describe('Phase I role-based navigation, restaurant workspace, and admin dashboa
           provider_status: 'pending',
           provider_error_code: null,
           attempt_count: 1,
+          retry_eligible: true,
+          retry_ineligible_reason: null,
+          reconciliation_required: false,
           created_at: '2026-12-06T10:00:00.000Z',
+          updated_at: '2026-12-06T10:02:00.000Z',
+          processed_at: null,
+        },
+        {
+          id: 'ref-2',
+          order_id: 'ord-2',
+          order_number: 'BL-402',
+          restaurant_name: 'Night Canteen',
+          amount: '95.00',
+          currency: 'INR',
+          status: 'reconciliation_required',
+          source: 'admin_manual',
+          reason: 'Provider timeout exceeded attempts',
+          provider_status: null,
+          provider_error_code: 'refund_max_attempts_exceeded',
+          attempt_count: 5,
+          retry_eligible: false,
+          retry_ineligible_reason: 'Refund requires manual reconciliation.',
+          reconciliation_required: true,
+          created_at: '2026-12-06T09:00:00.000Z',
+          updated_at: '2026-12-06T09:30:00.000Z',
           processed_at: null,
         },
       ],
@@ -470,14 +501,121 @@ describe('Phase I role-based navigation, restaurant workspace, and admin dashboa
       </QueryClientProvider>,
     )
 
-    await user.click(await screen.findByRole('button', { name: 'Retry refund' }))
+    expect(await screen.findByText(/Retry unavailable: Refund requires manual reconciliation\./i)).toBeInTheDocument()
+    const retryButtons = screen.getAllByRole('button', { name: 'Retry refund' })
+    expect(retryButtons).toHaveLength(1)
+    await user.click(retryButtons[0])
     await waitFor(() => {
       expect(retryAdminRefund).toHaveBeenCalledWith('ref-1')
     })
     refundsRender.unmount()
 
-    // Admin orders & audit pages render cleanly.
-    vi.mocked(fetchAdminOrders).mockResolvedValueOnce([])
+    // Admin orders enforces server refund eligibility rules cleanly.
+    vi.mocked(fetchAdminOrders).mockResolvedValue([
+      {
+        id: 'ord-elig',
+        order_number: 'BL-501',
+        restaurant_id: 'rest-2',
+        restaurant_name: 'Night Canteen',
+        subtotal: '100.00',
+        commission_amount: '5.00',
+        restaurant_amount: '95.00',
+        total_amount: '100.00',
+        order_status: 'pending_acceptance',
+        payment_status: 'success',
+        order_location_type: 'campus',
+        reconciliation_reason: null,
+        cancellation_reason: null,
+        paid_at: '2026-12-06T10:00:00.000Z',
+        created_at: '2026-12-06T10:00:00.000Z',
+        latest_payment: {
+          id: 'pay-501',
+          status: 'success',
+          amount: '100.00',
+          currency: 'INR',
+          provider_order_id: 'order_501',
+          provider_payment_id: 'pay_501',
+        },
+        latest_refund: null,
+        refund_eligibility: {
+          eligible: true,
+          action_type: 'initiate',
+          reason: null,
+        },
+      },
+      {
+        id: 'ord-done',
+        order_number: 'BL-502',
+        restaurant_id: 'rest-2',
+        restaurant_name: 'Night Canteen',
+        subtotal: '100.00',
+        commission_amount: '5.00',
+        restaurant_amount: '95.00',
+        total_amount: '100.00',
+        order_status: 'completed',
+        payment_status: 'success',
+        order_location_type: 'campus',
+        reconciliation_reason: null,
+        cancellation_reason: null,
+        paid_at: '2026-12-06T09:00:00.000Z',
+        created_at: '2026-12-06T09:00:00.000Z',
+        latest_payment: null,
+        latest_refund: null,
+        refund_eligibility: {
+          eligible: false,
+          action_type: 'none',
+          reason: 'Completed orders are not eligible for manual refund.',
+        },
+      },
+      {
+        id: 'ord-retry',
+        order_number: 'BL-503',
+        restaurant_id: 'rest-2',
+        restaurant_name: 'Night Canteen',
+        subtotal: '100.00',
+        commission_amount: '5.00',
+        restaurant_amount: '95.00',
+        total_amount: '100.00',
+        order_status: 'cancelled',
+        payment_status: 'success',
+        order_location_type: 'campus',
+        reconciliation_reason: null,
+        cancellation_reason: 'Timed out',
+        paid_at: '2026-12-06T08:00:00.000Z',
+        created_at: '2026-12-06T08:00:00.000Z',
+        latest_payment: null,
+        latest_refund: {
+          id: 'ref-503',
+          status: 'pending',
+          source: 'auto_cancel_timeout',
+          amount: '100.00',
+          reason: 'Timed out',
+          attempt_count: 1,
+          provider_error_code: null,
+          updated_at: '2026-12-06T08:15:00.000Z',
+          processed_at: null,
+        },
+        refund_eligibility: {
+          eligible: true,
+          action_type: 'retry',
+          reason: null,
+        },
+      },
+    ])
+    vi.mocked(createAdminManualRefund).mockResolvedValueOnce({
+      id: 'ref-new',
+      order_id: 'ord-elig',
+      payment_id: 'pay-501',
+      amount: '100.00',
+      currency: 'INR',
+      status: 'processed',
+      reason: 'Kitchen closed early',
+      source: 'admin_manual',
+      provider_status: 'processed',
+      created_at: '2026-12-06T10:05:00.000Z',
+      processed_at: '2026-12-06T10:05:00.000Z',
+    })
+
     const ordersRender = render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <AuthContext.Provider value={makeAuth(makeSession('admin-1'))}>
@@ -487,11 +625,34 @@ describe('Phase I role-based navigation, restaurant workspace, and admin dashboa
         </AuthContext.Provider>
       </QueryClientProvider>,
     )
-    expect(await screen.findByText('No orders match the selected filters.')).toBeInTheDocument()
+    expect(await screen.findByText('Refund action unavailable: Completed orders are not eligible for manual refund.')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Initiate manual refund' })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: 'Retry pending refund' })).toHaveLength(1)
+    await user.click(screen.getByRole('button', { name: 'Initiate manual refund' }))
+    await user.type(screen.getByPlaceholderText(/Manual operator refund/i), 'Kitchen closed early')
+    await user.click(screen.getByRole('button', { name: 'Confirm manual refund' }))
+    await waitFor(() => {
+      expect(createAdminManualRefund).toHaveBeenCalledWith('ord-elig', 'Kitchen closed early')
+    })
     ordersRender.unmount()
 
     vi.mocked(fetchAdminAudit).mockResolvedValueOnce({
       events: [
+        {
+          id: 'admin-1',
+          category: 'admin_action',
+          occurred_at: '2026-12-06T10:05:00.000Z',
+          event_name: 'refund.initiate',
+          subject: 'BL-501',
+          detail: 'Admin action refund.initiate (pending_acceptance -> rejected). Reason: Kitchen closed early',
+          actor_id: 'admin-1',
+          actor_label: 'Admin Ops (admin@example.com)',
+          target_type: 'order',
+          target_id: 'ord-elig',
+          previous_state: 'pending_acceptance',
+          new_state: 'rejected',
+          reason: 'Kitchen closed early',
+        },
         {
           id: 'status-1',
           category: 'order_status',
@@ -502,8 +663,12 @@ describe('Phase I role-based navigation, restaurant workspace, and admin dashboa
           actor_id: 'staff-1',
         },
       ],
-      supported_sources: ['OrderStatusHistory'],
-      unsupported_sources: ['Dedicated admin_audit_logs gap documented.'],
+      total_count: 2,
+      has_more: false,
+      historical_gap_notice:
+        'Admin decisions are persisted in admin_audit_logs from migration 0013_admin_audit_logs onward.',
+      supported_sources: ['AdminAuditLog', 'OrderStatusHistory'],
+      unsupported_sources: [],
     })
 
     render(
@@ -515,7 +680,10 @@ describe('Phase I role-based navigation, restaurant workspace, and admin dashboa
         </AuthContext.Provider>
       </QueryClientProvider>,
     )
-    expect(await screen.findByText('BL-401 · completed')).toBeInTheDocument()
-    expect(screen.getByText(/Dedicated admin_audit_logs gap documented/i)).toBeInTheDocument()
+    expect(await screen.findByText('BL-501 · refund.initiate')).toBeInTheDocument()
+    expect(screen.getByText(/Actor: Admin Ops \(admin@example\.com\)/i)).toBeInTheDocument()
+    expect(screen.getByText('BL-401 · completed')).toBeInTheDocument()
+    expect(screen.getByText(/migration 0013_admin_audit_logs onward/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Admin actions' })).toBeInTheDocument()
   })
 })

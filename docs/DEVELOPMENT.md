@@ -104,7 +104,7 @@ npm run build
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0012_google_oauth_profiles` (building on `0011_phase_g_notifications`); live preflight observed connected Supabase at `0006_refund_lifecycle`. Do not assume live Supabase has applied pending migrations, and do not run migrations against Supabase during local feature implementation.
+Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0013_admin_audit_logs` (building on `0012_google_oauth_profiles`); live preflight observed connected Supabase at `0006_refund_lifecycle`. Do not assume live Supabase has applied pending migrations, and do not run migrations against Supabase during local feature implementation.
 
 ### Pickup verification configuration (Phase E)
 
@@ -355,9 +355,9 @@ An order expires ten minutes after its original creation time; retries do not re
 
 `POST /webhooks/razorpay` accepts Razorpay's signed raw-body webhook with `X-Razorpay-Signature` and `x-razorpay-event-id` headers. The backend verifies HMAC using `RAZORPAY_WEBHOOK_SECRET`; event IDs and SHA-256 payload hashes provide durable replay handling. Supported payment events are `payment.authorized`, `payment.failed`, and `payment.captured`. Authorization never marks an order paid. Captures are checked against the stored payment attempt and order; expired, competing, or mismatched captures are retained for reconciliation without fulfilment or commission. Identical event replays are acknowledged without reprocessing; conflicting bodies for a previously seen event ID are flagged for reconciliation. The endpoint does not store raw payloads or log provider response bodies.
 
-Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, Phase F adds `0010_phase_f_auto_cancel_refunds`, Phase G adds `0011_phase_g_notifications`, and the Google OAuth redesign adds `0012_google_oauth_profiles`. Unapplied revisions (`0007`–`0012`, and any earlier pending revisions on a target DB) have not been executed against live Supabase, where read-only preflight observed head `0006_refund_lifecycle`.
+Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, Phase F adds `0010_phase_f_auto_cancel_refunds`, Phase G adds `0011_phase_g_notifications`, the Google OAuth redesign adds `0012_google_oauth_profiles`, and Phase I finalization adds `0013_admin_audit_logs`. Unapplied revisions (`0007`–`0013`, and any earlier pending revisions on a target DB) have not been executed against live Supabase, where read-only preflight observed head `0006_refund_lifecycle`.
 
-### Safe Staging & Production Migration Rollout Sequence (`0007` -> `0012`)
+### Safe Staging & Production Migration Rollout Sequence (`0007` -> `0013`)
 
 **Warning: Do NOT run `alembic upgrade head` against managed Supabase until the owner-created `realtime.messages` policies below have been applied and verified.** In managed Supabase, `realtime.messages` is owned by `supabase_realtime_admin`, while the Alembic migration role (`postgres`) is not a member of `supabase_realtime_admin` and cannot execute `CREATE POLICY` or `DROP POLICY` on `realtime.messages`.
 
@@ -425,14 +425,14 @@ ORDER BY policyname;
 
    Migration `0011` inspects `realtime.messages` before modifying any policies or creating tables: it rejects unexpected or write policies for **both** owner and non-owner roles without deleting unrelated policies, and requires a non-owner migrator (`postgres`) to pass strict semantic validation verifying target table, command, role (`authenticated`), Broadcast-only `extension`, topic binding, approved restaurant membership, and `(to_jsonb(p) ->> 'disabled_at') IS NULL`.
 
-4. **Run Alembic upgrade (`0007` -> `0012`) as the migration role (`postgres` / table owner of `public.*`)**:
+4. **Run Alembic upgrade (`0007` -> `0013`) as the migration role (`postgres` / table owner of `public.*`)**:
 
 ```powershell
 cd backend
 .\.venv\Scripts\python.exe -m alembic upgrade head
 ```
 
-   `0009_pickup_verification_security` automatically widens `public.alembic_version.version_num` to `VARCHAR(64)` on PostgreSQL so its 33-character revision ID fits cleanly alongside `0007`–`0012`. Deploy application code referencing `0012` columns only after `alembic current` reports `0012_google_oauth_profiles (head)`.
+   `0009_pickup_verification_security` automatically widens `public.alembic_version.version_num` to `VARCHAR(64)` on PostgreSQL so its 33-character revision ID fits cleanly alongside `0007`–`0013`. Deploy application code referencing `0012`/`0013` tables and columns only after `alembic current` reports `0013_admin_audit_logs (head)`.
 
 No live migration was executed, no live Supabase Realtime settings were altered, and no live push/Razorpay request was sent during local Phase G implementation. Validate webhook delivery over HTTPS and configure Supabase Realtime / VAPID keys only after migrations have been reviewed and applied.
 
@@ -470,10 +470,10 @@ Production requirements & test boundaries:
 - **Role workspaces**:
   - **Customer**: `/`, `/r/:slug`, `/cart`, `/orders`, `/orders/:orderId`, `/restaurants/apply`, `/app`
   - **Restaurant operator**: `/restaurants` (`GET /restaurants/mine/summary`), `/restaurants/:restaurantId/orders` (Pending, Accepted, Preparing, Ready for pickup, Completed, Rejected, Cancelled filters + pickup verification), `/restaurants/:restaurantId` (profile, categories, menu items, `#availability` controls)
-  - **Admin**: `/admin` (`GET /admin/overview`), `/admin/restaurant-applications`, `/admin/restaurants` (suspend/reactivate), `/admin/orders` (redacted orders/payments + manual refund trigger), `/admin/refunds` (refund retry + `CommissionLedger` entries), `/admin/customers`, `/admin/audit`
+  - **Admin**: `/admin` (`GET /admin/overview`), `/admin/restaurant-applications` (with persisted audit records + `no-store` headers), `/admin/restaurants` (suspend/reactivate with audit trail), `/admin/orders` (searchable redacted orders/payments, server-computed `refund_eligibility`, separate manual refund trigger & pending refund retry), `/admin/refunds` (refund retry eligibility, reconciliation flags, `CommissionLedger` entries), `/admin/customers`, `/admin/audit` (filtered `AdminAuditLog`, `OrderStatusHistory`, `PickupVerificationEvent`, and `RazorpayWebhookEvent` with pagination & pre-`0013` coverage notice)
 - **Important caveats / pending external configuration**:
   - Live Razorpay Route settlements/payouts are not configured (`razorpay_route_configured: false`); commission summaries reflect recorded ledger entries only.
-  - `admin_audit_logs` for admin approval/suspension actions is not yet persisted in PostgreSQL; `/admin/audit` exposes `OrderStatusHistory`, `PickupVerificationEvent`, and `RazorpayWebhookEvent` and documents that gap in the response.
-  - Staging rollout requires running migrations `0007`–`0012` on the target PostgreSQL/Supabase instance and configuring live Razorpay/VAPID/Supabase credentials.
+  - Persistent `admin_audit_logs` records begin at migration `0013_admin_audit_logs`; earlier pre-`0013` admin decisions were not captured separately and are not fabricated.
+  - Staging rollout requires running migrations `0007`–`0013` on the target PostgreSQL/Supabase instance and configuring live Razorpay/VAPID/Supabase credentials.
 
 Restaurant application submission, owner status viewing, admin approval/rejection and workspace oversight, restaurant profile/menu/availability operations, anonymous approved-restaurant browsing with search, customer cart/order APIs, Test Mode payment verification, signed Razorpay webhook processing, Phase 3D-3A/E pickup verification, Phase F automatic 5-minute timeout cancellation with durable full-refund processing, Phase G Realtime private-channel broadcasts with Web Push & repeating restaurant alerts, Phase H caching/code splitting/mobile UX hardening, and Phase I role-aware Customer, Restaurant, and Admin workspaces are implemented. Supabase Auth remains the identity provider; FastAPI and PostgreSQL remain the business-logic and concurrency authority.

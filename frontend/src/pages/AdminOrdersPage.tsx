@@ -5,7 +5,11 @@ import { AppShell } from '@/components/layout/AppShell'
 import { Button } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { ApplicationsListSkeleton } from '@/components/ui/Skeleton'
-import { createAdminManualRefund, fetchAdminOrders } from '@/lib/api'
+import {
+  createAdminManualRefund,
+  fetchAdminOrders,
+  retryAdminRefund,
+} from '@/lib/api'
 import { formatRupees } from '@/lib/money'
 import type { OrderStatus, PaymentStatus } from '@/types'
 
@@ -37,17 +41,28 @@ export function AdminOrdersPage() {
   const queryClient = useQueryClient()
   const [orderStatus, setOrderStatus] = useState<'all' | OrderStatus>('all')
   const [paymentStatus, setPaymentStatus] = useState<'all' | PaymentStatus>('all')
+  const [search, setSearch] = useState('')
   const [pageOffset, setPageOffset] = useState(0)
   const [refundOrderId, setRefundOrderId] = useState<string | null>(null)
   const [refundReason, setRefundReason] = useState('')
+  const [retryingRefundId, setRetryingRefundId] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
 
   const ordersQuery = useQuery({
-    queryKey: ['admin', userId, 'orders', orderStatus, paymentStatus, pageOffset],
+    queryKey: [
+      'admin',
+      userId,
+      'orders',
+      orderStatus,
+      paymentStatus,
+      search,
+      pageOffset,
+    ],
     queryFn: ({ signal }) =>
       fetchAdminOrders({
         orderStatus: orderStatus === 'all' ? undefined : orderStatus,
         paymentStatus: paymentStatus === 'all' ? undefined : paymentStatus,
+        search,
         limit: PAGE_SIZE,
         offset: pageOffset,
         signal,
@@ -66,7 +81,24 @@ export function AdminOrdersPage() {
         queryClient.invalidateQueries({ queryKey: ['admin', userId, 'orders'] }),
         queryClient.invalidateQueries({ queryKey: ['admin', userId, 'refunds'] }),
         queryClient.invalidateQueries({ queryKey: ['admin', userId, 'overview'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'audit'] }),
       ])
+    },
+  })
+
+  const retryRefundMutation = useMutation({
+    mutationFn: (refundId: string) => retryAdminRefund(refundId),
+    onSuccess: async (updated) => {
+      setMessage(`Pending refund retry finished with status: ${updated.status}.`)
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'orders'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'refunds'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'overview'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'audit'] }),
+      ])
+    },
+    onSettled: () => {
+      setRetryingRefundId(null)
     },
   })
 
@@ -142,6 +174,18 @@ export function AdminOrdersPage() {
               ))}
             </select>
           </label>
+
+          <input
+            type="search"
+            aria-label="Search orders"
+            value={search}
+            onChange={(event) => {
+              setSearch(event.target.value)
+              setPageOffset(0)
+            }}
+            placeholder="Search order # or restaurant…"
+            className="min-h-11 w-full rounded-full border border-line bg-card px-4 py-2 text-sm text-ink placeholder:text-ink-muted sm:w-64"
+          />
         </div>
 
         {message ? (
@@ -152,6 +196,11 @@ export function AdminOrdersPage() {
         {manualRefundMutation.isError ? (
           <p className="mt-5 text-sm text-red-700" role="alert">
             {manualRefundMutation.error.message}
+          </p>
+        ) : null}
+        {retryRefundMutation.isError ? (
+          <p className="mt-5 text-sm text-red-700" role="alert">
+            {retryRefundMutation.error.message}
           </p>
         ) : null}
 
@@ -174,10 +223,13 @@ export function AdminOrdersPage() {
           <>
             <ul className="mt-8 space-y-4">
               {orders.map((order) => {
+                const eligibility = order.refund_eligibility
                 const canInitiateManualRefund =
-                  !order.latest_refund &&
-                  (order.payment_status === 'success' ||
-                    order.payment_status === 'reconciliation_required')
+                  eligibility.eligible && eligibility.action_type === 'initiate'
+                const canRetryPendingRefund =
+                  eligibility.eligible &&
+                  eligibility.action_type === 'retry' &&
+                  order.latest_refund !== null
                 return (
                   <li
                     key={order.id}
@@ -220,7 +272,8 @@ export function AdminOrdersPage() {
                       )}
                       {order.latest_refund ? (
                         <span>
-                          Refund: {order.latest_refund.status} ({order.latest_refund.source})
+                          Refund: {order.latest_refund.status} ({order.latest_refund.source}) · Updated{' '}
+                          {new Date(order.latest_refund.updated_at).toLocaleString()}
                         </span>
                       ) : null}
                     </div>
@@ -271,6 +324,29 @@ export function AdminOrdersPage() {
                           </Button>
                         )}
                       </div>
+                    ) : canRetryPendingRefund && order.latest_refund ? (
+                      <div className="mt-4">
+                        <Button
+                          variant="secondary"
+                          disabled={retryRefundMutation.isPending}
+                          onClick={() => {
+                            if (!order.latest_refund || retryRefundMutation.isPending) {
+                              return
+                            }
+                            setMessage(null)
+                            setRetryingRefundId(order.latest_refund.id)
+                            retryRefundMutation.mutate(order.latest_refund.id)
+                          }}
+                        >
+                          {retryRefundMutation.isPending && retryingRefundId === order.latest_refund.id
+                            ? 'Retrying…'
+                            : 'Retry pending refund'}
+                        </Button>
+                      </div>
+                    ) : eligibility.reason ? (
+                      <p className="mt-3 text-xs text-ink-muted">
+                        Refund action unavailable: {eligibility.reason}
+                      </p>
                     ) : null}
                   </li>
                 )

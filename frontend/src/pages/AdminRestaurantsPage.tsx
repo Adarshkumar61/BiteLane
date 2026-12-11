@@ -60,6 +60,7 @@ export function AdminRestaurantsPage() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['admin', userId, 'restaurants'] }),
         queryClient.invalidateQueries({ queryKey: ['admin', userId, 'overview'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'audit'] }),
         queryClient.invalidateQueries({ queryKey: ['public-restaurants'] }),
       ])
     },

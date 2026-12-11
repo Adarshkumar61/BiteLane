@@ -16,15 +16,17 @@ export function AdminRefundsPage() {
   const userId = auth?.session?.user.id ?? 'anonymous'
   const queryClient = useQueryClient()
   const [refundFilter, setRefundFilter] = useState<RefundFilter>('all')
+  const [pageOffset, setPageOffset] = useState(0)
+  const [retryingRefundId, setRetryingRefundId] = useState<string | null>(null)
   const [message, setMessage] = useState<string | null>(null)
 
   const ledgerQuery = useQuery({
-    queryKey: ['admin', userId, 'refunds', refundFilter],
+    queryKey: ['admin', userId, 'refunds', refundFilter, pageOffset],
     queryFn: ({ signal }) =>
       fetchAdminRefundsAndCommissions({
         refundStatus: refundFilter === 'all' ? undefined : refundFilter,
         limit: PAGE_SIZE,
-        offset: 0,
+        offset: pageOffset,
         signal,
       }),
     retry: false,
@@ -36,8 +38,13 @@ export function AdminRefundsPage() {
       setMessage(`Refund retry completed with status: ${updated.status}.`)
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['admin', userId, 'refunds'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'orders'] }),
         queryClient.invalidateQueries({ queryKey: ['admin', userId, 'overview'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'audit'] }),
       ])
+    },
+    onSettled: () => {
+      setRetryingRefundId(null)
     },
   })
 
@@ -81,7 +88,10 @@ export function AdminRefundsPage() {
               key={option.value}
               variant={refundFilter === option.value ? 'primary' : 'ghost'}
               className="px-4 py-2 text-xs sm:text-sm"
-              onClick={() => setRefundFilter(option.value)}
+              onClick={() => {
+                setRefundFilter(option.value)
+                setPageOffset(0)
+              }}
             >
               {option.label}
             </Button>
@@ -141,25 +151,42 @@ export function AdminRefundsPage() {
                             {formatRupees(refund.amount)}
                           </p>
                           <p className="mt-1 text-xs text-ink-muted">
-                            Source: {refund.source} · Attempts: {refund.attempt_count}
+                            Source: {refund.source} · Attempts: {refund.attempt_count} · Updated{' '}
+                            {new Date(refund.updated_at).toLocaleString()}
                             {refund.provider_error_code ? ` · Error: ${refund.provider_error_code}` : ''}
                           </p>
                           <p className="mt-2 text-sm text-ink-muted">{refund.reason}</p>
+                          {!refund.retry_eligible && refund.retry_ineligible_reason && refund.status !== 'processed' ? (
+                            <p className="mt-2 text-xs text-ink-muted">
+                              Retry unavailable: {refund.retry_ineligible_reason}
+                            </p>
+                          ) : null}
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
+                          {refund.reconciliation_required ? (
+                            <span className="rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-950">
+                              Reconciliation required
+                            </span>
+                          ) : null}
                           <span className="rounded-full border border-line bg-paper px-3 py-1 text-xs font-semibold capitalize">
                             {refund.status.replace(/_/g, ' ')}
                           </span>
-                          {refund.status === 'pending' ? (
+                          {refund.retry_eligible ? (
                             <Button
                               variant="secondary"
                               disabled={retryMutation.isPending}
                               onClick={() => {
+                                if (retryMutation.isPending) {
+                                  return
+                                }
                                 setMessage(null)
+                                setRetryingRefundId(refund.id)
                                 retryMutation.mutate(refund.id)
                               }}
                             >
-                              {retryMutation.isPending ? 'Retrying…' : 'Retry refund'}
+                              {retryMutation.isPending && retryingRefundId === refund.id
+                                ? 'Retrying…'
+                                : 'Retry refund'}
                             </Button>
                           ) : null}
                         </div>
@@ -168,6 +195,27 @@ export function AdminRefundsPage() {
                   ))}
                 </ul>
               )}
+              {pageOffset > 0 || data.refunds.length >= PAGE_SIZE || data.commissions.length >= PAGE_SIZE ? (
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+                  <Button
+                    variant="ghost"
+                    disabled={pageOffset === 0 || ledgerQuery.isFetching}
+                    onClick={() => setPageOffset((current) => Math.max(0, current - PAGE_SIZE))}
+                  >
+                    Previous page
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    disabled={
+                      (data.refunds.length < PAGE_SIZE && data.commissions.length < PAGE_SIZE) ||
+                      ledgerQuery.isFetching
+                    }
+                    onClick={() => setPageOffset((current) => current + PAGE_SIZE)}
+                  >
+                    Next page
+                  </Button>
+                </div>
+              ) : null}
             </section>
 
             <section>
