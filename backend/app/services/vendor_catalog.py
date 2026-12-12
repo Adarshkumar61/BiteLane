@@ -424,7 +424,7 @@ def seed_vendor_catalog(
                     description=item_spec.description,
                     price=item_spec.price,
                     image_url=item_spec.image_url,
-                    is_available=True,
+                    is_available=False,
                 )
             )
             existing_names.add(normalized_name)

@@ -239,6 +239,8 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
 
     const outOfStockBtn = screen.getByRole('button', { name: 'Out of Stock' })
     expect(outOfStockBtn).toBeDisabled()
+    fireEvent.click(outOfStockBtn)
+    expect(useCartStore.getState().items).toEqual([])
 
     const img = container.querySelector('img')
     expect(img).not.toBeNull()
@@ -302,5 +304,67 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
 
     expect(await screen.findByText('Out of Stock')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Mark Available' })).toBeInTheDocument()
+  })
+
+  it('displays newly seeded unavailable items as Out of Stock and activates them on Mark Available click', async () => {
+    const user = userEvent.setup()
+    const seededItem: RestaurantMenuItem = {
+      id: 'item-seeded-1',
+      restaurant_id: 'rest-1',
+      category_id: null,
+      name: 'Masala Chai',
+      description: 'Fresh brewed Indian spiced tea.',
+      price: '10.00',
+      image_url: null,
+      is_available: false,
+    }
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([
+      { id: 'rest-1', name: 'Mart Nine', vendor_type: 'shop', status: 'approved', role: 'staff' },
+    ])
+    vi.mocked(fetchRestaurant).mockResolvedValue({
+      id: 'rest-1',
+      name: 'Mart Nine',
+      slug: 'mart-nine',
+      vendor_type: 'shop',
+      description: null,
+      address: 'Block C',
+      phone: null,
+      logo_url: null,
+      status: 'approved',
+      created_at: '2026-12-12T07:00:00.000Z',
+      updated_at: '2026-12-12T07:00:00.000Z',
+    })
+    vi.mocked(fetchRestaurantCategories).mockResolvedValue([])
+    vi.mocked(fetchRestaurantMenuItems).mockResolvedValue([seededItem])
+    vi.mocked(updateRestaurantMenuItemAvailability).mockResolvedValueOnce({
+      ...seededItem,
+      is_available: true,
+    })
+
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider value={makeAuthValue(makeSession('staff-1'))}>
+          <MemoryRouter initialEntries={['/restaurants/rest-1']}>
+            <Routes>
+              <Route path="/restaurants/:restaurantId" element={<RestaurantManagementPage />} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('Out of Stock')).toBeInTheDocument()
+    const activateButton = screen.getByRole('button', { name: 'Mark Available' })
+    await user.click(activateButton)
+
+    await waitFor(() => {
+      expect(updateRestaurantMenuItemAvailability).toHaveBeenCalledWith(
+        'rest-1',
+        'item-seeded-1',
+        true,
+      )
+    })
+    expect(await screen.findByText('In Stock')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Mark Out of Stock' })).toBeInTheDocument()
   })
 })

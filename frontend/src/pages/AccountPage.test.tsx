@@ -172,4 +172,47 @@ describe('AccountPage profile and contact management', () => {
     const vendorLink = await screen.findByRole('link', { name: 'Open Vendor Dashboard' })
     expect(vendorLink).toHaveAttribute('href', '/restaurants')
   })
+
+  it('switches an existing Outside Campus profile to Campus in edit mode without showing a campus input and preserves sign-out', async () => {
+    const user = userEvent.setup()
+    const signOutMock = vi.fn().mockResolvedValue(undefined)
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce({
+      ...completeUnverifiedPhoneProfile,
+      default_location_type: 'outside',
+      default_location: 'Opposite East Gate',
+    })
+    vi.mocked(updateCurrentProfile).mockResolvedValueOnce({
+      ...completeUnverifiedPhoneProfile,
+      default_location_type: 'campus',
+      default_location: 'University Main Gate',
+    })
+
+    renderAccountPage(googleSession, { signOut: signOutMock })
+
+    await user.click(await screen.findByRole('button', { name: 'Edit profile' }))
+    expect(screen.getByLabelText('Outside-campus street, landmark, or address')).toHaveValue(
+      'Opposite East Gate',
+    )
+
+    await user.click(screen.getByRole('radio', { name: /^Campus/i }))
+    expect(screen.queryByLabelText('Outside-campus street, landmark, or address')).not.toBeInTheDocument()
+    expect(screen.getByText('University Main Gate')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => {
+      expect(updateCurrentProfile).toHaveBeenCalledWith({
+        full_name: 'Asha Rao',
+        phone: '+919876543210',
+        default_location_type: 'campus',
+        default_location: 'University Main Gate',
+      })
+    })
+    expect(await screen.findByText(/Campus · University Main Gate/)).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Sign out' }))
+    await waitFor(() => {
+      expect(signOutMock).toHaveBeenCalledTimes(1)
+    })
+  })
 })

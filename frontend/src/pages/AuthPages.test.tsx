@@ -295,13 +295,16 @@ describe('Google-only authentication pages, callback, and profile completion', (
     // Invalid Indian number rejected cleanly before submission.
     fireEvent.change(screen.getByLabelText(/Mobile number/), { target: { value: '1234567890' } })
     await user.click(screen.getByRole('radio', { name: 'Campus' }))
-    fireEvent.change(screen.getByLabelText(/Campus hostel, block/i), { target: { value: 'Hostel 4 Gate' } })
+    expect(screen.getByText('University Main Gate')).toBeInTheDocument()
+    expect(screen.queryByLabelText(/Campus hostel, block/i)).not.toBeInTheDocument()
+    expect(screen.queryByLabelText(/Outside-campus street/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Common campus spots/i)).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Save and continue' }))
 
     expect(updateCurrentProfile).not.toHaveBeenCalled()
     expect(await screen.findByText(/valid 10-digit Indian mobile number/i)).toBeInTheDocument()
 
-    // Valid Indian mobile submits normalized +91 and navigates only after server confirms.
+    // Valid Indian mobile submits normalized +91 and University Main Gate without needing any campus address input.
     fireEvent.change(screen.getByLabelText(/Mobile number/), { target: { value: '98765 43210' } })
     await user.click(screen.getByRole('button', { name: 'Save and continue' }))
 
@@ -310,10 +313,123 @@ describe('Google-only authentication pages, callback, and profile completion', (
         full_name: 'Rohan Mehta',
         phone: '+919876543210',
         default_location_type: 'campus',
-        default_location: 'Hostel 4 Gate',
+        default_location: 'University Main Gate',
       })
     })
     expect(await screen.findByText('Orders ready')).toBeInTheDocument()
+  })
+
+  it('validates Outside Campus address, trims whitespace, and clears stale state when switching between Campus and Outside Campus', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce({
+      ...incompleteProfile,
+      full_name: 'Rohan Mehta',
+    })
+    vi.mocked(updateCurrentProfile).mockResolvedValueOnce({
+      ...completeProfile,
+      default_location_type: 'outside',
+      default_location: 'Opposite East Gate, Main Road',
+    })
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AuthContext.Provider value={createAuthValue({ session: googleSession })}>
+          <MemoryRouter initialEntries={['/complete-profile']}>
+            <Routes>
+              <Route path="/complete-profile" element={<CompleteProfilePage />} />
+              <Route path="/app" element={<p>App landing</p>} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    fireEvent.change(await screen.findByLabelText(/Mobile number/), { target: { value: '9876543210' } })
+
+    // Select Campus first -> then switch to Outside Campus; address input starts blank and is required.
+    await user.click(screen.getByRole('radio', { name: /^Campus/i }))
+    await user.click(screen.getByRole('radio', { name: /Outside Campus/i }))
+
+    const outsideTextarea = screen.getByLabelText('Outside-campus street, landmark, or address')
+    expect(outsideTextarea).toHaveValue('')
+    expect(outsideTextarea).toHaveAttribute('placeholder', 'Write your complete outside-campus address...')
+
+    // Blank/whitespace Outside Campus address cannot submit.
+    fireEvent.change(outsideTextarea, { target: { value: '    ' } })
+    await user.click(screen.getByRole('button', { name: 'Save and continue' }))
+    expect(updateCurrentProfile).not.toHaveBeenCalled()
+    expect(
+      await screen.findByText('Enter your outside-campus street, landmark, or address.'),
+    ).toBeInTheDocument()
+
+    // Switching Outside -> Campus removes textarea, clears validation error, and switching Campus -> Outside shows clean blank input.
+    fireEvent.change(outsideTextarea, { target: { value: 'Old Dorm Road 12' } })
+    await user.click(screen.getByRole('radio', { name: /^Campus/i }))
+    expect(screen.queryByLabelText('Outside-campus street, landmark, or address')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Enter your outside-campus street, landmark, or address.'),
+    ).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('radio', { name: /Outside Campus/i }))
+    const freshOutsideTextarea = screen.getByLabelText('Outside-campus street, landmark, or address')
+    expect(freshOutsideTextarea).toHaveValue('')
+
+    // Trimmed non-empty Outside Campus address submits cleanly.
+    fireEvent.change(freshOutsideTextarea, { target: { value: '  Opposite East Gate, Main Road  ' } })
+    await user.click(screen.getByRole('button', { name: 'Save and continue' }))
+
+    await waitFor(() => {
+      expect(updateCurrentProfile).toHaveBeenCalledWith({
+        full_name: 'Rohan Mehta',
+        phone: '+919876543210',
+        default_location_type: 'outside',
+        default_location: 'Opposite East Gate, Main Road',
+      })
+    })
+  })
+
+  it('submits Campus as University Main Gate after replacing a previously typed Outside Campus address', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce({
+      ...incompleteProfile,
+      full_name: 'Rohan Mehta',
+    })
+    vi.mocked(updateCurrentProfile).mockResolvedValueOnce({
+      ...completeProfile,
+      default_location_type: 'campus',
+      default_location: 'University Main Gate',
+    })
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AuthContext.Provider value={createAuthValue({ session: googleSession })}>
+          <MemoryRouter initialEntries={['/complete-profile']}>
+            <Routes>
+              <Route path="/complete-profile" element={<CompleteProfilePage />} />
+              <Route path="/app" element={<p>App landing</p>} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    fireEvent.change(await screen.findByLabelText(/Mobile number/), { target: { value: '9876543210' } })
+    await user.click(screen.getByRole('radio', { name: /Outside Campus/i }))
+    fireEvent.change(screen.getByLabelText('Outside-campus street, landmark, or address'), {
+      target: { value: 'Temporary Outside Address' },
+    })
+
+    await user.click(screen.getByRole('radio', { name: /^Campus/i }))
+    await user.click(screen.getByRole('button', { name: 'Save and continue' }))
+
+    await waitFor(() => {
+      expect(updateCurrentProfile).toHaveBeenCalledWith({
+        full_name: 'Rohan Mehta',
+        phone: '+919876543210',
+        default_location_type: 'campus',
+        default_location: 'University Main Gate',
+      })
+    })
   })
 
   it('sanitizes OAuth return paths against open redirects', () => {

@@ -5,12 +5,7 @@ import { updateCurrentProfile } from '@/lib/api'
 import { normalizeIndianMobile, toEditableIndianMobile } from '@/lib/phone'
 import type { OrderLocationType, Profile } from '@/types'
 
-const CAMPUS_PICKUP_SUGGESTIONS = [
-  'Main Gate',
-  'Hostel Block',
-  'Academic Block',
-  'Library Courtyard',
-]
+const CAMPUS_DEFAULT_LOCATION = 'University Main Gate'
 
 const MAX_FULL_NAME_LENGTH = 200
 const MAX_LOCATION_LENGTH = 500
@@ -45,18 +40,23 @@ export function ProfileForm({
   const [locationType, setLocationType] = useState<OrderLocationType | null>(
     profile.default_location_type ?? null,
   )
-  const [locationText, setLocationText] = useState(profile.default_location ?? '')
+  const [locationText, setLocationText] = useState(() =>
+    profile.default_location_type === 'campus'
+      ? CAMPUS_DEFAULT_LOCATION
+      : (profile.default_location ?? ''),
+  )
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const savingRef = useRef(false)
 
   function selectLocationType(nextType: OrderLocationType) {
-    if (nextType !== locationType) {
-      setLocationType(nextType)
+    if (nextType === 'campus') {
+      setLocationType('campus')
+      setLocationText(CAMPUS_DEFAULT_LOCATION)
+    } else if (locationType !== 'outside') {
+      setLocationType('outside')
       setLocationText('')
-    } else {
-      setLocationType(nextType)
     }
     setFieldErrors((current) => ({ ...current, locationType: undefined, location: undefined }))
     setSubmitError(null)
@@ -86,14 +86,16 @@ export function ProfileForm({
       nextErrors.locationType = 'Choose Campus or Outside Campus.'
     }
 
-    const cleanLocation = locationText.trim()
-    if (!cleanLocation) {
-      nextErrors.location =
-        locationType === 'outside'
-          ? 'Enter your outside-campus street, landmark, or address.'
-          : 'Enter your campus hostel, block, or pickup area.'
-    } else if (cleanLocation.length > MAX_LOCATION_LENGTH) {
-      nextErrors.location = `Location details must be ${MAX_LOCATION_LENGTH} characters or fewer.`
+    let cleanLocation = ''
+    if (locationType === 'campus') {
+      cleanLocation = CAMPUS_DEFAULT_LOCATION
+    } else if (locationType === 'outside') {
+      cleanLocation = locationText.trim()
+      if (!cleanLocation) {
+        nextErrors.location = 'Enter your outside-campus street, landmark, or address.'
+      } else if (cleanLocation.length > MAX_LOCATION_LENGTH) {
+        nextErrors.location = `Location details must be ${MAX_LOCATION_LENGTH} characters or fewer.`
+      }
     }
 
     if (Object.keys(nextErrors).length > 0 || !normalizedPhone || !locationType) {
@@ -226,7 +228,7 @@ export function ProfileForm({
               Campus
             </span>
             <span className="mt-1 text-xs text-ink-muted">
-              Inside campus hostel, block, or building
+              University Main Gate
             </span>
           </button>
 
@@ -259,67 +261,28 @@ export function ProfileForm({
           </p>
         ) : null}
 
-        {locationType ? (
+        {locationType === 'outside' ? (
           <div className="space-y-3 rounded-2xl border border-line bg-paper p-4">
             <label
               className="block text-sm font-medium text-ink"
               htmlFor="profile-default-location"
             >
-              {locationType === 'campus'
-                ? 'Campus hostel, block, or pickup area'
-                : 'Outside-campus street, landmark, or address'}
+              Outside-campus street, landmark, or address
             </label>
-            {locationType === 'campus' ? (
-              <>
-                <input
-                  id="profile-default-location"
-                  type="text"
-                  maxLength={MAX_LOCATION_LENGTH}
-                  placeholder="e.g. Hostel 4 gate, Academic Block B entrance"
-                  className="w-full rounded-xl border border-line bg-card px-4 py-3 text-sm"
-                  value={locationText}
-                  onChange={(event) => {
-                    setLocationText(event.target.value)
-                    if (fieldErrors.location) {
-                      setFieldErrors((current) => ({ ...current, location: undefined }))
-                    }
-                  }}
-                />
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs text-ink-muted">Common campus spots:</span>
-                  {CAMPUS_PICKUP_SUGGESTIONS.map((spot) => (
-                    <button
-                      key={spot}
-                      type="button"
-                      className="rounded-full border border-sage/40 bg-card px-3 py-1 text-xs font-medium text-ink hover:bg-sage/10"
-                      onClick={() => {
-                        setLocationText(spot)
-                        if (fieldErrors.location) {
-                          setFieldErrors((current) => ({ ...current, location: undefined }))
-                        }
-                      }}
-                    >
-                      {spot}
-                    </button>
-                  ))}
-                </div>
-              </>
-            ) : (
-              <textarea
-                id="profile-default-location"
-                rows={3}
-                maxLength={MAX_LOCATION_LENGTH}
-                placeholder="e.g. Opposite East Gate, College Road, near Central Pharmacy"
-                className="w-full rounded-xl border border-line bg-card px-4 py-3 text-sm"
-                value={locationText}
-                onChange={(event) => {
-                  setLocationText(event.target.value)
-                  if (fieldErrors.location) {
-                    setFieldErrors((current) => ({ ...current, location: undefined }))
-                  }
-                }}
-              />
-            )}
+            <textarea
+              id="profile-default-location"
+              rows={3}
+              maxLength={MAX_LOCATION_LENGTH}
+              placeholder="Write your complete outside-campus address..."
+              className="w-full rounded-xl border border-line bg-card px-4 py-3 text-sm"
+              value={locationText}
+              onChange={(event) => {
+                setLocationText(event.target.value)
+                if (fieldErrors.location) {
+                  setFieldErrors((current) => ({ ...current, location: undefined }))
+                }
+              }}
+            />
             {fieldErrors.location ? (
               <p className="text-xs text-red-700" role="alert">
                 {fieldErrors.location}

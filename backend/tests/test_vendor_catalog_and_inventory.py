@@ -166,6 +166,10 @@ def test_shop_approval_seeds_expected_categories_items_and_is_idempotent(vendor_
         items = list(
             session.scalars(select(MenuItem).where(MenuItem.restaurant_id == shop_id)).all()
         )
+        assert all(category.is_active is True for category in categories)
+        assert len(items) > 0
+        assert all(item.is_available is False for item in items)
+
         by_name = {item.name: item for item in items}
         assert by_name["Hot Prepared Masala Maggi"].price == Decimal("40.00")
         assert by_name["Hot Prepared Masala Maggi"].image_url.startswith("https://")
@@ -183,10 +187,22 @@ def test_shop_approval_seeds_expected_categories_items_and_is_idempotent(vendor_
         assert other_cat.name == "Other"
         assert [i for i in items if i.category_id == other_cat.id] == []
 
-        # Re-running seeding must be idempotent and add zero duplicate categories/items.
+        # Simulate vendor activating and customizing an item before re-seeding.
+        chai = by_name["Masala Chai"]
+        chai.is_available = True
+        chai.price = Decimal("15.00")
+        chai.description = "House special ginger masala chai"
+        session.commit()
+
+        # Re-running seeding must be idempotent and never reset vendor edits/activation.
         created_cats, created_items = seed_vendor_catalog(session, shop_id, VendorType.SHOP.value)
         session.commit()
         assert (created_cats, created_items) == (0, 0)
+        refreshed_chai = session.get(MenuItem, chai.id)
+        assert refreshed_chai is not None
+        assert refreshed_chai.is_available is True
+        assert refreshed_chai.price == Decimal("15.00")
+        assert refreshed_chai.description == "House special ginger masala chai"
         assert (
             len(
                 session.scalars(
@@ -243,7 +259,9 @@ def test_restaurant_and_street_food_approval_seed_exact_catalogs(vendor_env) -> 
             session.scalars(select(MenuItem).where(MenuItem.restaurant_id == rest_id)).all()
         )
         bev_cat = next(c for c in rest_cats if c.name == "Beverages")
+        assert all(category.is_active is True for category in rest_cats)
         assert all(item.category_id == bev_cat.id for item in rest_items)
+        assert all(item.is_available is False for item in rest_items)
         # 5 cold drink brands x 4 pack sizes (20, 40, 50, 100) + Diet Coke Can + Campa Energy = 22
         assert len(rest_items) == 22
         assert {item.price for item in rest_items if item.name.startswith("Coca-Cola")} == {
@@ -266,6 +284,7 @@ def test_restaurant_and_street_food_approval_seed_exact_catalogs(vendor_env) -> 
             ("Fast Food", 3),
             ("Other", 99),
         ]
+        assert all(category.is_active is True for category in street_cats)
         street_items = list(
             session.scalars(select(MenuItem).where(MenuItem.restaurant_id == street_id)).all()
         )
@@ -287,6 +306,7 @@ def test_availability_toggle_security_and_checkout_rejection(vendor_env) -> None
 
     with session_factory() as session:
         owner_id = _create_profile(session)
+        manager_id = _create_profile(session)
         staff_id = _create_profile(session)
         outsider_id = _create_profile(session)
         customer_id = _create_profile(session)
@@ -308,20 +328,27 @@ def test_availability_toggle_security_and_checkout_rejection(vendor_env) -> None
                 ),
                 RestaurantMember(
                     restaurant_id=shop.id,
+                    user_id=manager_id,
+                    role=RestaurantMemberRole.MANAGER.value,
+                ),
+                RestaurantMember(
+                    restaurant_id=shop.id,
                     user_id=staff_id,
                     role=RestaurantMemberRole.STAFF.value,
                 ),
             ]
         )
-        maggi = MenuItem(
-            restaurant_id=shop.id,
-            name="Hot Prepared Masala Maggi",
-            price=Decimal("40.00"),
-            is_available=True,
-        )
-        session.add(maggi)
+        seed_vendor_catalog(session, shop.id, VendorType.SHOP.value)
         session.commit()
         shop_id = shop.id
+        maggi = session.scalar(
+            select(MenuItem).where(
+                MenuItem.restaurant_id == shop_id,
+                MenuItem.name == "Hot Prepared Masala Maggi",
+            )
+        )
+        assert maggi is not None
+        assert maggi.is_available is False
         maggi_id = maggi.id
 
     # Vendors cannot mutate vendor_type or commission_rate.
@@ -337,38 +364,24 @@ def test_availability_toggle_security_and_checkout_rejection(vendor_env) -> None
     )
     assert forbid_commission_patch.status_code == 422
 
+    # Manually created menu item defaults to available and stays unaffected by re-seeding.
+    manual_create = client.post(
+        f"/restaurants/{shop_id}/menu/items",
+        json={"name": "Special Bun Maska", "price": "25.00"},
+    )
+    assert manual_create.status_code == 201
+    manual_item_id = UUID(manual_create.json()["id"])
+    assert manual_create.json()["is_available"] is True
+
     # Non-member cannot toggle availability (strict tenant isolation: 404).
     state["user_id"] = outsider_id
     outsider_res = client.patch(
         f"/restaurants/{shop_id}/menu/items/{maggi_id}/availability",
-        json={"is_available": False},
+        json={"is_available": True},
     )
     assert outsider_res.status_code == 404
 
-    # Staff cannot modify item details/prices (owner/manager only: 403).
-    state["user_id"] = staff_id
-    staff_edit_res = client.patch(
-        f"/restaurants/{shop_id}/menu/items/{maggi_id}",
-        json={"price": "1.00"},
-    )
-    assert staff_edit_res.status_code == 403
-
-    # Authorized staff toggles item Out of Stock cleanly.
-    off_res = client.patch(
-        f"/restaurants/{shop_id}/menu/items/{maggi_id}/availability",
-        json={"is_available": False},
-    )
-    assert off_res.status_code == 200
-    assert off_res.json()["is_available"] is False
-
-    # Public detail with include_unavailable=true surfaces Out of Stock status, while default hides it.
-    default_public = client.get("/public/restaurants/night-tuck").json()
-    assert default_public["uncategorized_items"] == []
-    full_public = client.get("/public/restaurants/night-tuck?include_unavailable=true").json()
-    assert len(full_public["uncategorized_items"]) == 1
-    assert full_public["uncategorized_items"][0]["is_available"] is False
-
-    # Customer checkout is blocked (409) when attempting to order Out of Stock item.
+    # Seeded Maggi starts unavailable so customer direct checkout returns 409 Conflict.
     state["user_id"] = customer_id
     order_payload = {
         "restaurant_slug": "night-tuck",
@@ -376,21 +389,87 @@ def test_availability_toggle_security_and_checkout_rejection(vendor_env) -> None
         "order_location_type": "campus",
         "customer_location": "Hostel 4 Gate",
     }
-    blocked_order = client.post(
+    blocked_initial = client.post(
         "/orders",
         json=order_payload,
         headers={"Idempotency-Key": str(uuid4())},
     )
-    assert blocked_order.status_code == 409
+    assert blocked_initial.status_code == 409
 
-    # Staff marks item Available again -> checkout succeeds.
+    # Public default hides unactivated seeded items while include_unavailable=true surfaces them as Out of Stock.
+    default_public = client.get("/public/restaurants/night-tuck").json()
+    default_item_ids = {
+        item["id"]
+        for cat in default_public["categories"]
+        for item in cat["items"]
+    } | {item["id"] for item in default_public["uncategorized_items"]}
+    assert str(maggi_id) not in default_item_ids
+    assert str(manual_item_id) in default_item_ids
+
+    full_public = client.get("/public/restaurants/night-tuck?include_unavailable=true").json()
+    maggi_public = next(
+        item
+        for cat in full_public["categories"]
+        for item in cat["items"]
+        if item["id"] == str(maggi_id)
+    )
+    assert maggi_public["is_available"] is False
+
+    # Owner and manager can both toggle availability and edit prices; staff can toggle availability only (403 on price edit).
+    state["user_id"] = owner_id
+    assert (
+        client.patch(
+            f"/restaurants/{shop_id}/menu/items/{maggi_id}/availability",
+            json={"is_available": True},
+        ).json()["is_available"]
+        is True
+    )
+    assert (
+        client.patch(
+            f"/restaurants/{shop_id}/menu/items/{maggi_id}",
+            json={"price": "45.00"},
+        ).status_code
+        == 200
+    )
+
+    state["user_id"] = manager_id
+    assert (
+        client.patch(
+            f"/restaurants/{shop_id}/menu/items/{maggi_id}/availability",
+            json={"is_available": False},
+        ).json()["is_available"]
+        is False
+    )
+    assert (
+        client.patch(
+            f"/restaurants/{shop_id}/menu/items/{maggi_id}",
+            json={"price": "42.00"},
+        ).status_code
+        == 200
+    )
+
     state["user_id"] = staff_id
+    assert (
+        client.patch(
+            f"/restaurants/{shop_id}/menu/items/{maggi_id}",
+            json={"price": "1.00"},
+        ).status_code
+        == 403
+    )
+
+    # Staff activates seeded item -> direct checkout succeeds; re-seeding does not deactivate either item.
     on_res = client.patch(
         f"/restaurants/{shop_id}/menu/items/{maggi_id}/availability",
         json={"is_available": True},
     )
     assert on_res.status_code == 200
     assert on_res.json()["is_available"] is True
+
+    with session_factory() as session:
+        assert seed_vendor_catalog(session, shop_id, VendorType.SHOP.value) == (0, 0)
+        session.commit()
+        assert session.get(MenuItem, maggi_id).is_available is True
+        assert session.get(MenuItem, manual_item_id).is_available is True
 
     state["user_id"] = customer_id
     ok_order = client.post(
