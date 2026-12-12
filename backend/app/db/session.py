@@ -1,13 +1,31 @@
 from typing import Generator, Optional
 
+from fastapi import HTTPException, status
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
+from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
 
 _engine: Optional[Engine] = None
 _SessionLocal: Optional[sessionmaker[Session]] = None
+
+
+def _build_connect_args(database_url: str) -> dict[str, object]:
+    """Configure safe timeouts and transaction-pooler compatibility without logging URLs."""
+    try:
+        parsed = make_url(database_url)
+    except Exception:
+        return {}
+    if parsed.get_backend_name() != "postgresql":
+        return {}
+    connect_args: dict[str, object] = {"connect_timeout": 10}
+    if parsed.get_driver_name() == "psycopg":
+        # Supabase pooler (port 6543) runs in transaction mode and rejects prepared statements.
+        if parsed.port == 6543 or (parsed.host and "pooler" in parsed.host):
+            connect_args["prepare_threshold"] = None
+    return connect_args
 
 
 def get_engine() -> Engine:
@@ -23,6 +41,7 @@ def get_engine() -> Engine:
     if _engine is None:
         _engine = create_engine(
             settings.database_url,
+            connect_args=_build_connect_args(settings.database_url),
             pool_pre_ping=True,
             future=True,
         )
@@ -34,7 +53,13 @@ def get_engine() -> Engine:
 def get_db() -> Generator[Session, None, None]:
     """FastAPI dependency for a request-scoped database session."""
     if _SessionLocal is None:
-        get_engine()
+        try:
+            get_engine()
+        except RuntimeError as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database is not configured.",
+            ) from error
     assert _SessionLocal is not None
     db = _SessionLocal()
     try:

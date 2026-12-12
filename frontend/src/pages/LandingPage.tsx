@@ -18,6 +18,15 @@ import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { RestaurantCardGridSkeleton } from '@/components/ui/Skeleton'
 import { fetchPublicRestaurants } from '@/lib/api'
+import { getVendorTypeLabel } from '@/lib/vendor-types'
+import type { VendorType } from '@/types'
+
+const DISCOVERY_TABS: readonly { value: 'all' | VendorType; label: string }[] = [
+  { value: 'all', label: 'All kitchens' },
+  { value: 'shop', label: 'Campus Shops' },
+  { value: 'restaurant', label: 'Restaurants' },
+  { value: 'street_food', label: 'Street Food' },
+]
 
 const steps = [
   {
@@ -55,6 +64,7 @@ const roles = [
 export function LandingPage() {
   const location = useLocation()
   const [searchTerm, setSearchTerm] = useState('')
+  const [selectedVendorType, setSelectedVendorType] = useState<'all' | VendorType>('all')
   const restaurantsQuery = useQuery({
     queryKey: ['public-restaurants'],
     queryFn: ({ signal }) => fetchPublicRestaurants({ signal }),
@@ -70,6 +80,10 @@ export function LandingPage() {
 
   const normalizedSearch = searchTerm.trim().toLowerCase()
   const visibleRestaurants = (restaurantsQuery.data ?? []).filter((restaurant) => {
+    const resolvedType: VendorType = restaurant.vendor_type ?? 'restaurant'
+    if (selectedVendorType !== 'all' && resolvedType !== selectedVendorType) {
+      return false
+    }
     if (!normalizedSearch) {
       return true
     }
@@ -139,20 +153,53 @@ export function LandingPage() {
           </div>
 
           {restaurantsQuery.data && restaurantsQuery.data.length > 0 ? (
-            <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
-              <label className="relative block w-full max-w-md text-sm">
-                <span className="sr-only">Search restaurants</span>
-                <input
-                  type="search"
-                  value={searchTerm}
-                  onChange={(event) => setSearchTerm(event.target.value)}
-                  placeholder="Search kitchens by name or campus location…"
-                  className="min-h-11 w-full rounded-full border border-line bg-card px-4 py-2 text-sm text-ink placeholder:text-ink-muted"
-                />
-              </label>
-              <p className="text-xs font-medium text-ink-muted">
-                Showing {visibleRestaurants.length} of {restaurantsQuery.data.length} approved kitchens
-              </p>
+            <div className="mt-6 space-y-4">
+              <div
+                className="flex flex-wrap gap-2"
+                role="tablist"
+                aria-label="Filter by vendor type"
+              >
+                {DISCOVERY_TABS.map((tab) => {
+                  const active = selectedVendorType === tab.value
+                  const count =
+                    tab.value === 'all'
+                      ? restaurantsQuery.data.length
+                      : restaurantsQuery.data.filter(
+                          (entry) => (entry.vendor_type ?? 'restaurant') === tab.value,
+                        ).length
+                  return (
+                    <button
+                      key={tab.value}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setSelectedVendorType(tab.value)}
+                      className={`min-h-10 rounded-full border px-4 py-1.5 text-sm font-medium transition ${
+                        active
+                          ? 'border-chili bg-chili text-white'
+                          : 'border-line bg-card text-ink hover:border-ink/40'
+                      }`}
+                    >
+                      {tab.label} ({count})
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="relative block w-full max-w-md text-sm">
+                  <span className="sr-only">Search restaurants</span>
+                  <input
+                    type="search"
+                    value={searchTerm}
+                    onChange={(event) => setSearchTerm(event.target.value)}
+                    placeholder="Search kitchens by name or campus location…"
+                    className="min-h-11 w-full rounded-full border border-line bg-card px-4 py-2 text-sm text-ink placeholder:text-ink-muted"
+                  />
+                </label>
+                <p className="text-xs font-medium text-ink-muted">
+                  Showing {visibleRestaurants.length} of {restaurantsQuery.data.length} approved kitchens
+                </p>
+              </div>
             </div>
           ) : null}
 
@@ -177,9 +224,20 @@ export function LandingPage() {
             </p>
           ) : visibleRestaurants.length === 0 ? (
             <div className="mt-8 rounded-2xl border border-line bg-card p-6">
-              <p className="text-ink-muted">No kitchens match &ldquo;{searchTerm}&rdquo;.</p>
-              <Button variant="ghost" className="mt-4" onClick={() => setSearchTerm('')}>
-                Clear search
+              <p className="text-ink-muted">
+                {normalizedSearch
+                  ? `No kitchens match "${searchTerm}".`
+                  : 'No approved vendors in this category yet.'}
+              </p>
+              <Button
+                variant="ghost"
+                className="mt-4"
+                onClick={() => {
+                  setSearchTerm('')
+                  setSelectedVendorType('all')
+                }}
+              >
+                {normalizedSearch ? 'Clear search' : 'Show all kitchens'}
               </Button>
             </div>
           ) : (
@@ -209,9 +267,14 @@ export function LandingPage() {
                       </span>
                     )}
                     <div className="min-w-0 flex-1">
-                      <span className="inline-block rounded-full border border-sage/30 bg-sage/10 px-2.5 py-0.5 text-[11px] font-semibold text-sage">
-                        Accepting pickup orders
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-block rounded-full border border-line bg-paper px-2.5 py-0.5 text-[11px] font-semibold text-ink">
+                          {getVendorTypeLabel(restaurant.vendor_type)}
+                        </span>
+                        <span className="inline-block rounded-full border border-sage/30 bg-sage/10 px-2.5 py-0.5 text-[11px] font-semibold text-sage">
+                          Accepting pickup orders
+                        </span>
+                      </div>
                       <h3 className="mt-1.5 font-display text-xl font-semibold">{restaurant.name}</h3>
                     </div>
                   </div>

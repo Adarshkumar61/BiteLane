@@ -12,7 +12,14 @@ from sqlalchemy.orm import Session
 from app.api.headers import set_no_store_headers
 from app.auth.dependencies import get_current_profile, get_customer_profile
 from app.db.session import get_db
-from app.models import Profile, Restaurant, RestaurantMember, RestaurantMemberRole, RestaurantStatus
+from app.models import (
+    Profile,
+    Restaurant,
+    RestaurantMember,
+    RestaurantMemberRole,
+    RestaurantStatus,
+    VendorType,
+)
 
 router = APIRouter(tags=["restaurant-applications"])
 
@@ -21,6 +28,7 @@ class RestaurantApplicationCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=200)
+    vendor_type: VendorType = VendorType.RESTAURANT
     description: Optional[str] = None
     address: Optional[str] = None
     phone: Optional[str] = Field(default=None, max_length=32)
@@ -32,6 +40,7 @@ class RestaurantApplicationResponse(BaseModel):
     id: UUID
     name: str
     slug: str
+    vendor_type: str
     description: Optional[str]
     address: Optional[str]
     phone: Optional[str]
@@ -76,6 +85,7 @@ def create_restaurant_application(
     restaurant = Restaurant(
         name=application.name,
         slug=_make_slug(application.name),
+        vendor_type=application.vendor_type.value,
         description=application.description,
         address=application.address,
         phone=application.phone,

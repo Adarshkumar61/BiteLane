@@ -7,7 +7,7 @@ import { buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { Skeleton } from '@/components/ui/Skeleton'
 import { useCurrentProfile } from '@/hooks/useCurrentProfile'
-import { fetchMyRestaurants } from '@/lib/api'
+import { ApiError, fetchMyRestaurants } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { useCartStore } from '@/stores/cart-store'
 import { useUiStore } from '@/stores/ui-store'
@@ -62,6 +62,13 @@ export function SiteHeader() {
   const roleLoading = Boolean(
     authLoading || (session && !isAuthFlowRoute && profileQuery.isPending),
   )
+  const isSessionRejected = Boolean(
+    session &&
+      profileQuery.isError &&
+      profileQuery.error instanceof ApiError &&
+      profileQuery.error.status === 401,
+  )
+  const hasProfileLoadError = Boolean(session && profileQuery.isError && !isSessionRejected)
   const isAdmin = Boolean(session && profile?.role === 'admin')
   const hasRestaurantAccess = Boolean(
     session && profile?.role === 'customer' && profile?.has_restaurant_access,
@@ -138,8 +145,13 @@ export function SiteHeader() {
           ...customerNavItems,
           { to: '/cart', label: `Cart (${cartItemCount})` },
           ...restaurantWorkspaceItems,
-          ...(session
-            ? [{ to: '/app', label: 'Account', exact: true }]
+          ...(session && !isSessionRejected
+            ? [
+                { to: '/app', label: 'Account', exact: true },
+                ...(hasProfileLoadError
+                  ? [{ to: '/login', label: 'Sign in', exact: true }]
+                  : []),
+              ]
             : [{ to: '/login', label: 'Sign in', exact: true }]),
         ]
 
@@ -209,16 +221,34 @@ export function SiteHeader() {
 
           {roleLoading ? (
             <Skeleton className="h-10 w-24 rounded-full" />
-          ) : session ? (
-            <Link
-              to="/app"
-              className={buttonClassName(
-                'ghost',
-                'min-h-11 px-3 py-2 text-xs sm:px-4 sm:text-sm',
-              )}
-            >
-              Account
-            </Link>
+          ) : session && !isSessionRejected ? (
+            <>
+              {hasProfileLoadError ? (
+                <Link
+                  to="/login"
+                  className={buttonClassName(
+                    'secondary',
+                    'hidden min-h-11 px-3 py-2 text-xs sm:inline-flex sm:px-4 sm:text-sm',
+                  )}
+                >
+                  Sign in
+                </Link>
+              ) : null}
+              <Link
+                to="/app"
+                onClick={() => {
+                  if (profileQuery.isError) {
+                    void profileQuery.refetch()
+                  }
+                }}
+                className={buttonClassName(
+                  'ghost',
+                  'min-h-11 px-3 py-2 text-xs sm:px-4 sm:text-sm',
+                )}
+              >
+                Account
+              </Link>
+            </>
           ) : (
             <Link
               to="/login"

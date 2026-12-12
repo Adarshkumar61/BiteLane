@@ -1,6 +1,13 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useAuth } from '@/auth/AuthContext'
 import { Button } from '@/components/ui/Button'
+import { useCurrentProfile } from '@/hooks/useCurrentProfile'
+import { ApiError } from '@/lib/api'
+import {
+  clearSavedOAuthReturnPath,
+  resolveAuthenticatedDestination,
+} from '@/lib/auth-redirect'
 
 type GoogleSignInCardProps = {
   returnTo: string
@@ -35,10 +42,46 @@ function getGoogleAuthError(error: unknown): string {
 }
 
 export function GoogleSignInCard({ returnTo }: GoogleSignInCardProps) {
-  const { signInWithGoogle, isConfigured, initializationError } = useAuth()
+  const { session, loading, signInWithGoogle, signOut, isConfigured, initializationError } = useAuth()
+  const navigate = useNavigate()
   const [starting, setStarting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const startingRef = useRef(false)
+  const profileQuery = useCurrentProfile({ enabled: Boolean(!loading && session) })
+
+  useEffect(() => {
+    if (loading || !session || !profileQuery.data) {
+      return
+    }
+    const target = resolveAuthenticatedDestination(profileQuery.data, returnTo)
+    if (!target.preserveReturnPath) {
+      clearSavedOAuthReturnPath()
+    }
+    navigate(target.path, {
+      replace: true,
+      state: target.preserveReturnPath ? { from: { pathname: returnTo } } : undefined,
+    })
+  }, [loading, navigate, profileQuery.data, returnTo, session])
+
+  const isSessionExpired = Boolean(
+    session &&
+      profileQuery.isError &&
+      profileQuery.error instanceof ApiError &&
+      profileQuery.error.status === 401,
+  )
+
+  useEffect(() => {
+    if (isSessionExpired) {
+      void signOut().catch(() => undefined)
+    }
+  }, [isSessionExpired, signOut])
+
+  const recoverableSessionError =
+    session && profileQuery.isError && !isSessionExpired
+      ? profileQuery.error instanceof Error
+        ? profileQuery.error.message
+        : 'Could not verify your account profile right now.'
+      : null
 
   async function handleContinueWithGoogle() {
     if (startingRef.current || !isConfigured) {
@@ -71,6 +114,38 @@ export function GoogleSignInCard({ returnTo }: GoogleSignInCardProps) {
           pickup location next—no SMS code required.
         </p>
       </div>
+
+      {session && !isSessionExpired && profileQuery.isPending ? (
+        <p className="rounded-xl border border-line bg-paper px-4 py-3 text-sm text-ink-muted" role="status">
+          Restoring your active session…
+        </p>
+      ) : null}
+
+      {recoverableSessionError ? (
+        <div className="space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950" role="alert">
+          <p className="font-medium">
+            You are signed in with Google, but BiteLane could not verify your profile yet.
+          </p>
+          <p className="text-xs">{recoverableSessionError}</p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={profileQuery.isFetching}
+              onClick={() => void profileQuery.refetch()}
+            >
+              {profileQuery.isFetching ? 'Retrying…' : 'Retry verification'}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => void signOut().catch(() => undefined)}
+            >
+              Sign out
+            </Button>
+          </div>
+        </div>
+      ) : null}
 
       <Button
         type="button"

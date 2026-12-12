@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   auth: {
     onAuthStateChange: vi.fn(),
     getSession: vi.fn(),
+    refreshSession: vi.fn(),
     signInWithOAuth: vi.fn(),
     signOut: vi.fn(),
   },
@@ -102,6 +103,10 @@ describe('Google-only AuthProvider and ProtectedRoute', () => {
       data: { subscription: { unsubscribe: vi.fn() } },
     })
     mocks.auth.getSession.mockResolvedValue({
+      data: { session: null },
+      error: null,
+    })
+    mocks.auth.refreshSession.mockResolvedValue({
       data: { session: null },
       error: null,
     })
@@ -364,5 +369,116 @@ describe('Google-only AuthProvider and ProtectedRoute', () => {
       /disabled or suspended/i,
     )
     expect(screen.queryByText('Secret home')).not.toBeInTheDocument()
+  })
+
+  it('prevents stale getSession from overwriting a newer onAuthStateChange sign-in', async () => {
+    const authCallbackRef: {
+      current: ((event: string, session: Session | null) => void) | null
+    } = { current: null }
+    mocks.auth.onAuthStateChange.mockImplementation((cb) => {
+      authCallbackRef.current = cb
+      return { data: { subscription: { unsubscribe: vi.fn() } } }
+    })
+
+    let resolveGetSession!: (result: { data: { session: Session | null }; error: null }) => void
+    mocks.auth.getSession.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveGetSession = resolve
+        }),
+    )
+
+    render(
+      <AuthProvider>
+        <SessionProbe />
+      </AuthProvider>,
+    )
+
+    expect(screen.getByText('Restoring session')).toBeInTheDocument()
+    authCallbackRef.current?.('SIGNED_IN', googleSession)
+    expect(await screen.findByText('google-customer-1')).toBeInTheDocument()
+
+    // Stale getSession resolving with null afterward must NOT clear the active session.
+    resolveGetSession({ data: { session: null }, error: null })
+    await waitFor(() => {
+      expect(screen.getByText('google-customer-1')).toBeInTheDocument()
+    })
+  })
+
+  it('keeps session on recoverable 503 on /app with Retry and Sign out, and clears invalid session on 401', async () => {
+    const user = userEvent.setup()
+    const { ApiError } = await import('@/lib/api')
+    const signOutMock = vi.fn().mockResolvedValue(undefined)
+    const authValue: AuthContextValue = {
+      session: googleSession,
+      loading: false,
+      isConfigured: true,
+      initializationError: null,
+      signInWithGoogle: vi.fn(),
+      signOut: signOutMock,
+    }
+
+    vi.mocked(fetchCurrentProfile)
+      .mockRejectedValueOnce(new ApiError(503, 'BiteLane is temporarily unavailable.'))
+      .mockResolvedValueOnce(completeProfile)
+
+    const { unmount } = render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider value={authValue}>
+          <MemoryRouter initialEntries={['/app']}>
+            <Routes>
+              <Route
+                path="/app"
+                element={
+                  <ProtectedRoute requireCompleteProfile>
+                    <p>Verified account home</p>
+                  </ProtectedRoute>
+                }
+              />
+              <Route path="/login" element={<p>Login screen</p>} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(
+      await screen.findByText('We could not verify your account details. Please try again.'),
+    ).toBeInTheDocument()
+    expect(signOutMock).not.toHaveBeenCalled()
+    expect(screen.queryByRole('link', { name: 'Return to account' })).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Back to home' })).toHaveAttribute('href', '/')
+    expect(screen.getByRole('button', { name: 'Sign out' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Verified account home')).toBeInTheDocument()
+    unmount()
+
+    // 401 unauthorized clears stale session and navigates cleanly to /login.
+    vi.mocked(fetchCurrentProfile).mockRejectedValueOnce(new ApiError(401, 'Expired token'))
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider value={authValue}>
+          <MemoryRouter initialEntries={['/app']}>
+            <Routes>
+              <Route
+                path="/app"
+                element={
+                  <ProtectedRoute requireCompleteProfile>
+                    <p>Verified account home</p>
+                  </ProtectedRoute>
+                }
+              />
+              <Route path="/login" element={<p>Login screen</p>} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('Login screen')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(signOutMock).toHaveBeenCalled()
+    })
   })
 })

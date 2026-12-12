@@ -1,7 +1,9 @@
-import { useEffect, useState, type ReactNode } from 'react'
-import { Link, Navigate, useLocation } from 'react-router-dom'
+import { QueryClientContext } from '@tanstack/react-query'
+import { useContext, useEffect, useState, type ReactNode } from 'react'
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { PROFILE_QUERY_STALE_TIME_MS } from '@/app/query-client'
 import { useAuth } from '@/auth/AuthContext'
-import { Button } from '@/components/ui/Button'
+import { Button, buttonClassName } from '@/components/ui/Button'
 import { RouteSuspenseFallback } from '@/components/ui/Skeleton'
 import { ApiError, fetchCurrentProfile } from '@/lib/api'
 import type { Profile, UserRole } from '@/types'
@@ -25,6 +27,8 @@ export function ProtectedRoute({
 }: ProtectedRouteProps) {
   const { session, loading, signOut } = useAuth()
   const location = useLocation()
+  const navigate = useNavigate()
+  const optionalQueryClient = useContext(QueryClientContext)
   const [profileCheck, setProfileCheck] = useState<ProfileCheck | null>(null)
   const [reloadNonce, setReloadNonce] = useState(0)
   const userId = session?.user.id
@@ -39,7 +43,15 @@ export function ProtectedRoute({
 
     const controller = new AbortController()
     let active = true
-    void fetchCurrentProfile({ signal: controller.signal })
+    const loadProfile = optionalQueryClient
+      ? optionalQueryClient.fetchQuery({
+          queryKey: ['current-profile', userId],
+          queryFn: ({ signal }) => fetchCurrentProfile({ signal }),
+          staleTime: PROFILE_QUERY_STALE_TIME_MS,
+        })
+      : fetchCurrentProfile({ signal: controller.signal })
+
+    void loadProfile
       .then((profile) => {
         if (active) {
           setProfileCheck({ userId, profile })
@@ -55,7 +67,44 @@ export function ProtectedRoute({
       active = false
       controller.abort()
     }
-  }, [needsProfileCheck, reloadNonce, userId])
+  }, [needsProfileCheck, optionalQueryClient, reloadNonce, userId])
+
+  useEffect(() => {
+    if (!optionalQueryClient || !needsProfileCheck || !userId) {
+      return
+    }
+    const cache = optionalQueryClient.getQueryCache()
+    return cache.subscribe((event) => {
+      const key = event?.query?.queryKey
+      if (
+        Array.isArray(key) &&
+        key[0] === 'current-profile' &&
+        key[1] === userId
+      ) {
+        const state = event.query.state
+        if (state.status === 'success' && state.data) {
+          setProfileCheck({ userId, profile: state.data as Profile })
+        } else if (state.status === 'error' && state.error) {
+          setProfileCheck({ userId, error: state.error })
+        }
+      }
+    })
+  }, [needsProfileCheck, optionalQueryClient, userId])
+
+  const isUnauthorizedError = Boolean(
+    userId &&
+      profileCheck &&
+      profileCheck.userId === userId &&
+      'error' in profileCheck &&
+      profileCheck.error instanceof ApiError &&
+      profileCheck.error.status === 401,
+  )
+
+  useEffect(() => {
+    if (isUnauthorizedError && session) {
+      void signOut().catch(() => undefined)
+    }
+  }, [isUnauthorizedError, session, signOut])
 
   if (loading) {
     return (
@@ -94,31 +143,73 @@ export function ProtectedRoute({
             {profileCheck.error.message || 'Your account access is unavailable or suspended.'}
           </p>
           <div className="mt-4 flex flex-wrap justify-center gap-3">
-            <Button type="button" variant="secondary" onClick={() => void signOut()}>
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() =>
+                void signOut()
+                  .catch(() => undefined)
+                  .finally(() => {
+                    navigate('/login', { replace: true })
+                  })
+              }
+            >
               Sign out
             </Button>
           </div>
         </div>
       )
     }
+    const detail =
+      profileCheck.error instanceof Error && profileCheck.error.message
+        ? profileCheck.error.message
+        : null
     return (
       <div className="mx-auto max-w-md p-8 text-center">
-        <p className="text-sm text-red-700" role="alert">
+        <p className="text-sm font-medium text-red-700" role="alert">
           We could not verify your account details. Please try again.
         </p>
-        <div className="mt-4 flex flex-wrap justify-center gap-3">
+        {detail ? (
+          <p className="mt-2 text-xs text-ink-muted">{detail}</p>
+        ) : null}
+        <div className="mt-5 flex flex-wrap justify-center gap-3">
           <Button
             type="button"
             onClick={() => {
+              if (optionalQueryClient && userId) {
+                optionalQueryClient.removeQueries({
+                  queryKey: ['current-profile', userId],
+                  exact: true,
+                })
+              }
               setProfileCheck(null)
               setReloadNonce((n) => n + 1)
             }}
           >
             Retry
           </Button>
-          <Link className="self-center text-sm underline" to="/app">
-            Return to account
-          </Link>
+          <Button
+            type="button"
+            variant="secondary"
+            onClick={() =>
+              void signOut()
+                .catch(() => undefined)
+                .finally(() => {
+                  navigate('/login', { replace: true })
+                })
+            }
+          >
+            Sign out
+          </Button>
+          {location.pathname === '/app' ? (
+            <Link className={buttonClassName('ghost')} to="/">
+              Back to home
+            </Link>
+          ) : (
+            <Link className={buttonClassName('ghost')} to="/app">
+              Return to account
+            </Link>
+          )}
         </div>
       </div>
     )

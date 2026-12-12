@@ -17,6 +17,7 @@ export function useCurrentProfile(options?: { enabled?: boolean }) {
     queryFn: ({ signal }) => fetchCurrentProfile({ signal }),
     enabled,
     staleTime: PROFILE_QUERY_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     retry: false,
   })
 }

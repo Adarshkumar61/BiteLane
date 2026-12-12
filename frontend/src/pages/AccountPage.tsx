@@ -7,12 +7,9 @@ import { ProfileForm } from '@/components/auth/ProfileForm'
 import { AppShell } from '@/components/layout/AppShell'
 import { Button } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
-import {
-  AccountProfileSkeleton,
-  ApplicationsListSkeleton,
-} from '@/components/ui/Skeleton'
+import { AccountProfileSkeleton } from '@/components/ui/Skeleton'
 import { PushNotificationSettings } from '@/components/notifications/PushNotificationSettings'
-import { fetchCurrentProfile, fetchMyRestaurantApplications } from '@/lib/api'
+import { fetchCurrentProfile, fetchMyRestaurants } from '@/lib/api'
 
 function extractGoogleMetadataName(userMetadata: unknown): string | null {
   if (typeof userMetadata !== 'object' || userMetadata === null) {
@@ -43,14 +40,15 @@ export function AccountPage() {
     queryFn: ({ signal }) => fetchCurrentProfile({ signal }),
     enabled: Boolean(session?.user.id),
     staleTime: PROFILE_QUERY_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     retry: false,
   })
 
   const profile = profileQuery.data ?? null
 
-  const applicationsQuery = useQuery({
-    queryKey: ['restaurant-applications', userId, 'mine'],
-    queryFn: ({ signal }) => fetchMyRestaurantApplications({ signal }),
+  const membershipsQuery = useQuery({
+    queryKey: ['restaurants', userId, 'mine'],
+    queryFn: ({ signal }) => fetchMyRestaurants({ signal }),
     enabled: Boolean(session?.user.id && profile?.role === 'customer'),
     staleTime: PROFILE_QUERY_STALE_TIME_MS,
     retry: false,
@@ -77,7 +75,9 @@ export function AccountPage() {
     session?.user.phone ||
     'your account'
   const googleName = extractGoogleMetadataName(session?.user.user_metadata)
-  const applications = applicationsQuery.data ?? []
+  const activeOrPendingVendors = (membershipsQuery.data ?? []).filter(
+    (membership) => membership.status === 'approved' || membership.status === 'pending',
+  )
 
   return (
     <AppShell>
@@ -116,13 +116,21 @@ export function AccountPage() {
               <p className="text-sm text-red-700" role="alert">
                 {profileQuery.error.message || 'Could not load your account.'}
               </p>
-              <Button
-                variant="ghost"
-                disabled={profileQuery.isFetching}
-                onClick={() => void profileQuery.refetch()}
-              >
-                {profileQuery.isFetching ? 'Retrying…' : 'Retry'}
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  variant="ghost"
+                  disabled={profileQuery.isFetching}
+                  onClick={() => void profileQuery.refetch()}
+                >
+                  {profileQuery.isFetching ? 'Retrying…' : 'Retry'}
+                </Button>
+                <Link
+                  to="/login"
+                  className="inline-flex min-h-11 items-center rounded-full border border-line px-4 py-2 text-sm font-semibold text-ink hover:bg-paper"
+                >
+                  Continue with Google
+                </Link>
+              </div>
             </div>
           ) : profile && editingProfile ? (
             <div className="mt-5">
@@ -185,68 +193,22 @@ export function AccountPage() {
             {profileQuery.error.message || 'Could not load your account.'}
           </p>
         ) : profile?.role === 'customer' ? (
-          <>
-            <section className="mt-10 rounded-2xl border border-line bg-card p-6">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <h2 className="font-display text-2xl font-semibold">My orders</h2>
-                  <p className="mt-1 text-sm text-ink-muted">
-                    Track order progress and view active 4-digit pickup codes when ready.
-                  </p>
-                </div>
-                <Link
-                  className="inline-flex min-h-11 items-center rounded-full bg-chili px-4 py-2 text-sm font-semibold text-white"
-                  to="/orders"
-                >
-                  View my orders
-                </Link>
+          <section className="mt-10 rounded-2xl border border-line bg-card p-6">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h2 className="font-display text-2xl font-semibold">My orders</h2>
+                <p className="mt-1 text-sm text-ink-muted">
+                  Track order progress and view active 4-digit pickup codes when ready.
+                </p>
               </div>
-            </section>
-            <section className="mt-10">
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <h2 className="font-display text-2xl font-semibold">Restaurant applications</h2>
-                <Link
-                  className="inline-flex min-h-11 items-center rounded-full bg-chili px-4 py-2 text-sm font-semibold text-white"
-                  to="/restaurants/apply"
-                >
-                  Apply to register a restaurant
-                </Link>
-              </div>
-              {applicationsQuery.isPending ? (
-                <ApplicationsListSkeleton label="Loading restaurant applications…" />
-              ) : applicationsQuery.isError ? (
-                <div className="mt-4 space-y-3">
-                  <p className="text-sm text-red-700" role="alert">
-                    {applicationsQuery.error.message ||
-                      'Could not load your restaurant applications.'}
-                  </p>
-                  <Button
-                    variant="ghost"
-                    disabled={applicationsQuery.isFetching}
-                    onClick={() => void applicationsQuery.refetch()}
-                  >
-                    Retry
-                  </Button>
-                </div>
-              ) : applications.length === 0 ? (
-                <p className="mt-4 text-ink-muted">You have no restaurant applications.</p>
-              ) : (
-                <ul className="mt-5 space-y-3">
-                  {applications.map((application) => (
-                    <li
-                      className="rounded-xl border border-line bg-card p-4"
-                      key={application.id}
-                    >
-                      <h3 className="font-semibold">{application.name}</h3>
-                      <p className="mt-1 text-sm text-ink-muted">
-                        Status: <span className="capitalize">{application.status}</span>
-                      </p>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-          </>
+              <Link
+                className="inline-flex min-h-11 items-center rounded-full bg-chili px-4 py-2 text-sm font-semibold text-white"
+                to="/orders"
+              >
+                View my orders
+              </Link>
+            </div>
+          </section>
         ) : profile?.role === 'admin' ? (
           <div className="mt-8 flex flex-wrap gap-3">
             <Link
@@ -264,21 +226,20 @@ export function AccountPage() {
           </div>
         ) : null}
 
-        {profile && profile.role === 'customer' ? (
-          <>
-            <div className="mt-8">
-              <PushNotificationSettings context="account" />
-            </div>
-            <Link
-              className="mt-5 inline-flex min-h-11 items-center rounded-full border border-line px-4 py-2 text-sm font-semibold"
-              to="/restaurants"
-            >
-              Restaurant management
-            </Link>
-          </>
-        ) : profile ? (
+        {profile ? (
           <div className="mt-8">
             <PushNotificationSettings context="account" />
+          </div>
+        ) : null}
+
+        {profile?.role === 'customer' && activeOrPendingVendors.length > 0 ? (
+          <div className="mt-6">
+            <Link
+              className="inline-flex min-h-11 items-center rounded-full border border-line px-4 py-2 text-sm font-semibold"
+              to="/restaurants"
+            >
+              Open Vendor Dashboard
+            </Link>
           </div>
         ) : null}
 
@@ -294,6 +255,15 @@ export function AccountPage() {
         >
           {submitting ? 'Signing out…' : 'Sign out'}
         </Button>
+
+        {profile?.role === 'customer' ? (
+          <p className="mt-8 border-t border-line pt-4 text-xs text-ink-muted">
+            Own a campus shop, restaurant, or street food stall?{' '}
+            <Link className="font-medium text-ink underline hover:text-chili" to="/partner/apply">
+              Partner with us →
+            </Link>
+          </p>
+        ) : null}
       </Container>
     </AppShell>
   )

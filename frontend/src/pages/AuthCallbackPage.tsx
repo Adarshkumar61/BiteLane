@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
+import { PROFILE_QUERY_STALE_TIME_MS } from '@/app/query-client'
 import { useAuth } from '@/auth/AuthContext'
 import { AppShell } from '@/components/layout/AppShell'
 import { Button, buttonClassName } from '@/components/ui/Button'
@@ -10,6 +11,7 @@ import { ApiError, fetchCurrentProfile } from '@/lib/api'
 import {
   clearSavedOAuthReturnPath,
   peekSavedOAuthReturnPath,
+  resolveAuthenticatedDestination,
 } from '@/lib/auth-redirect'
 
 type CallbackProblem =
@@ -92,45 +94,40 @@ export function AuthCallbackPage() {
       return
     }
 
+    const controller = new AbortController()
     let active = true
     const returnPath = peekSavedOAuthReturnPath('/app')
 
-    void fetchCurrentProfile()
+    void queryClient
+      .fetchQuery({
+        queryKey: ['current-profile', session.user.id],
+        queryFn: ({ signal }) => fetchCurrentProfile({ signal }),
+        staleTime: PROFILE_QUERY_STALE_TIME_MS,
+      })
       .then((profile) => {
         if (!active) {
           return
         }
-        queryClient.setQueryData(['current-profile', session.user.id], profile)
-        if (profile.role === 'admin') {
+        const destination = resolveAuthenticatedDestination(profile, returnPath)
+        if (!destination.preserveReturnPath) {
           clearSavedOAuthReturnPath()
-          navigate(
-            returnPath === '/app' ? '/admin' : returnPath,
-            { replace: true },
-          )
-          return
         }
-        if (profile.has_restaurant_access) {
-          clearSavedOAuthReturnPath()
-          navigate(returnPath === '/app' ? '/restaurants' : returnPath, {
-            replace: true,
-          })
-          return
-        }
-        if (profile.role === 'customer' && !profile.profile_completed) {
-          navigate('/complete-profile', {
-            replace: true,
-            state: { from: { pathname: returnPath } },
-          })
-          return
-        }
-        clearSavedOAuthReturnPath()
-        navigate(returnPath, { replace: true })
+        navigate(destination.path, {
+          replace: true,
+          state: destination.preserveReturnPath
+            ? { from: { pathname: returnPath } }
+            : undefined,
+        })
       })
       .catch((caught: unknown) => {
-        if (!active) {
+        if (
+          !active ||
+          (caught instanceof DOMException && caught.name === 'AbortError')
+        ) {
           return
         }
         if (caught instanceof ApiError && caught.status === 401) {
+          void signOut().catch(() => undefined)
           setProfileLookupState({
             error: 'Your session expired before sign-in finished. Please sign in again.',
             blocked: true,
@@ -157,8 +154,9 @@ export function AuthCallbackPage() {
 
     return () => {
       active = false
+      controller.abort()
     }
-  }, [callbackFailure, loading, navigate, queryClient, retryNonce, session])
+  }, [callbackFailure, loading, navigate, queryClient, retryNonce, session, signOut])
 
   return (
     <AppShell>
@@ -212,6 +210,12 @@ export function AuthCallbackPage() {
                 <Button
                   type="button"
                   onClick={() => {
+                    if (session?.user.id) {
+                      queryClient.removeQueries({
+                        queryKey: ['current-profile', session.user.id],
+                        exact: true,
+                      })
+                    }
                     setProfileLookupState(null)
                     setRetryNonce((n) => n + 1)
                   }}
@@ -222,7 +226,13 @@ export function AuthCallbackPage() {
               <Button
                 type="button"
                 variant="secondary"
-                onClick={() => void signOut()}
+                onClick={() =>
+                  void signOut()
+                    .catch(() => undefined)
+                    .finally(() => {
+                      navigate('/login', { replace: true })
+                    })
+                }
               >
                 Sign out
               </Button>

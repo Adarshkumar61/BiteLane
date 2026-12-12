@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useLocation, useNavigate } from 'react-router-dom'
+import { PROFILE_QUERY_STALE_TIME_MS } from '@/app/query-client'
 import { useAuth } from '@/auth/AuthContext'
 import { ProfileForm } from '@/components/auth/ProfileForm'
 import { AppShell } from '@/components/layout/AppShell'
@@ -12,6 +13,7 @@ import {
   clearSavedOAuthReturnPath,
   getReturnPathFromLocationState,
   peekSavedOAuthReturnPath,
+  resolveAuthenticatedDestination,
 } from '@/lib/auth-redirect'
 import type { Profile } from '@/types'
 
@@ -53,29 +55,22 @@ export function CompleteProfilePage() {
     if (!userId) {
       return
     }
+    const controller = new AbortController()
     let active = true
-    void fetchCurrentProfile()
+    void queryClient
+      .fetchQuery({
+        queryKey: ['current-profile', userId],
+        queryFn: ({ signal }) => fetchCurrentProfile({ signal }),
+        staleTime: PROFILE_QUERY_STALE_TIME_MS,
+      })
       .then((profile) => {
         if (!active) {
           return
         }
-        queryClient.setQueryData(['current-profile', userId], profile)
-        if (profile.role !== 'customer') {
+        const destination = resolveAuthenticatedDestination(profile, returnPath)
+        if (!destination.preserveReturnPath) {
           clearSavedOAuthReturnPath()
-          navigate(
-            returnPath === '/app' ? '/admin' : returnPath,
-            { replace: true },
-          )
-          return
-        }
-        if (profile.profile_completed) {
-          clearSavedOAuthReturnPath()
-          navigate(returnPath, { replace: true })
-          return
-        }
-        if (profile.has_restaurant_access && returnPath === '/app') {
-          clearSavedOAuthReturnPath()
-          navigate('/restaurants', { replace: true })
+          navigate(destination.path, { replace: true })
           return
         }
         setLoadedState({
@@ -86,10 +81,14 @@ export function CompleteProfilePage() {
         })
       })
       .catch((caught: unknown) => {
-        if (!active) {
+        if (
+          !active ||
+          (caught instanceof DOMException && caught.name === 'AbortError')
+        ) {
           return
         }
         if (caught instanceof ApiError && caught.status === 401) {
+          void signOut().catch(() => undefined)
           navigate('/login', { replace: true, state: { from: location } })
           return
         }
@@ -105,8 +104,9 @@ export function CompleteProfilePage() {
       })
     return () => {
       active = false
+      controller.abort()
     }
-  }, [location, navigate, queryClient, reloadNonce, returnPath, userId])
+  }, [location, navigate, queryClient, reloadNonce, returnPath, signOut, userId])
 
   const currentLoaded = loadedState?.userId === userId ? loadedState : null
   const googleName = extractGoogleMetadataName(session?.user.user_metadata)
@@ -139,6 +139,12 @@ export function CompleteProfilePage() {
                 <Button
                   type="button"
                   onClick={() => {
+                    if (userId) {
+                      queryClient.removeQueries({
+                        queryKey: ['current-profile', userId],
+                        exact: true,
+                      })
+                    }
                     setLoadedState(null)
                     setReloadNonce((n) => n + 1)
                   }}
@@ -149,7 +155,13 @@ export function CompleteProfilePage() {
               <Button
                 type="button"
                 variant="secondary"
-                onClick={() => void signOut()}
+                onClick={() =>
+                  void signOut()
+                    .catch(() => undefined)
+                    .finally(() => {
+                      navigate('/login', { replace: true })
+                    })
+                }
               >
                 Sign out
               </Button>
@@ -178,7 +190,13 @@ export function CompleteProfilePage() {
                 type="button"
                 variant="ghost"
                 className="px-3 py-1.5 text-xs"
-                onClick={() => void signOut()}
+                onClick={() =>
+                  void signOut()
+                    .catch(() => undefined)
+                    .finally(() => {
+                      navigate('/login', { replace: true })
+                    })
+                }
               >
                 Sign out and switch Google account
               </Button>

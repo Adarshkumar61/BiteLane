@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useOptionalAuth } from '@/auth/AuthContext'
 import { AppShell } from '@/components/layout/AppShell'
+import { ItemThumbnail } from '@/components/menu/ItemThumbnail'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import {
@@ -461,81 +462,109 @@ function MenuItemManager({
         <p className="mt-5 text-ink-muted">No menu items yet.</p>
       ) : (
         <ul className="divide-y divide-line">
-          {items.map((item) => (
-            <li className="py-5" key={item.id}>
-              {editingId === item.id && canManage ? (
-                <>
-                  <h3 className="mb-3 font-semibold">Edit {item.name}</h3>
-                  <MenuItemForm
-                    key={JSON.stringify([
-                      item.id,
-                      item.name,
-                      item.description,
-                      item.price,
-                      item.image_url,
-                      item.category_id,
-                    ])}
-                    item={item}
-                    categories={categories}
-                    disabled={disabled}
-                    onSave={(changes, onSuccess) =>
-                      onUpdate(item.id, changes, () => {
-                        onSuccess()
-                        setEditingId(null)
-                      })
-                    }
-                    onCancel={() => setEditingId(null)}
-                  />
-                </>
-              ) : (
-                <div className="flex flex-wrap items-start justify-between gap-4">
-                  <div>
-                    <h3 className="font-semibold">{item.name}</h3>
-                    {item.description ? (
-                      <p className="mt-1 text-sm text-ink-muted">{item.description}</p>
-                    ) : null}
-                    <p className="mt-1 text-sm">
-                      ₹{item.price} · {item.is_available ? 'Available' : 'Unavailable'}
-                    </p>
-                    <p className="text-sm text-ink-muted">
-                      Category: {categories.find((category) => category.id === item.category_id)?.name ?? 'Uncategorized'}
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      variant="ghost"
+          {items.map((item) => {
+            const categoryName =
+              categories.find((category) => category.id === item.category_id)?.name ??
+              'Uncategorized'
+            return (
+              <li
+                className={`py-5 transition ${
+                  item.is_available ? '' : 'rounded-xl bg-paper/70 px-3 opacity-65'
+                }`}
+                key={item.id}
+              >
+                {editingId === item.id && canManage ? (
+                  <>
+                    <h3 className="mb-3 font-semibold">Edit {item.name}</h3>
+                    <MenuItemForm
+                      key={JSON.stringify([
+                        item.id,
+                        item.name,
+                        item.description,
+                        item.price,
+                        item.image_url,
+                        item.category_id,
+                      ])}
+                      item={item}
+                      categories={categories}
                       disabled={disabled}
-                      onClick={() => onAvailability(item.id, !item.is_available)}
-                    >
-                      Mark {item.is_available ? 'unavailable' : 'available'}
-                    </Button>
-                    {canManage ? (
-                      <>
-                        <Button
-                          variant="ghost"
-                          disabled={disabled}
-                          onClick={() => setEditingId(item.id)}
-                        >
-                          Edit
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          disabled={disabled}
-                          onClick={() => {
-                            if (window.confirm(`Delete ${item.name}? Historical order details will be preserved.`)) {
-                              onDelete(item.id)
-                            }
-                          }}
-                        >
-                          Delete
-                        </Button>
-                      </>
-                    ) : null}
+                      onSave={(changes, onSuccess) =>
+                        onUpdate(item.id, changes, () => {
+                          onSuccess()
+                          setEditingId(null)
+                        })
+                      }
+                      onCancel={() => setEditingId(null)}
+                    />
+                  </>
+                ) : (
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div className="flex min-w-0 flex-1 items-start gap-4">
+                      <ItemThumbnail
+                        imageUrl={item.image_url}
+                        categoryName={categoryName}
+                        itemName={item.name}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-semibold">{item.name}</h3>
+                          {item.is_available ? (
+                            <span className="rounded-full border border-sage/30 bg-sage/10 px-2.5 py-0.5 text-xs font-semibold text-sage">
+                              In Stock
+                            </span>
+                          ) : (
+                            <span className="rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-xs font-semibold text-red-700">
+                              Out of Stock
+                            </span>
+                          )}
+                        </div>
+                        {item.description ? (
+                          <p className="mt-1 text-sm text-ink-muted">{item.description}</p>
+                        ) : null}
+                        <p className="mt-1 text-sm font-medium">₹{item.price}</p>
+                        <p className="text-sm text-ink-muted">Category: {categoryName}</p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant={item.is_available ? 'secondary' : 'primary'}
+                        disabled={disabled}
+                        onClick={() => onAvailability(item.id, !item.is_available)}
+                      >
+                        {item.is_available ? 'Mark Out of Stock' : 'Mark Available'}
+                      </Button>
+                      {canManage ? (
+                        <>
+                          <Button
+                            variant="ghost"
+                            disabled={disabled}
+                            onClick={() => setEditingId(item.id)}
+                          >
+                            Edit
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            disabled={disabled}
+                            onClick={() => {
+                              if (
+                                window.confirm(
+                                  `Delete ${item.name}? Historical order details will be preserved.`,
+                                )
+                              ) {
+                                onDelete(item.id)
+                              }
+                            }}
+                          >
+                            Delete
+                          </Button>
+                        </>
+                      ) : null}
+                    </div>
                   </div>
-                </div>
-              )}
-            </li>
-          ))}
+                )}
+              </li>
+            )
+          })}
         </ul>
       )}
     </section>

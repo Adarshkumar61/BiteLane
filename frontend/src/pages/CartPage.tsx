@@ -161,7 +161,8 @@ export function CartPage() {
     menuItem: menuItemById.get(item.menuItemId),
   }))
   const hasUnavailableItems =
-    menuQuery.isSuccess && cartItems.some((item) => !item.menuItem)
+    menuQuery.isSuccess &&
+    cartItems.some((item) => !item.menuItem || item.menuItem.is_available === false)
   const estimatedSubtotal = cartItems.reduce(
     (subtotal, item) =>
       item.menuItem

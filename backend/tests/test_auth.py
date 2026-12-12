@@ -19,8 +19,11 @@ from fastapi import APIRouter, Depends, FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
+
+from app.db.session import _build_connect_args
+from app.main import create_app
 
 from app.api.admin_restaurant_applications import (
     router as admin_restaurant_applications_router,
@@ -46,7 +49,7 @@ from app.auth.dependencies import (
     get_restaurant_member,
     get_restaurant_owner_or_manager,
 )
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, get_settings, validate_auth_and_database_settings
 from app.db.base import Base
 from app.models import (
     CommissionLedger,
@@ -1526,6 +1529,7 @@ def test_public_restaurant_listing_is_anonymous_approved_only_and_allowlisted(
     assert set(results[0]) == {
         "name",
         "slug",
+        "vendor_type",
         "description",
         "address",
         "logo_url",
@@ -1666,6 +1670,7 @@ def test_public_detail_returns_visible_menu_without_private_fields(
     assert set(result["restaurant"]) == {
         "name",
         "slug",
+        "vendor_type",
         "description",
         "address",
         "logo_url",
@@ -1686,6 +1691,7 @@ def test_public_detail_returns_visible_menu_without_private_fields(
                     "description": "Chilled coffee",
                     "price": "80.00",
                     "image_url": None,
+                    "is_available": True,
                 }
             ],
         }
@@ -7829,3 +7835,210 @@ def test_restaurant_access_flag_and_backend_enforcement_across_statuses(
         ).status_code
         == 404
     )
+
+
+def test_missing_profile_recovery_provisions_only_verified_auth_users_with_customer_role(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    # A valid JWT whose user does not exist in auth.users must remain rejected with 403.
+    missing_auth_user_id = uuid4()
+    unprovisioned_res = client.get(
+        "/auth/me",
+        headers=bearer(token_factory(missing_auth_user_id)),
+    )
+    assert unprovisioned_res.status_code == 403
+    assert unprovisioned_res.json()["detail"] == "User profile is not provisioned"
+
+    # An auth.users row missing a public.profiles row recovers idempotently as 'customer',
+    # never trusting role claims from user_metadata.
+    auth_only_user_id = uuid4()
+    db_session.execute(
+        Base.metadata.tables["auth.users"].insert().values(id=auth_only_user_id)
+    )
+    db_session.commit()
+
+    spoofed_token = token_factory(
+        auth_only_user_id,
+        additional_claims={"user_metadata": {"role": "admin"}},
+    )
+    recovered_res = client.get("/auth/me", headers=bearer(spoofed_token))
+    assert recovered_res.status_code == 200
+    body = recovered_res.json()
+    assert body["id"] == str(auth_only_user_id)
+    assert body["role"] == "customer"
+    assert body["profile_completed"] is False
+    assert body["has_restaurant_access"] is False
+
+    # Repeated /auth/me lookup reuses the recovered profile without creating duplicates.
+    repeat_res = client.get("/auth/me", headers=bearer(spoofed_token))
+    assert repeat_res.status_code == 200
+    assert len(db_session.scalars(select(Profile)).all()) == 1
+
+
+def test_disabled_profile_is_blocked_on_auth_me(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    profile = add_profile(db_session, user_id)
+    profile.disabled_at = datetime.now(timezone.utc)
+    db_session.commit()
+
+    response = client.get("/auth/me", headers=bearer(token_factory(user_id)))
+    assert response.status_code == 403
+    assert "disabled" in response.json()["detail"].lower()
+
+
+def test_jwks_connection_failure_returns_503(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    token_factory: Callable[..., str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    token = token_factory(uuid4())
+
+    class FailingJWKSClient:
+        def get_signing_key_from_jwt(self, _token: str):
+            raise jwt.PyJWKClientConnectionError("Network unreachable")
+
+    monkeypatch.setattr(
+        dependencies,
+        "get_settings",
+        lambda: Settings(supabase_url="https://your-project.supabase.co"),
+    )
+    monkeypatch.setattr(
+        dependencies,
+        "get_jwks_client",
+        lambda _url: FailingJWKSClient(),
+    )
+
+    with caplog.at_level("WARNING", logger="bitelane.auth"):
+        response = client.get("/auth/me", headers=bearer(token))
+    assert response.status_code == 503
+    assert "signing keys" in response.json()["detail"].lower()
+    assert any(
+        getattr(rec, "operation", None) == "jwks_fetch"
+        and getattr(rec, "jwks_host", None) == "your-project.supabase.co"
+        and getattr(rec, "error_type", None) == "PyJWKClientConnectionError"
+        for rec in caplog.records
+    )
+    assert token not in caplog.text
+
+
+def test_validate_auth_and_database_settings_flags_placeholders_and_mismatches() -> None:
+    placeholder_warnings = validate_auth_and_database_settings(
+        Settings(
+            app_env="development",
+            supabase_url="https://your-project.supabase.co",
+            database_url="postgresql+psycopg://postgres.abc:supersecretpw@aws-1-ap-south-1.pooler.supabase.com:5432/postgres",
+        )
+    )
+    assert any("your-project.supabase.co" in msg for msg in placeholder_warnings)
+    assert all("supersecretpw" not in msg for msg in placeholder_warnings)
+
+    mismatch_warnings = validate_auth_and_database_settings(
+        Settings(
+            app_env="development",
+            supabase_url="https://projone.supabase.co",
+            database_url="postgresql+psycopg://postgres.projtwo:supersecretpw@aws-1-ap-south-1.pooler.supabase.com:5432/postgres",
+        )
+    )
+    assert any("does not match" in msg for msg in mismatch_warnings)
+    assert all("supersecretpw" not in msg for msg in mismatch_warnings)
+
+    with pytest.raises(RuntimeError, match="your-project.supabase.co"):
+        validate_auth_and_database_settings(
+            Settings(
+                app_env="production",
+                supabase_url="https://your-project.supabase.co",
+            )
+        )
+
+    assert (
+        validate_auth_and_database_settings(
+            Settings(
+                app_env="production",
+                supabase_url="https://projone.supabase.co",
+                database_url="postgresql+psycopg://postgres.projone:supersecretpw@aws-1-ap-south-1.pooler.supabase.com:5432/postgres",
+            )
+        )
+        == []
+    )
+
+
+def test_cors_headers_preserved_on_database_and_unhandled_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    token_factory: Callable[..., str],
+) -> None:
+    monkeypatch.setattr(
+        "app.main.get_settings",
+        lambda: Settings(
+            app_env="development",
+            cors_origins="http://localhost:5173,http://127.0.0.1:5173",
+            supabase_url=SUPABASE_URL,
+        ),
+    )
+    app = create_app()
+    user_id = uuid4()
+    valid_token = token_factory(user_id)
+
+    # 1. OperationalError in get_db -> clean 503 with CORS headers and zero DB secrets leaked.
+    def broken_db():
+        raise OperationalError("SELECT 1", {}, Exception("FATAL password auth failed"))
+        yield  # pragma: no cover
+
+    app.dependency_overrides[get_db] = broken_db
+    with TestClient(app, raise_server_exceptions=False) as real_client:
+        res_503 = real_client.get(
+            "/auth/me",
+            headers={
+                **bearer(valid_token),
+                "Origin": "http://localhost:5173",
+            },
+        )
+        assert res_503.status_code == 503
+        assert res_503.headers.get("access-control-allow-origin") == "http://localhost:5173"
+        assert res_503.headers.get("access-control-allow-credentials") == "true"
+        assert "password" not in res_503.text.lower()
+        assert "database" in res_503.json()["detail"].lower()
+
+        # Disallowed origin must never receive CORS allow-origin header.
+        blocked_origin_res = real_client.get(
+            "/auth/me",
+            headers={
+                **bearer(valid_token),
+                "Origin": "https://evil.example",
+            },
+        )
+        assert blocked_origin_res.status_code == 503
+        assert "access-control-allow-origin" not in blocked_origin_res.headers
+
+        # 2. Unhandled internal exception still receives CORS headers and hides internal details.
+        @app.get("/_test_internal_crash")
+        def _boom():
+            raise RuntimeError("secret_db_string_never_leak")
+
+        res_500 = real_client.get(
+            "/_test_internal_crash",
+            headers={"Origin": "http://localhost:5173"},
+        )
+        assert res_500.status_code == 500
+        assert res_500.headers.get("access-control-allow-origin") == "http://localhost:5173"
+        assert "secret_db_string_never_leak" not in res_500.text
+
+
+def test_connect_args_disables_prepared_statements_for_pooler() -> None:
+    pooler_args = _build_connect_args(
+        "postgresql+psycopg://postgres.ref:secret@aws-1-ap-south-1.pooler.supabase.com:6543/postgres"
+    )
+    assert pooler_args["connect_timeout"] == 10
+    assert pooler_args["prepare_threshold"] is None
+
+    direct_args = _build_connect_args(
+        "postgresql+psycopg://postgres:secret@localhost:5432/bitelane_test"
+    )
+    assert direct_args["connect_timeout"] == 10
+    assert "prepare_threshold" not in direct_args

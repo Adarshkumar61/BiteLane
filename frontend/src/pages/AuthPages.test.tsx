@@ -5,7 +5,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Session } from '@supabase/supabase-js'
 import { AuthContext, type AuthContextValue } from '@/auth/AuthContext'
-import { fetchCurrentProfile, updateCurrentProfile } from '@/lib/api'
+import { ApiError, fetchCurrentProfile, updateCurrentProfile } from '@/lib/api'
 import { sanitizeAuthReturnPath } from '@/lib/auth-redirect'
 import { AuthCallbackPage } from '@/pages/AuthCallbackPage'
 import { CompleteProfilePage } from '@/pages/CompleteProfilePage'
@@ -322,5 +322,92 @@ describe('Google-only authentication pages, callback, and profile completion', (
     expect(sanitizeAuthReturnPath('/\\evil.example')).toBe('/app')
     expect(sanitizeAuthReturnPath('/login')).toBe('/app')
     expect(sanitizeAuthReturnPath('/orders/ord-1?view=1')).toBe('/orders/ord-1?view=1')
+  })
+
+  it('recovers from temporary callback error on Retry and redirects to /login on Sign out', async () => {
+    const user = userEvent.setup()
+    const signOutMock = vi.fn().mockResolvedValue(undefined)
+    sessionStorage.setItem('bitelane:oauth-return-path', '/orders')
+
+    vi.mocked(fetchCurrentProfile)
+      .mockRejectedValueOnce(new ApiError(503, 'Database temporarily unavailable.'))
+      .mockResolvedValueOnce(completeProfile)
+
+    const { unmount } = render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider
+          value={createAuthValue({ session: googleSession, signOut: signOutMock })}
+        >
+          <MemoryRouter initialEntries={['/auth/callback']}>
+            <Routes>
+              <Route path="/auth/callback" element={<AuthCallbackPage />} />
+              <Route path="/orders" element={<p>Orders destination</p>} />
+              <Route path="/login" element={<p>Google login route</p>} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('Could not finish signing in')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent(/database temporarily unavailable/i)
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Orders destination')).toBeInTheDocument()
+    unmount()
+
+    vi.mocked(fetchCurrentProfile).mockRejectedValueOnce(new Error('Failed to fetch'))
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider
+          value={createAuthValue({ session: googleSession, signOut: signOutMock })}
+        >
+          <MemoryRouter initialEntries={['/auth/callback']}>
+            <Routes>
+              <Route path="/auth/callback" element={<AuthCallbackPage />} />
+              <Route path="/login" element={<p>Google login route</p>} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    await screen.findByText('Could not finish signing in')
+    await user.click(screen.getByRole('button', { name: 'Sign out' }))
+    await waitFor(() => {
+      expect(signOutMock).toHaveBeenCalled()
+    })
+    expect(await screen.findByText('Google login route')).toBeInTheDocument()
+  })
+
+  it('keeps /login usable and keeps Sign in visible in header when an active session cannot verify /auth/me', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchCurrentProfile)
+      .mockRejectedValueOnce(new ApiError(503, 'Service temporarily unavailable.'))
+      .mockResolvedValueOnce(completeProfile)
+
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider value={createAuthValue({ session: googleSession })}>
+          <MemoryRouter initialEntries={['/login']}>
+            <Routes>
+              <Route path="/login" element={<LoginPage />} />
+              <Route path="/app" element={<p>Account recovery ready</p>} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(
+      await screen.findByText(
+        /You are signed in with Google, but BiteLane could not verify your profile yet\./i,
+      ),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Continue with Google' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Sign in' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Account' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Retry verification' }))
+    expect(await screen.findByText('Account recovery ready')).toBeInTheDocument()
   })
 })

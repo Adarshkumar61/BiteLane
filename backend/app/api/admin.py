@@ -53,6 +53,7 @@ class AdminRestaurantSummary(BaseModel):
     id: UUID
     name: str
     slug: str
+    vendor_type: str = "restaurant"
     description: Optional[str]
     address: Optional[str]
     phone: Optional[str]
@@ -364,6 +365,7 @@ def list_admin_restaurants(
             id=restaurant.id,
             name=restaurant.name,
             slug=restaurant.slug,
+            vendor_type=restaurant.vendor_type,
             description=restaurant.description,
             address=restaurant.address,
             phone=restaurant.phone,

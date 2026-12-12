@@ -32,6 +32,7 @@ from app.models.business import (
     RestaurantMember,
     RestaurantMemberRole,
     RestaurantStatus,
+    VendorType,
 )
 
 __all__ = [
@@ -66,4 +67,5 @@ __all__ = [
     "RestaurantMember",
     "RestaurantMemberRole",
     "RestaurantStatus",
+    "VendorType",
 ]

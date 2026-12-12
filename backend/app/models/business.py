@@ -53,6 +53,12 @@ class RestaurantStatus(str, Enum):
     SUSPENDED = "suspended"
 
 
+class VendorType(str, Enum):
+    SHOP = "shop"
+    RESTAURANT = "restaurant"
+    STREET_FOOD = "street_food"
+
+
 class RestaurantMemberRole(str, Enum):
     OWNER = "owner"
     MANAGER = "manager"
@@ -187,7 +193,12 @@ class Restaurant(TimestampMixin, Base):
             "status IN ('pending', 'approved', 'rejected', 'suspended')",
             name="ck_restaurants_status",
         ),
+        CheckConstraint(
+            "vendor_type IN ('shop', 'restaurant', 'street_food')",
+            name="ck_restaurants_vendor_type",
+        ),
         Index("ix_restaurants_status", "status"),
+        Index("ix_restaurants_vendor_type", "vendor_type"),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -202,6 +213,12 @@ class Restaurant(TimestampMixin, Base):
         nullable=False,
         default=RestaurantStatus.PENDING.value,
         server_default=RestaurantStatus.PENDING.value,
+    )
+    vendor_type: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=VendorType.RESTAURANT.value,
+        server_default=VendorType.RESTAURANT.value,
     )
 
     memberships: Mapped[list[RestaurantMember]] = relationship(

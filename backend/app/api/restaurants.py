@@ -31,6 +31,7 @@ router = APIRouter(prefix="/restaurants", tags=["restaurants"])
 class RestaurantMembershipResponse(BaseModel):
     id: UUID
     name: str
+    vendor_type: str = "restaurant"
     status: str
     role: str
 
@@ -39,6 +40,7 @@ class RestaurantDashboardSummary(BaseModel):
     id: UUID
     name: str
     slug: str
+    vendor_type: str = "restaurant"
     status: str
     role: str
     pending_acceptance_count: int = 0
@@ -56,6 +58,7 @@ class RestaurantProfileResponse(BaseModel):
     id: UUID
     name: str
     slug: str
+    vendor_type: str
     description: Optional[str]
     address: Optional[str]
     phone: Optional[str]
@@ -91,6 +94,7 @@ def list_my_restaurants(
         RestaurantMembershipResponse(
             id=restaurant.id,
             name=restaurant.name,
+            vendor_type=restaurant.vendor_type,
             status=restaurant.status,
             role=role,
         )
@@ -158,6 +162,7 @@ def list_my_restaurant_summaries(
                 id=restaurant.id,
                 name=restaurant.name,
                 slug=restaurant.slug,
+                vendor_type=restaurant.vendor_type,
                 status=restaurant.status,
                 role=role,
                 pending_acceptance_count=order_counts.get(

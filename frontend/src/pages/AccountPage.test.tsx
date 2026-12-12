@@ -9,6 +9,7 @@ import { AccountPage } from '@/pages/AccountPage'
 import {
   fetchCurrentProfile,
   fetchMyRestaurantApplications,
+  fetchMyRestaurants,
   fetchPushStatus,
   updateCurrentProfile,
 } from '@/lib/api'
@@ -20,6 +21,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     ...actual,
     fetchCurrentProfile: vi.fn(),
     fetchMyRestaurantApplications: vi.fn(),
+    fetchMyRestaurants: vi.fn(),
     fetchPushStatus: vi.fn(),
     updateCurrentProfile: vi.fn(),
   }
@@ -80,6 +82,7 @@ function renderAccountPage(session: Session, overrides?: Partial<AuthContextValu
 describe('AccountPage profile and contact management', () => {
   beforeEach(() => {
     vi.mocked(fetchMyRestaurantApplications).mockResolvedValue([])
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([])
     vi.mocked(fetchPushStatus).mockResolvedValue({
       push_configured: false,
       vapid_public_key: null,
@@ -138,5 +141,35 @@ describe('AccountPage profile and contact management', () => {
     expect(screen.getByText('+919123456789')).toBeInTheDocument()
     expect(screen.getByText(/Unverified contact number/i)).toBeInTheDocument()
     expect(screen.getByText(/Outside Campus · Opposite East Gate/)).toBeInTheDocument()
+  })
+
+  it('hides Open Vendor Dashboard for plain customers and exposes subtle partner onboarding link at bottom', async () => {
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce(completeUnverifiedPhoneProfile)
+    vi.mocked(fetchMyRestaurants).mockResolvedValueOnce([])
+
+    renderAccountPage(googleSession)
+
+    expect(await screen.findByText('Signed in as asha@example.com.')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Open Vendor Dashboard' })).not.toBeInTheDocument()
+    const partnerLink = screen.getByRole('link', { name: /Partner with us/i })
+    expect(partnerLink).toHaveAttribute('href', '/partner/apply')
+  })
+
+  it('shows Open Vendor Dashboard when user has an active or pending vendor membership', async () => {
+    vi.mocked(fetchCurrentProfile).mockResolvedValueOnce(completeUnverifiedPhoneProfile)
+    vi.mocked(fetchMyRestaurants).mockResolvedValueOnce([
+      {
+        id: 'shop-1',
+        name: 'Hostel Night Tuck Shop',
+        vendor_type: 'shop',
+        status: 'pending',
+        role: 'owner',
+      },
+    ])
+
+    renderAccountPage(googleSession)
+
+    const vendorLink = await screen.findByRole('link', { name: 'Open Vendor Dashboard' })
+    expect(vendorLink).toHaveAttribute('href', '/restaurants')
   })
 })

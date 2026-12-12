@@ -126,6 +126,14 @@ export function AppRouter() {
           }
         />
         <Route
+          path="/partner/apply"
+          element={
+            <ProtectedRoute allowedRole="customer" requireCompleteProfile>
+              <RestaurantApplicationPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
           path="/restaurants/apply"
           element={
             <ProtectedRoute allowedRole="customer" requireCompleteProfile>

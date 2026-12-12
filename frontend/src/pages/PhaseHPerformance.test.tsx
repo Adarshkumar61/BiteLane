@@ -375,18 +375,18 @@ describe('Phase H performance, caching, offline UX, and optimistic mutations', (
       </QueryClientProvider>,
     )
 
-    const toggleButton = await screen.findByRole('button', { name: 'Mark unavailable' })
+    const toggleButton = await screen.findByRole('button', { name: 'Mark Out of Stock' })
     await user.click(toggleButton)
 
-    // Optimistic state switches to Unavailable / Mark available immediately.
-    expect(await screen.findByRole('button', { name: 'Mark available' })).toBeInTheDocument()
+    // Optimistic state switches to Out of Stock / Mark Available immediately.
+    expect(await screen.findByRole('button', { name: 'Mark Available' })).toBeInTheDocument()
 
     await act(async () => {
       rejectAvailability(new Error('Database write failed'))
     })
 
-    // Failure rolls back cleanly to Mark unavailable and surfaces error alert.
-    expect(await screen.findByRole('button', { name: 'Mark unavailable' })).toBeInTheDocument()
+    // Failure rolls back cleanly to Mark Out of Stock and surfaces error alert.
+    expect(await screen.findByRole('button', { name: 'Mark Out of Stock' })).toBeInTheDocument()
     expect(screen.getByRole('alert')).toHaveTextContent('Database write failed')
   })
 

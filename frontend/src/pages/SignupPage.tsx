@@ -1,22 +1,12 @@
-import { useEffect } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
-import { useAuth } from '@/auth/AuthContext'
+import { useLocation } from 'react-router-dom'
 import { GoogleSignInCard } from '@/components/auth/GoogleSignInCard'
 import { AppShell } from '@/components/layout/AppShell'
 import { Container } from '@/components/ui/Container'
 import { getReturnPathFromLocationState } from '@/lib/auth-redirect'
 
 export function SignupPage() {
-  const { session, loading } = useAuth()
   const location = useLocation()
-  const navigate = useNavigate()
   const returnTo = getReturnPathFromLocationState(location.state, '/app')
-
-  useEffect(() => {
-    if (!loading && session) {
-      navigate(returnTo, { replace: true })
-    }
-  }, [loading, navigate, returnTo, session])
 
   return (
     <AppShell>

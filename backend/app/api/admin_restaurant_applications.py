@@ -11,6 +11,7 @@ from app.auth.dependencies import get_admin_profile
 from app.db.session import get_db
 from app.models import Profile, Restaurant, RestaurantStatus
 from app.services.admin_audit import record_admin_audit_event
+from app.services.vendor_catalog import seed_vendor_catalog
 
 router = APIRouter(prefix="/admin/restaurant-applications", tags=["admin"])
 
@@ -76,11 +77,26 @@ def _decide_pending_application(
                 detail="Restaurant application not found.",
             )
         db.refresh(restaurant)
+        seeded_categories = 0
+        seeded_items = 0
+        if new_status == RestaurantStatus.APPROVED:
+            seeded_categories, seeded_items = seed_vendor_catalog(
+                db,
+                restaurant.id,
+                restaurant.vendor_type,
+            )
         action_type = (
             "restaurant_application.approve"
             if new_status == RestaurantStatus.APPROVED
             else "restaurant_application.reject"
         )
+        audit_details: dict[str, object] = {
+            "restaurant_slug": restaurant.slug,
+            "vendor_type": restaurant.vendor_type,
+        }
+        if new_status == RestaurantStatus.APPROVED:
+            audit_details["seeded_categories"] = seeded_categories
+            audit_details["seeded_items"] = seeded_items
         record_admin_audit_event(
             db,
             actor_id=actor_id,
@@ -90,7 +106,7 @@ def _decide_pending_application(
             target_label=restaurant.name,
             previous_state=RestaurantStatus.PENDING.value,
             new_state=new_status.value,
-            details={"restaurant_slug": restaurant.slug},
+            details=audit_details,
         )
         response_payload = RestaurantApplicationResponse.model_validate(restaurant)
         db.commit()

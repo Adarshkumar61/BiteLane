@@ -5,10 +5,15 @@ from typing import AsyncIterator
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.router import api_router
-from app.core.config import get_settings, validate_notification_settings
+from app.core.config import (
+    get_settings,
+    validate_auth_and_database_settings,
+    validate_notification_settings,
+)
 from app.core.logging import configure_logging
 
 logger = logging.getLogger("bitelane")
@@ -91,6 +96,24 @@ class SecurityAndRequestLimitMiddleware:
                 await response(scope, receive, send_with_security_headers)
                 return
             raise
+        except Exception as error:
+            logger.error(
+                "Unhandled error while processing HTTP request",
+                extra={
+                    "operation": "http_request",
+                    "method": scope.get("method"),
+                    "path": scope.get("path"),
+                    "error_type": type(error).__name__,
+                },
+            )
+            if not response_started:
+                response = JSONResponse(
+                    status_code=500,
+                    content={"detail": "Internal server error."},
+                )
+                await response(scope, receive, send_with_security_headers)
+                return
+            raise
 
 
 @asynccontextmanager
@@ -103,6 +126,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     )
     if not settings.database_url:
         logger.info("DATABASE_URL is unset; skipping database engine creation")
+    for warning in validate_auth_and_database_settings(settings):
+        logger.warning(warning)
     for warning in validate_notification_settings(settings):
         logger.warning(warning)
     yield
@@ -118,6 +143,31 @@ def create_app() -> FastAPI:
         docs_url="/docs" if not settings.is_production else None,
         redoc_url=None,
     )
+    @application.exception_handler(SQLAlchemyError)
+    async def sqlalchemy_exception_handler(request, exc: SQLAlchemyError) -> JSONResponse:
+        driver_error = getattr(exc, "orig", None)
+        logger.error(
+            "Database error while handling HTTP request",
+            extra={
+                "operation": "database_query",
+                "method": request.method,
+                "path": request.url.path,
+                "error_type": type(exc).__name__,
+                "driver_error_type": type(driver_error).__name__ if driver_error else None,
+            },
+        )
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "Service temporarily unavailable. Could not reach the database."
+            },
+        )
+
+    # Register inner middleware first so CORSMiddleware wraps all responses and errors.
+    application.add_middleware(
+        SecurityAndRequestLimitMiddleware,
+        max_body_bytes=settings.max_request_body_bytes,
+    )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
@@ -130,10 +180,6 @@ def create_app() -> FastAPI:
             "X-Razorpay-Signature",
             "x-razorpay-event-id",
         ],
-    )
-    application.add_middleware(
-        SecurityAndRequestLimitMiddleware,
-        max_body_bytes=settings.max_request_body_bytes,
     )
     application.include_router(api_router)
     return application

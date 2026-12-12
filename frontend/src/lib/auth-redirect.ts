@@ -1,5 +1,36 @@
+import type { Profile } from '@/types'
+
 const OAUTH_RETURN_PATH_KEY = 'bitelane:oauth-return-path'
 const BLOCKED_AUTH_PATHS = new Set(['/login', '/signup', '/auth/callback', '/complete-profile'])
+
+export function resolveAuthenticatedDestination(
+  profile: Profile,
+  returnPath = '/app',
+): { path: string; preserveReturnPath: boolean } {
+  const safeReturn = sanitizeAuthReturnPath(returnPath, '/app')
+  if (profile.role === 'admin') {
+    return {
+      path: safeReturn === '/app' ? '/admin' : safeReturn,
+      preserveReturnPath: false,
+    }
+  }
+  if (profile.has_restaurant_access) {
+    return {
+      path: safeReturn === '/app' ? '/restaurants' : safeReturn,
+      preserveReturnPath: false,
+    }
+  }
+  if (profile.role === 'customer' && !profile.profile_completed) {
+    return {
+      path: '/complete-profile',
+      preserveReturnPath: true,
+    }
+  }
+  return {
+    path: safeReturn,
+    preserveReturnPath: false,
+  }
+}
 
 export function sanitizeAuthReturnPath(
   rawPath: unknown,

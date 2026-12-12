@@ -6,12 +6,14 @@ import socket
 from decimal import Decimal
 from functools import lru_cache
 from typing import List, Optional
+from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from py_vapid import Vapid02
+from sqlalchemy.engine.url import make_url
 
 
 PLATFORM_COMMISSION_RATE = Decimal("0.05")
@@ -346,6 +348,88 @@ def validate_notification_settings(settings: Settings) -> list[str]:
         if settings.is_production:
             raise RuntimeError(msg)
         warnings.append(msg)
+
+    return warnings
+
+
+def validate_auth_and_database_settings(settings: Settings) -> list[str]:
+    """Validate SUPABASE_URL and DATABASE_URL formatting without exposing secrets.
+
+    Raises RuntimeError on invalid/placeholder settings in production so
+    misconfigured deployments fail closed at startup; returns actionable warning
+    messages in non-production environments.
+    """
+    warnings: list[str] = []
+
+    raw_supa = (settings.supabase_url or "").strip()
+    supa_ref: Optional[str] = None
+    if not raw_supa:
+        msg = "SUPABASE_URL is unset; authenticated endpoints will return 503."
+        if settings.is_production:
+            raise RuntimeError(msg)
+        warnings.append(msg)
+    elif "=" in raw_supa or any(ch.isspace() for ch in raw_supa):
+        msg = "SUPABASE_URL appears malformed (contains '=' or whitespace); JWT JWKS verification will fail."
+        if settings.is_production:
+            raise RuntimeError(msg)
+        warnings.append(msg)
+    else:
+        parsed = urlparse(raw_supa)
+        host = (parsed.hostname or "").lower()
+        allowed_schemes = {"https"} if settings.is_production else {"https", "http"}
+        if parsed.scheme.lower() not in allowed_schemes or not host:
+            msg = "SUPABASE_URL must be a valid Supabase project URL."
+            if settings.is_production:
+                raise RuntimeError(msg)
+            warnings.append(msg)
+        elif host == "your-project.supabase.co" or "your-project" in host:
+            msg = (
+                "SUPABASE_URL still uses placeholder hostname 'your-project.supabase.co'; "
+                "set SUPABASE_URL in backend/.env to your real project URL."
+            )
+            if settings.is_production:
+                raise RuntimeError(msg)
+            warnings.append(msg)
+        elif host.endswith(".supabase.co"):
+            supa_ref = host.split(".")[0]
+
+    raw_db = (settings.database_url or "").strip()
+    if raw_db:
+        if raw_db.startswith("DATABASE_URL="):
+            msg = "DATABASE_URL contains an embedded 'DATABASE_URL=' prefix."
+            if settings.is_production:
+                raise RuntimeError(msg)
+            warnings.append(msg)
+        else:
+            try:
+                parsed_db = make_url(raw_db)
+            except Exception:
+                msg = "DATABASE_URL could not be parsed as a valid SQLAlchemy URL."
+                if settings.is_production:
+                    raise RuntimeError(msg)
+                warnings.append(msg)
+            else:
+                db_host = (parsed_db.host or "").lower()
+                db_user = parsed_db.username or ""
+                if db_host.endswith(".pooler.supabase.com"):
+                    if "." not in db_user:
+                        msg = (
+                            "DATABASE_URL uses a Supabase pooler host without a project-qualified "
+                            "username (expected 'postgres.<project_ref>')."
+                        )
+                        if settings.is_production:
+                            raise RuntimeError(msg)
+                        warnings.append(msg)
+                    elif supa_ref:
+                        pooler_ref = db_user.split(".", 1)[1]
+                        if pooler_ref != supa_ref:
+                            msg = (
+                                "SUPABASE_URL project ref does not match DATABASE_URL "
+                                "pooler username project ref."
+                            )
+                            if settings.is_production:
+                                raise RuntimeError(msg)
+                            warnings.append(msg)
 
     return warnings
 

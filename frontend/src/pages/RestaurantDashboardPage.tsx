@@ -61,9 +61,9 @@ export function RestaurantDashboardPage() {
             </p>
             <Link
               className={buttonClassName('primary', 'mt-5')}
-              to="/restaurants/apply"
+              to="/partner/apply"
             >
-              Apply to register a restaurant
+              Partner with us
             </Link>
           </section>
         ) : (

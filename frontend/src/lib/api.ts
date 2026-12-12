@@ -76,6 +76,8 @@ function getErrorMessage(status: number): string {
       return 'Some submitted details are invalid. Please review the form.'
     case 429:
       return 'Too many attempts. Please wait a little before trying again.'
+    case 503:
+      return 'BiteLane is temporarily unavailable. Wait a moment and try again.'
     default:
       return 'The request could not be completed. Please try again.'
   }
@@ -95,6 +97,35 @@ async function readErrorMessage(response: Response): Promise<string> {
   return getErrorMessage(response.status)
 }
 
+let inFlightSessionRefresh: Promise<string | null> | null = null
+
+async function tryRefreshAccessToken(failedToken: string): Promise<string | null> {
+  if (!supabase || typeof supabase.auth.refreshSession !== 'function') {
+    return null
+  }
+  if (!inFlightSessionRefresh) {
+    inFlightSessionRefresh = (async () => {
+      try {
+        const latest = await supabase.auth.getSession()
+        const currentToken = latest.data.session?.access_token
+        if (currentToken && currentToken !== failedToken) {
+          return currentToken
+        }
+        const { data, error } = await supabase.auth.refreshSession()
+        if (error || !data.session?.access_token) {
+          return null
+        }
+        return data.session.access_token
+      } catch {
+        return null
+      } finally {
+        inFlightSessionRefresh = null
+      }
+    })()
+  }
+  return inFlightSessionRefresh
+}
+
 async function authenticatedRequest<T>(
   path: string,
   init: RequestInit = {},
@@ -111,16 +142,26 @@ async function authenticatedRequest<T>(
     throw new ApiError(401, getErrorMessage(401))
   }
 
-  const headers = new Headers(init.headers)
-  headers.set('Authorization', `Bearer ${data.session.access_token}`)
-  if (init.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json')
+  const executeFetch = (token: string) => {
+    const headers = new Headers(init.headers)
+    headers.set('Authorization', `Bearer ${token}`)
+    if (init.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json')
+    }
+    return fetch(`${env.apiBaseUrl.replace(/\/$/, '')}${path}`, {
+      cache: 'no-store',
+      ...init,
+      headers,
+    })
   }
 
-  const response = await fetch(
-    `${env.apiBaseUrl.replace(/\/$/, '')}${path}`,
-    { cache: 'no-store', ...init, headers },
-  )
+  let response = await executeFetch(data.session.access_token)
+  if (response.status === 401) {
+    const refreshedToken = await tryRefreshAccessToken(data.session.access_token)
+    if (refreshedToken) {
+      response = await executeFetch(refreshedToken)
+    }
+  }
   if (!response.ok) {
     throw new ApiError(response.status, await readErrorMessage(response))
   }
@@ -159,11 +200,15 @@ export function updateCurrentProfile(
 }
 
 export function fetchPublicRestaurants(options?: {
+  vendorType?: import('@/types').VendorType
   limit?: number
   offset?: number
   signal?: AbortSignal
 }): Promise<PublicRestaurant[]> {
   const params = new URLSearchParams()
+  if (options?.vendorType !== undefined) {
+    params.set('vendor_type', options.vendorType)
+  }
   if (options?.limit !== undefined) {
     params.set('limit', String(options.limit))
   }
@@ -179,10 +224,16 @@ export function fetchPublicRestaurants(options?: {
 
 export function fetchPublicRestaurant(
   slug: string,
-  options?: { signal?: AbortSignal; cache?: RequestCache },
+  options?: { signal?: AbortSignal; cache?: RequestCache; includeUnavailable?: boolean },
 ): Promise<PublicRestaurantMenu> {
+  const params = new URLSearchParams()
+  if (options?.includeUnavailable) {
+    params.set('include_unavailable', 'true')
+  }
+  const query = params.toString()
+  const basePath = `/public/restaurants/${encodeURIComponent(slug)}`
   return publicRequest<PublicRestaurantMenu>(
-    `/public/restaurants/${encodeURIComponent(slug)}`,
+    query ? `${basePath}?${query}` : basePath,
     {
       signal: options?.signal,
       ...(options?.cache ? { cache: options.cache } : {}),

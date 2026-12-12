@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.api.headers import set_public_cache_headers
 from app.db.session import get_db
-from app.models import MenuCategory, MenuItem, Restaurant, RestaurantStatus
+from app.models import MenuCategory, MenuItem, Restaurant, RestaurantStatus, VendorType
 
 router = APIRouter(prefix="/public/restaurants", tags=["public-restaurants"])
 
@@ -17,6 +17,7 @@ router = APIRouter(prefix="/public/restaurants", tags=["public-restaurants"])
 class PublicRestaurantSummary(BaseModel):
     name: str
     slug: str
+    vendor_type: str = "restaurant"
     description: Optional[str]
     address: Optional[str]
     logo_url: Optional[str]
@@ -28,6 +29,7 @@ class PublicMenuItem(BaseModel):
     description: Optional[str]
     price: Decimal
     image_url: Optional[str]
+    is_available: bool = True
 
 
 class PublicMenuCategory(BaseModel):
@@ -45,21 +47,24 @@ class PublicRestaurantDetail(BaseModel):
 @router.get("", response_model=list[PublicRestaurantSummary])
 def list_public_restaurants(
     response: Response,
+    vendor_type: Optional[VendorType] = Query(default=None),
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> list[PublicRestaurantSummary]:
     set_public_cache_headers(response, max_age_seconds=30, stale_while_revalidate_seconds=180)
+    statement = select(
+        Restaurant.name,
+        Restaurant.slug,
+        Restaurant.vendor_type,
+        Restaurant.description,
+        Restaurant.address,
+        Restaurant.logo_url,
+    ).where(Restaurant.status == RestaurantStatus.APPROVED.value)
+    if vendor_type is not None:
+        statement = statement.where(Restaurant.vendor_type == vendor_type.value)
     statement = (
-        select(
-            Restaurant.name,
-            Restaurant.slug,
-            Restaurant.description,
-            Restaurant.address,
-            Restaurant.logo_url,
-        )
-        .where(Restaurant.status == RestaurantStatus.APPROVED.value)
-        .order_by(
+        statement.order_by(
             func.lower(Restaurant.name),
             Restaurant.name,
             Restaurant.slug,
@@ -71,11 +76,12 @@ def list_public_restaurants(
         PublicRestaurantSummary(
             name=name,
             slug=slug,
+            vendor_type=row_vendor_type,
             description=description,
             address=address,
             logo_url=logo_url,
         )
-        for name, slug, description, address, logo_url in db.execute(statement)
+        for name, slug, row_vendor_type, description, address, logo_url in db.execute(statement)
     ]
 
 
@@ -83,6 +89,7 @@ def list_public_restaurants(
 def read_public_restaurant(
     slug: str,
     response: Response,
+    include_unavailable: bool = Query(default=False),
     db: Session = Depends(get_db),
 ) -> PublicRestaurantDetail:
     set_public_cache_headers(response, max_age_seconds=30, stale_while_revalidate_seconds=180)
@@ -112,14 +119,12 @@ def read_public_restaurant(
             )
         ).all()
     )
+    item_statement = select(MenuItem).where(MenuItem.restaurant_id == restaurant.id)
+    if not include_unavailable:
+        item_statement = item_statement.where(MenuItem.is_available.is_(True))
     items = list(
         db.scalars(
-            select(MenuItem)
-            .where(
-                MenuItem.restaurant_id == restaurant.id,
-                MenuItem.is_available.is_(True),
-            )
-            .order_by(MenuItem.name, MenuItem.id)
+            item_statement.order_by(MenuItem.is_available.desc(), MenuItem.name, MenuItem.id)
         ).all()
     )
 
@@ -134,6 +139,7 @@ def read_public_restaurant(
             description=item.description,
             price=item.price,
             image_url=item.image_url,
+            is_available=item.is_available,
         )
         if item.category_id is None:
             uncategorized_items.append(public_item)
@@ -152,6 +158,7 @@ def read_public_restaurant(
         restaurant=PublicRestaurantSummary(
             name=restaurant.name,
             slug=restaurant.slug,
+            vendor_type=restaurant.vendor_type,
             description=restaurant.description,
             address=restaurant.address,
             logo_url=restaurant.logo_url,

@@ -1,6 +1,7 @@
 export type UserRole = 'customer' | 'admin'
 export type RestaurantMemberRole = 'owner' | 'manager' | 'staff'
 export type RestaurantStatus = 'pending' | 'approved' | 'rejected' | 'suspended'
+export type VendorType = 'shop' | 'restaurant' | 'street_food'
 
 export type Profile = {
   id: string
@@ -29,6 +30,7 @@ export type RestaurantApplication = {
   id: string
   name: string
   slug: string
+  vendor_type?: VendorType
   description: string | null
   address: string | null
   phone: string | null
@@ -39,6 +41,7 @@ export type RestaurantApplication = {
 
 export type RestaurantApplicationInput = {
   name: string
+  vendor_type?: VendorType
   description: string | null
   address: string | null
   phone: string | null
@@ -47,6 +50,7 @@ export type RestaurantApplicationInput = {
 export type RestaurantMembership = {
   id: string
   name: string
+  vendor_type?: VendorType
   status: RestaurantStatus
   role: RestaurantMemberRole
 }
@@ -55,6 +59,7 @@ export type RestaurantDashboardSummary = {
   id: string
   name: string
   slug: string
+  vendor_type?: VendorType
   status: RestaurantStatus
   role: RestaurantMemberRole
   pending_acceptance_count: number
@@ -70,6 +75,7 @@ export type RestaurantProfile = {
   id: string
   name: string
   slug: string
+  vendor_type?: VendorType
   description: string | null
   address: string | null
   phone: string | null
@@ -129,6 +135,7 @@ export type RestaurantMenuItemUpdate = Partial<RestaurantMenuItemCreate>
 export type PublicRestaurant = {
   name: string
   slug: string
+  vendor_type?: VendorType
   description: string | null
   address: string | null
   logo_url: string | null
@@ -140,6 +147,7 @@ export type PublicMenuItem = {
   description: string | null
   price: string
   image_url: string | null
+  is_available?: boolean
 }
 
 export type PublicMenuCategory = {
@@ -380,6 +388,7 @@ export type AdminRestaurantSummary = {
   id: string
   name: string
   slug: string
+  vendor_type?: VendorType
   description: string | null
   address: string | null
   phone: string | null

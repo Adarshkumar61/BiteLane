@@ -6,11 +6,13 @@ import {
   PUBLIC_DISCOVERY_STALE_TIME_MS,
 } from '@/app/query-client'
 import { AppShell } from '@/components/layout/AppShell'
+import { ItemThumbnail } from '@/components/menu/ItemThumbnail'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { PublicMenuSkeleton } from '@/components/ui/Skeleton'
 import { fetchPublicRestaurant } from '@/lib/api'
 import { formatRupees } from '@/lib/money'
+import { getVendorTypeLabel } from '@/lib/vendor-types'
 import { useCartStore } from '@/stores/cart-store'
 import type { PublicMenuItem } from '@/types'
 
@@ -25,8 +27,9 @@ export function PublicRestaurantPage() {
     useState<PublicMenuItem | null>(null)
   const [cartMessage, setCartMessage] = useState<string | null>(null)
   const restaurantQuery = useQuery({
-    queryKey: ['public-restaurant', slug],
-    queryFn: ({ signal }) => fetchPublicRestaurant(slug, { signal }),
+    queryKey: ['public-restaurant', slug, 'full'],
+    queryFn: ({ signal }) =>
+      fetchPublicRestaurant(slug, { signal, includeUnavailable: true }),
     enabled: Boolean(slug),
     staleTime: PUBLIC_DISCOVERY_STALE_TIME_MS,
     gcTime: PUBLIC_DISCOVERY_GC_TIME_MS,
@@ -46,26 +49,30 @@ export function PublicRestaurantPage() {
     }
   }
 
-  function renderMenuItem(item: PublicMenuItem) {
+  function renderMenuItem(item: PublicMenuItem, categoryName?: string) {
+    const isOutOfStock = item.is_available === false
     return (
       <li
-        className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6"
+        className={`flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6 ${
+          isOutOfStock ? 'bg-paper/60 opacity-65' : ''
+        }`}
         key={item.id}
       >
         <div className="flex min-w-0 flex-1 items-start gap-4">
-          {item.image_url ? (
-            <img
-              src={item.image_url}
-              alt=""
-              width={64}
-              height={64}
-              loading="lazy"
-              decoding="async"
-              className="h-16 w-16 shrink-0 rounded-xl border border-line bg-paper object-cover"
-            />
-          ) : null}
+          <ItemThumbnail
+            imageUrl={item.image_url}
+            categoryName={categoryName}
+            itemName={item.name}
+          />
           <div className="min-w-0 flex-1">
-            <h4 className="font-semibold">{item.name}</h4>
+            <div className="flex flex-wrap items-center gap-2">
+              <h4 className="font-semibold">{item.name}</h4>
+              {isOutOfStock ? (
+                <span className="rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-[11px] font-semibold text-red-700">
+                  Out of Stock
+                </span>
+              ) : null}
+            </div>
             {item.description ? (
               <p className="mt-1 text-sm leading-relaxed text-ink-muted">
                 {item.description}
@@ -78,11 +85,12 @@ export function PublicRestaurantPage() {
             {formatRupees(item.price)}
           </span>
           <Button
-            variant="secondary"
+            variant={isOutOfStock ? 'ghost' : 'secondary'}
             className="px-4 py-2"
+            disabled={isOutOfStock}
             onClick={() => addMenuItem(item)}
           >
-            Add to cart
+            {isOutOfStock ? 'Out of Stock' : 'Add to cart'}
           </Button>
         </div>
       </li>
@@ -164,7 +172,7 @@ export function PublicRestaurantPage() {
               ) : null}
               <div className="min-w-0 flex-1">
                 <p className="text-xs font-semibold tracking-[0.18em] text-chili uppercase">
-                  Campus restaurant
+                  {getVendorTypeLabel(restaurantQuery.data.restaurant.vendor_type)}
                 </p>
                 <h1 className="mt-3 font-display text-3xl font-semibold tracking-tight sm:text-4xl">
                   {restaurantQuery.data.restaurant.name}
@@ -234,7 +242,7 @@ export function PublicRestaurantPage() {
                         </p>
                       ) : (
                         <ul className="mt-4 divide-y divide-line rounded-2xl border border-line bg-card">
-                          {category.items.map(renderMenuItem)}
+                          {category.items.map((item) => renderMenuItem(item, category.name))}
                         </ul>
                       )}
                     </section>
@@ -247,7 +255,7 @@ export function PublicRestaurantPage() {
                         Other available items
                       </h3>
                       <ul className="mt-4 divide-y divide-line rounded-2xl border border-line bg-card">
-                        {restaurantQuery.data.uncategorized_items.map(renderMenuItem)}
+                        {restaurantQuery.data.uncategorized_items.map((item) => renderMenuItem(item))}
                       </ul>
                     </section>
                   ) : null}
