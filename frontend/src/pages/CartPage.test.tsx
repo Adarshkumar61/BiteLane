@@ -382,6 +382,7 @@ describe('CartPage pickup location and checkout safety', () => {
         ownerId: 'customer-1',
         orderLocationType: 'campus',
         customerLocation: 'Library Courtyard',
+        specialInstructions: '',
         orderIdempotencyKey: 'existing-order-key',
         orderId: 'order-existing',
         orderNumber: 'BL-EXISTING',
@@ -513,5 +514,60 @@ describe('CartPage pickup location and checkout safety', () => {
     expect(
       screen.getByRole('button', { name: 'Continue to payment' }),
     ).toBeDisabled()
+  })
+
+  it('submits trimmed special instructions with Outside Campus checkout and preserves instructions across location lock', async () => {
+    const user = userEvent.setup()
+    const createdOrder: CustomerOrder = {
+      id: 'order-outside-1',
+      order_number: 'BL-OUT1',
+      restaurant: { name: 'Campus Cafe', slug: 'campus-cafe' },
+      subtotal: '80.00',
+      commission_amount: '4.00',
+      restaurant_amount: '76.00',
+      total_amount: '80.00',
+      order_status: 'pending_acceptance',
+      payment_status: 'pending',
+      order_location_type: 'outside',
+      customer_location: 'Near North Gate Bus Stand',
+      special_instructions: 'Extra tissue and less spicy',
+      created_at: '2026-12-05T10:00:00Z',
+      updated_at: '2026-12-05T10:00:00Z',
+      items: [],
+    }
+    vi.mocked(createOrder).mockResolvedValueOnce(createdOrder)
+    vi.mocked(startPaymentAttempt).mockRejectedValueOnce(
+      new Error('Payment attempt paused'),
+    )
+
+    renderCartPage(customerSession)
+    await screen.findByText('Veg Bowl')
+
+    await user.click(screen.getByRole('radio', { name: 'Outside Campus' }))
+    fireEvent.change(
+      screen.getByLabelText('Where outside campus should the restaurant meet you?'),
+      { target: { value: '  Near North Gate Bus Stand  ' } },
+    )
+    fireEvent.change(screen.getByLabelText('Special instructions (optional)'), {
+      target: { value: '  Extra tissue and less spicy  ' },
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Continue to payment' }))
+
+    await waitFor(() => {
+      expect(createOrder).toHaveBeenCalledWith(
+        {
+          restaurant_slug: 'campus-cafe',
+          items: [{ menu_item_id: 'item-1', quantity: 1 }],
+          order_location_type: 'outside',
+          customer_location: 'Near North Gate Bus Stand',
+          special_instructions: 'Extra tissue and less spicy',
+        },
+        'idem-key-1',
+      )
+    })
+    expect(
+      await screen.findByText('Special instructions: Extra tissue and less spicy'),
+    ).toBeInTheDocument()
   })
 })

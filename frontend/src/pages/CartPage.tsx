@@ -39,6 +39,7 @@ const CAMPUS_PICKUP_SUGGESTIONS = [
 ]
 
 const MAX_CUSTOMER_LOCATION_LENGTH = 500
+const MAX_SPECIAL_INSTRUCTIONS_LENGTH = 1000
 
 function createIdempotencyKey(): string {
   if (!globalThis.crypto?.randomUUID) {
@@ -283,11 +284,15 @@ export function CartPage() {
     checkout.orderLocationType ?? savedOrderQuery.data?.order_location_type ?? null
   const effectiveCustomerLocation =
     checkout.customerLocation || savedOrderQuery.data?.customer_location || ''
+  const effectiveSpecialInstructions =
+    checkout.specialInstructions ?? savedOrderQuery.data?.special_instructions ?? ''
   const trimmedLocation = effectiveCustomerLocation.trim()
+  const trimmedInstructions = effectiveSpecialInstructions.trim()
   const hasValidLocation = Boolean(
     (effectiveLocationType === 'campus' || effectiveLocationType === 'outside') &&
       trimmedLocation.length > 0 &&
-      trimmedLocation.length <= MAX_CUSTOMER_LOCATION_LENGTH,
+      trimmedLocation.length <= MAX_CUSTOMER_LOCATION_LENGTH &&
+      trimmedInstructions.length <= MAX_SPECIAL_INSTRUCTIONS_LENGTH,
   )
   const cartLocked = isCheckoutCartLocked(checkout, items.length)
   const locationLocked = cartLocked
@@ -318,6 +323,17 @@ export function CartPage() {
     })
   }
 
+  function updateSpecialInstructions(value: string): void {
+    if (locationLocked) {
+      return
+    }
+    setCheckoutError(null)
+    setCheckoutProgress({
+      ownerId: session?.user.id ?? checkout.ownerId,
+      specialInstructions: value,
+    })
+  }
+
   async function handleCheckout(): Promise<void> {
     if (
       checkoutStarting.current ||
@@ -340,13 +356,15 @@ export function CartPage() {
       return
     }
     const selectedLocationType = currentProgress.orderLocationType
-    const validatedLocation = currentProgress.customerLocation.trim()
+    const validatedLocation = (currentProgress.customerLocation ?? '').trim()
+    const validatedInstructions = (currentProgress.specialInstructions ?? '').trim()
     if (
       !currentProgress.orderId &&
       (
         (selectedLocationType !== 'campus' && selectedLocationType !== 'outside') ||
         !validatedLocation ||
-        validatedLocation.length > MAX_CUSTOMER_LOCATION_LENGTH
+        validatedLocation.length > MAX_CUSTOMER_LOCATION_LENGTH ||
+        validatedInstructions.length > MAX_SPECIAL_INSTRUCTIONS_LENGTH
       )
     ) {
       setCheckoutError(
@@ -383,6 +401,7 @@ export function CartPage() {
           ownerId: userId,
           orderLocationType: selectedLocationType,
           customerLocation: validatedLocation,
+          specialInstructions: validatedInstructions,
           orderIdempotencyKey: orderKey,
         })
         const order = await createOrder(
@@ -394,6 +413,9 @@ export function CartPage() {
             })),
             order_location_type: selectedLocationType,
             customer_location: validatedLocation,
+            ...(validatedInstructions
+              ? { special_instructions: validatedInstructions }
+              : {}),
           },
           orderKey,
         )
@@ -404,6 +426,7 @@ export function CartPage() {
           orderNumber,
           orderLocationType: order.order_location_type ?? selectedLocationType,
           customerLocation: order.customer_location ?? validatedLocation,
+          specialInstructions: order.special_instructions ?? validatedInstructions,
         })
       }
       if (!orderId) {
@@ -822,6 +845,11 @@ export function CartPage() {
                         <p className="mt-3 text-sm font-medium text-ink">
                           {effectiveCustomerLocation || 'Saved with this order'}
                         </p>
+                        {effectiveSpecialInstructions ? (
+                          <p className="mt-2 text-xs text-ink-muted">
+                            Special instructions: {effectiveSpecialInstructions}
+                          </p>
+                        ) : null}
                         <p className="mt-2 text-xs text-ink-muted">
                           {checkout.orderId
                             ? 'This location is already saved with your order and cannot be changed during payment.'
@@ -953,6 +981,24 @@ export function CartPage() {
                             Select Campus or Outside Campus to enter your pickup location.
                           </p>
                         )}
+                        <div>
+                          <label
+                            className="block text-sm font-medium text-ink"
+                            htmlFor="special-instructions"
+                          >
+                            Special instructions (optional)
+                          </label>
+                          <textarea
+                            id="special-instructions"
+                            rows={2}
+                            maxLength={MAX_SPECIAL_INSTRUCTIONS_LENGTH}
+                            disabled={checkoutBusy}
+                            placeholder="Any spice preference or pickup note for the kitchen"
+                            className="mt-2 w-full rounded-xl border border-line bg-card px-4 py-3 text-sm"
+                            value={effectiveSpecialInstructions}
+                            onChange={(event) => updateSpecialInstructions(event.target.value)}
+                          />
+                        </div>
                       </>
                     )}
                   </div>

@@ -19,6 +19,7 @@ export type CheckoutProgress = {
   ownerId: string | null
   orderLocationType: OrderLocationType | null
   customerLocation: string
+  specialInstructions: string
   orderIdempotencyKey: string | null
   orderId: string | null
   orderNumber: string | null
@@ -63,6 +64,7 @@ function emptyCheckoutProgress(): CheckoutProgress {
     ownerId: null,
     orderLocationType: null,
     customerLocation: '',
+    specialInstructions: '',
     orderIdempotencyKey: null,
     orderId: null,
     orderNumber: null,
@@ -203,7 +205,7 @@ export const useCartStore = create<CartStore>()(
     }),
     {
       name: 'bitelane-customer-cart',
-      version: 3,
+      version: 4,
       migrate: (persistedState) => {
         const previous = (persistedState ?? {}) as Partial<PersistedCart> & {
           checkout?: Partial<CheckoutProgress>
@@ -224,6 +226,10 @@ export const useCartStore = create<CartStore>()(
             customerLocation:
               typeof prevCheckout?.customerLocation === 'string'
                 ? prevCheckout.customerLocation
+                : '',
+            specialInstructions:
+              typeof prevCheckout?.specialInstructions === 'string'
+                ? prevCheckout.specialInstructions
                 : '',
           },
         }

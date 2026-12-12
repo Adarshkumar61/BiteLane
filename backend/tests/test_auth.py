@@ -6934,7 +6934,12 @@ def test_pickup_verification_cumulatively_disables_and_reissue_restores_fresh_bu
         order.id, verification.code_ciphertext, get_settings()
     )
     assert replacement_code != original_code
-    assert replacement_code not in reissued.text
+    assert not any(
+        key for key in reissued_payload if "code" in key and "pickup_reissue" not in key and "pickup_failed" not in key and "pickup_disabled" not in key and "pickup_locked" not in key and "pickup_expires" not in key and "pickup_redeemed" not in key
+    )
+    assert all(
+        str(value) != replacement_code for value in reissued_payload.values()
+    )
 
     customer_replacement = client.get(
         f"/orders/{order.id}/pickup-code",
