@@ -2,9 +2,9 @@
 
 Campus food marketplace. One web app, three roles — customer, restaurant, and admin — with FastAPI as the business-logic authority and PostgreSQL as the source of truth.
 
-Implemented through Phase I: Google OAuth customer authentication, restaurant onboarding and admin moderation, public discovery, one-kitchen cart and checkout, Razorpay payment verification and webhooks, four-digit pickup verification, automatic 5-minute timeout cancellation/refunds, private Realtime + Web Push updates, Phase H performance/caching hardening, and role-aware customer, restaurant, and admin workspaces.
+Implemented through Phase J: Google OAuth customer authentication, vendor-type onboarding (`shop`, `restaurant`, `street_food`) with idempotent catalog auto-seeding, admin moderation, public discovery, one-kitchen cart and checkout, Razorpay payment verification and webhooks, four-digit pickup verification, automatic 5-minute timeout cancellation/refunds, private Realtime + Web Push updates, Phase H performance/caching hardening, and role-aware customer, restaurant, and admin workspaces.
 
-> **Staging / external setup note:** Live Razorpay Route settlements/payouts are not yet configured (recorded commission/reversal ledgers only), and live Supabase migrations `0007`–`0013` + staging push/webhook delivery must be applied and verified before production traffic.
+> **Staging / external setup note:** Live Razorpay Route settlements/payouts are not yet configured (recorded commission/reversal ledgers only). Pending Supabase/PostgreSQL Alembic migrations through `0014_vendor_types` plus staging Razorpay Test Mode checkout, push, and webhook verification must be completed before production traffic.
 
 ## Quick start
 
@@ -43,6 +43,8 @@ Health check: `http://127.0.0.1:8000/health`
 - [Product requirements](docs/PRD.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Local development](docs/DEVELOPMENT.md)
+- [Changelog](CHANGELOG.md)
+- [Roadmap](ROADMAP.md)
 
 ## Stack
 

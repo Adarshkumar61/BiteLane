@@ -63,7 +63,7 @@ Required **Supabase Dashboard** setup before enabling live sign-in:
 - **Existing verified-email / password users**: If the account's existing email matches a verified email (`email_confirmed_at` set in Supabase) and Supabase's project identity linking handles verified Google emails, Google OAuth preserves the same `auth.users.id` UUID. Otherwise (for unverified email accounts or **phone-OTP accounts without a matching verified email**), do not create a conflicting profile — operators must verify user ownership out-of-band and attach the Google identity to the existing `auth.users.id` (via Supabase Auth Admin identity linking) before the user switches to Google sign-in, preserving all historical orders and restaurant/admin permissions.
 - All user-entered mobile numbers submitted via `/complete-profile` or `/app` (`PUT` / `PATCH /auth/me/profile`) are validated as Indian mobile numbers and stored unverified (`phone_verified=false`) without SMS OTP; historical `verified_phone`/`phone_verified_at` columns from `0007_verified_phone_auth` remain preserved in place.
 
-Migration `0012_google_oauth_profiles` extends `profiles` with nullable `default_location_type`, `default_location`, `profile_completed_at`, and `disabled_at` columns and updates `handle_new_user()` to read Google's `name` / `full_name` claim fallback safely. **Apply `alembic upgrade head` through `0012_google_oauth_profiles` before deploying backend application code referencing these new columns**, since SQLAlchemy profile reads project every column on `public.profiles`. Review and apply pending revisions (`0007`–`0012`) only through your separately approved Alembic rollout; none have been applied against live Supabase.
+Migration `0012_google_oauth_profiles` extends `profiles` with nullable `default_location_type`, `default_location`, `profile_completed_at`, and `disabled_at` columns and updates `handle_new_user()` to read Google's `name` / `full_name` claim fallback safely. Subsequent repository migrations add `0013_admin_audit_logs` (`admin_audit_logs`) and `0014_vendor_types` (`restaurants.vendor_type`). **Apply `alembic upgrade head` through the latest target revision before deploying backend application code referencing new columns**, since SQLAlchemy queries project every column on mapped models. Review and apply pending revisions only through your separately approved Alembic rollout; do not apply migrations automatically from local development tasks.
 
 ## Backend
 
@@ -104,7 +104,7 @@ npm run build
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0013_admin_audit_logs` (building on `0012_google_oauth_profiles`); live preflight observed connected Supabase at `0006_refund_lifecycle`. Do not assume live Supabase has applied pending migrations, and do not run migrations against Supabase during local feature implementation.
+Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0014_vendor_types` (building on `0013_admin_audit_logs`). Connected Supabase staging was previously observed at `0013_admin_audit_logs` (missing `0014_vendor_types`), while older un-upgraded environments may still sit at earlier revisions. Always inspect `alembic current` against the target database, do not assume remote databases have applied pending migrations, and do not run migrations against Supabase during local documentation or validation tasks.
 
 ### Pickup verification configuration (Phase E)
 
@@ -164,14 +164,12 @@ Customers track their own orders at `/orders` and `/orders/:orderId` and retriev
 
 The customer browsing endpoints do not require a Supabase session or an `Authorization` header:
 
-- `GET /public/restaurants` — approved restaurant cards only.
-- `GET /public/restaurants/{slug}` — approved restaurant details and its public menu.
+- `GET /public/restaurants` — approved vendor cards only (`shop`, `restaurant`, and `street_food`), with optional `?vendor_type=` filtering (`shop` | `restaurant` | `street_food`) and bounded `limit`/`offset` pagination.
+- `GET /public/restaurants/{slug}` — approved vendor details (`vendor_type`, metadata) and its public menu. By default (`include_unavailable=false`), detail responses return active categories and **exclude** unavailable (`is_available=false`) items. Passing `?include_unavailable=true` returns unavailable items alongside `is_available=false` so `/r/{slug}` can display `Out of Stock` badges and disabled `Add to cart` controls. Items in inactive categories are always omitted, and uncategorized items are returned separately.
 
-The API filters restaurant status in SQL. Detail responses include active categories and only available items. Items in inactive categories are omitted, and available uncategorized items are returned separately. Public responses intentionally omit phone numbers, IDs for restaurants/categories, membership data, moderation details, and internal timestamps. Menu prices remain decimal strings in the JSON representation.
+Public responses intentionally omit phone numbers, IDs for restaurants/categories, membership data, moderation details, and internal timestamps. Menu prices remain decimal strings in the JSON representation.
 
-The frontend homepage (`/`) loads the public restaurant list; `/r/{slug}` is a read-only menu page. These routes use anonymous public API functions. Protected restaurant-management endpoints continue to use the authenticated API helper and remain membership-, status-, and role-checked by FastAPI. No customer discovery or menu call is made directly to Supabase.
-
-Public browsing itself does not change the schema. See the Phase 3D-1 section below for cart and order behavior.
+The frontend homepage (`/`) loads the public vendor list with category tabs (`All kitchens`, `Campus Shops`, `Restaurants`, `Street Food`); `/r/{slug}` loads the read-only menu page with `?include_unavailable=true`. These routes use anonymous public API functions, while `/cart` fetches `GET /public/restaurants/{slug}` with `cache: 'no-store'` (default `include_unavailable=false`) so unavailable items are flagged before checkout. Protected vendor-management endpoints (`/partner/apply`, `/restaurants/apply`, `/restaurants/*`) continue to use the authenticated API helper and remain membership-, status-, and role-checked by FastAPI. Newly approved vendors run `seed_vendor_catalog` idempotently (with seeded categories `is_active=True` and pre-seeded items starting with `is_available=False` until activated by an authorized member). No customer discovery or menu call is made directly to Supabase.
 
 ## Customer cart and order foundation
 
@@ -234,7 +232,7 @@ The server rejects unknown fields such as `customer_id`, `restaurant_id`, `unit_
 }
 ```
 
-Order creation requires an approved restaurant, available items, and active categories where an item is categorized. The API locks and revalidates the restaurant and requested menu rows before it stores immutable item-name/price snapshots. It atomically writes the order, snapshots, and initial `pending_acceptance` status-history record. New orders use `payment_status=pending`; creation does not mean payment success or restaurant acceptance. The API response omits pickup verification data and idempotency internals. No unpaid-order endpoint is available to restaurant users.
+Order creation (`POST /orders`) requires an approved restaurant, `is_available=True` items, and `is_active=True` categories where an item is categorized. The API locks and revalidates the restaurant and requested menu rows in PostgreSQL before storing immutable item-name/price snapshots, rejecting any unavailable item or inactive category with **HTTP 409 Conflict**. It atomically writes the order, snapshots, and initial `pending_acceptance` status-history record. New orders use `payment_status=pending`; creation does not mean payment success or restaurant acceptance. The API response omits pickup verification data and idempotency internals. No unpaid-order endpoint is available to restaurant users.
 
 BiteLane charges a fixed 5% commission (`Decimal("0.05")`) on the food subtotal. It is not configurable through environment variables, runtime settings, or administrator controls. Amounts use Decimal and round to two places with `ROUND_HALF_UP`; restaurant share is subtotal minus commission, and customer total equals subtotal. No taxes or gateway fees are added. No commission ledger entry is created before verified payment.
 
@@ -355,9 +353,9 @@ An order expires ten minutes after its original creation time; retries do not re
 
 `POST /webhooks/razorpay` accepts Razorpay's signed raw-body webhook with `X-Razorpay-Signature` and `x-razorpay-event-id` headers. The backend verifies HMAC using `RAZORPAY_WEBHOOK_SECRET`; event IDs and SHA-256 payload hashes provide durable replay handling. Supported payment events are `payment.authorized`, `payment.failed`, and `payment.captured`. Authorization never marks an order paid. Captures are checked against the stored payment attempt and order; expired, competing, or mismatched captures are retained for reconciliation without fulfilment or commission. Identical event replays are acknowledged without reprocessing; conflicting bodies for a previously seen event ID are flagged for reconciliation. The endpoint does not store raw payloads or log provider response bodies.
 
-Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, Phase F adds `0010_phase_f_auto_cancel_refunds`, Phase G adds `0011_phase_g_notifications`, the Google OAuth redesign adds `0012_google_oauth_profiles`, and Phase I finalization adds `0013_admin_audit_logs`. Unapplied revisions (`0007`–`0013`, and any earlier pending revisions on a target DB) have not been executed against live Supabase, where read-only preflight observed head `0006_refund_lifecycle`.
+Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, Phase F adds `0010_phase_f_auto_cancel_refunds`, Phase G adds `0011_phase_g_notifications`, the Google OAuth redesign adds `0012_google_oauth_profiles`, Phase I finalization adds `0013_admin_audit_logs`, and vendor-type onboarding adds `0014_vendor_types`. Pending revisions on any target staging/production database must be verified with `alembic current` and executed only through controlled rollout.
 
-### Safe Staging & Production Migration Rollout Sequence (`0007` -> `0013`)
+### Safe Staging & Production Migration Rollout Sequence (`0007` -> `0014`)
 
 **Warning: Do NOT run `alembic upgrade head` against managed Supabase until the owner-created `realtime.messages` policies below have been applied and verified.** In managed Supabase, `realtime.messages` is owned by `supabase_realtime_admin`, while the Alembic migration role (`postgres`) is not a member of `supabase_realtime_admin` and cannot execute `CREATE POLICY` or `DROP POLICY` on `realtime.messages`.
 
@@ -425,14 +423,14 @@ ORDER BY policyname;
 
    Migration `0011` inspects `realtime.messages` before modifying any policies or creating tables: it rejects unexpected or write policies for **both** owner and non-owner roles without deleting unrelated policies, and requires a non-owner migrator (`postgres`) to pass strict semantic validation verifying target table, command, role (`authenticated`), Broadcast-only `extension`, topic binding, approved restaurant membership, and `(to_jsonb(p) ->> 'disabled_at') IS NULL`.
 
-4. **Run Alembic upgrade (`0007` -> `0013`) as the migration role (`postgres` / table owner of `public.*`)**:
+4. **Run Alembic upgrade (`0007` -> `0014`) as the migration role (`postgres` / table owner of `public.*`)**:
 
 ```powershell
 cd backend
 .\.venv\Scripts\python.exe -m alembic upgrade head
 ```
 
-   `0009_pickup_verification_security` automatically widens `public.alembic_version.version_num` to `VARCHAR(64)` on PostgreSQL so its 33-character revision ID fits cleanly alongside `0007`–`0013`. Deploy application code referencing `0012`/`0013` tables and columns only after `alembic current` reports `0013_admin_audit_logs (head)`.
+   `0009_pickup_verification_security` automatically widens `public.alembic_version.version_num` to `VARCHAR(64)` on PostgreSQL so its 33-character revision ID fits cleanly alongside `0007`–`0014`. Deploy application code referencing `0012`/`0013`/`0014` tables and columns only after `alembic current` reports `0014_vendor_types (head)`.
 
 No live migration was executed, no live Supabase Realtime settings were altered, and no live push/Razorpay request was sent during local Phase G implementation. Validate webhook delivery over HTTPS and configure Supabase Realtime / VAPID keys only after migrations have been reviewed and applied.
 
@@ -468,12 +466,38 @@ Production requirements & test boundaries:
 ## Phase I role-based workspaces and routes
 
 - **Role workspaces**:
-  - **Customer**: `/`, `/r/:slug`, `/cart`, `/orders`, `/orders/:orderId`, `/restaurants/apply`, `/app`
-  - **Restaurant operator**: `/restaurants` (`GET /restaurants/mine/summary`), `/restaurants/:restaurantId/orders` (Pending, Accepted, Preparing, Ready for pickup, Completed, Rejected, Cancelled filters + pickup verification), `/restaurants/:restaurantId` (profile, categories, menu items, `#availability` controls)
+  - **Customer**: `/`, `/r/:slug`, `/cart`, `/orders`, `/orders/:orderId`, `/partner/apply` (and `/restaurants/apply` alias), `/app`
+  - **Restaurant operator**: `/restaurants` (`GET /restaurants/mine/summary`), `/restaurants/:restaurantId/orders` (Pending, Accepted, Preparing, Ready for pickup, Completed, Rejected, Cancelled filters + pickup verification), `/restaurants/:restaurantId` (profile, categories, menu items, availability controls with `Mark Out of Stock` / `Mark Available`)
   - **Admin**: `/admin` (`GET /admin/overview`), `/admin/restaurant-applications` (with persisted audit records + `no-store` headers), `/admin/restaurants` (suspend/reactivate with audit trail), `/admin/orders` (searchable redacted orders/payments, server-computed `refund_eligibility`, separate manual refund trigger & pending refund retry), `/admin/refunds` (refund retry eligibility, reconciliation flags, `CommissionLedger` entries), `/admin/customers`, `/admin/audit` (filtered `AdminAuditLog`, `OrderStatusHistory`, `PickupVerificationEvent`, and `RazorpayWebhookEvent` with pagination & pre-`0013` coverage notice)
 - **Important caveats / pending external configuration**:
   - Live Razorpay Route settlements/payouts are not configured (`razorpay_route_configured: false`); commission summaries reflect recorded ledger entries only.
   - Persistent `admin_audit_logs` records begin at migration `0013_admin_audit_logs`; earlier pre-`0013` admin decisions were not captured separately and are not fabricated.
-  - Staging rollout requires running migrations `0007`–`0013` on the target PostgreSQL/Supabase instance and configuring live Razorpay/VAPID/Supabase credentials.
+  - Staging and production rollouts require running any pending Alembic revisions through `0014_vendor_types` on the target PostgreSQL/Supabase instance (`alembic current` must match `0014_vendor_types`) and verifying live Razorpay/VAPID/Supabase credentials.
 
-Restaurant application submission, owner status viewing, admin approval/rejection and workspace oversight, restaurant profile/menu/availability operations, anonymous approved-restaurant browsing with search, customer cart/order APIs, Test Mode payment verification, signed Razorpay webhook processing, Phase 3D-3A/E pickup verification, Phase F automatic 5-minute timeout cancellation with durable full-refund processing, Phase G Realtime private-channel broadcasts with Web Push & repeating restaurant alerts, Phase H caching/code splitting/mobile UX hardening, and Phase I role-aware Customer, Restaurant, and Admin workspaces are implemented. Supabase Auth remains the identity provider; FastAPI and PostgreSQL remain the business-logic and concurrency authority.
+## Local Development vs. Staging & Production Validation
+
+Do **not** treat local API/UI checks or mocked automated tests as staging or production verification:
+
+- **Local development validation (isolated / mocked)**: Exercises local Vite + FastAPI endpoints and automated `pytest` / `vitest` runs using isolated SQLite and mocked Razorpay HTTP transport (`httpx.MockTransport`) / mocked Checkout callbacks.
+- **Staging validation (pending full rollout)**: Exercises live Supabase Auth, PostgreSQL schema at `0014_vendor_types`, Supabase Realtime private Broadcast RLS, Web Push delivery, and Razorpay Test Mode webhooks against an identified staging Supabase project.
+- **Production validation (pending deployment)**: Live Vercel frontend, managed FastAPI backend, `app.worker`, live Razorpay keys/webhooks, and real production checkout remain unverified and must not be claimed complete prior to deployment verification.
+
+### Recorded Local Validation (`2026-12-17`)
+
+- `GET /health`: passed; environment reported `development`.
+- `GET /public/restaurants`: passed; one approved restaurant returned.
+- Vendor filters (`shop`, `restaurant`, `street_food`): passed.
+- Public menu default (`include_unavailable=false`) and `?include_unavailable=true`: passed.
+- Frontend screenshot verification: confirmed an available product shows **Add to cart** (`Add to Cart`) and an unavailable product displays **Out of Stock**.
+- Backend E2E command:
+  ```powershell
+  pytest tests/test_phase_j_e2e_journey.py -k "full_end_to_end_customer_order_journey" -v
+  ```
+  - Result: **`2 passed, 1 deselected`**.
+  - Coverage: confirms unavailable-item checkout rejection with **HTTP 409** alongside valid **Campus** and **Outside Campus** end-to-end order journeys.
+- Recorded limitations for this validation pass:
+  - The automated test uses an isolated SQLite database and mocked Razorpay responses.
+  - The local API's exact connected Supabase project has not yet been independently identified.
+  - No live payment or production checkout has been verified.
+
+Restaurant application submission, owner status viewing, admin approval/rejection and workspace oversight, vendor-type onboarding & catalog auto-seeding, restaurant profile/menu/availability operations, anonymous approved-vendor browsing with search & category tabs, customer cart/order APIs, Test Mode payment verification, signed Razorpay webhook processing, Phase 3D-3A/E pickup verification, Phase F automatic 5-minute timeout cancellation with durable full-refund processing, Phase G Realtime private-channel broadcasts with Web Push & repeating restaurant alerts, Phase H caching/code splitting/mobile UX hardening, Phase I role-aware Customer, Restaurant, and Admin workspaces, and Phase J end-to-end order journey coverage are implemented. Supabase Auth remains the identity provider; FastAPI and PostgreSQL remain the business-logic and concurrency authority.
