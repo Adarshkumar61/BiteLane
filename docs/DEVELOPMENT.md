@@ -29,7 +29,7 @@ Copy placeholders from `.env.example`. Put frontend variables in `frontend/.env`
 ```powershell
 cd frontend
 copy .env.example .env
-npm install 
+npm install  
 npm run dev
 ```
 
