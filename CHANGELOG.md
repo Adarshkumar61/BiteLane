@@ -2,6 +2,18 @@
 
 All notable verified validation updates and documentation records for BiteLane are tracked in this file.
 
+## 2026-12-17 — Staging Integration Preflight & Phase 7 Security Migration Preparation
+
+### Verified Checks & Configuration
+- **Supabase Staging Preflight (`dzrnmzouodvgwxeqcmzd`)**: Verified `alembic_version = 0014_vendor_types`, `realtime.messages` RLS (`relrowsecurity = true`, owner `supabase_realtime_admin`) with only `bitelane_realtime_customer_select` and `bitelane_realtime_restaurant_select` (`SELECT`, `authenticated`), `GET /auth/v1/.well-known/jwks.json` HTTP `200` (`ES256`), and `GET /auth/v1/settings` HTTP `200` (`external.google = true`, `external.phone = false`).
+- **Web Push & Worker Dry Tick**: Configured dedicated distinct `PICKUP_CODE_SECRET`, `PUSH_SUBSCRIPTION_ENCRYPTION_KEY`, and matching ECDSA P-256 `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` in gitignored local `backend/.env`; `validate_notification_settings()` returned zero warnings and `python -m app.worker --once` completed a clean non-mutating tick against the staging database (`orders = 0`).
+- **Security Audit Migration (`0015_revoke_security_definer_exec`)**: Prepared idempotent/reversible Alembic migration `backend/alembic/versions/0015_revoke_security_definer_exec.py` plus unit/PostgreSQL integration tests (`backend/tests/test_migration_0015.py`, `backend/tests/integration/test_migration_0015_postgres.py`) to revoke `PUBLIC`, `anon`, and `authenticated` `EXECUTE` privileges on `public.handle_new_user()`, `public.handle_auth_user_email_updated()`, and `public.rls_auto_enable()` (addressing Supabase Advisor lints `0028` and `0029`) while preserving trigger execution (`postgres` / `supabase_auth_admin`). Not yet applied to staging pending explicit review and approval.
+
+### Remaining External Gates Before Staging Pilot Approval
+- Apply migration `0015_revoke_security_definer_exec` to staging after SQL approval and enable Supabase Auth Leaked Password Protection.
+- Supply `SUPABASE_SERVICE_ROLE_KEY`, Razorpay Test Mode credentials (`RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`), and Web Push/VAPID variables on the hosted staging backend and separate persistent `app.worker` service; verify Realtime `Allow public access` is off and staging HTTPS redirect URLs / CORS origins match.
+- Complete live user-confirmed Google OAuth, Razorpay Test Mode payment + HTTPS webhook, 2-account Realtime Broadcast, and real-device Web Push verification.
+
 ## 2026-12-17 — Customer UI/UX, Performance & Security Upgrade
 
 ### Implemented Improvements (No Schema, Migration, or API Contract Changes)
