@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
@@ -352,12 +352,19 @@ describe('Phase J end-to-end customer order journey (mocked Razorpay)', () => {
 
     expect(await screen.findByText('Hot Prepared Masala Maggi')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Out of Stock' })).toBeDisabled()
-    const addButtons = screen.getAllByRole('button', { name: 'Add to cart' })
-    await user.click(addButtons[0])
-    await user.click(addButtons[0])
+    await user.click(screen.getByRole('button', { name: 'ADD' }))
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Increase quantity of Hot Prepared Masala Maggi',
+      }),
+    )
     expect(useCartStore.getState().items).toEqual([{ menuItemId: 'item-maggi', quantity: 2 }])
 
-    await user.click(screen.getByRole('link', { name: /View cart \(2\)/i }))
+    await user.click(
+      within(screen.getByRole('region', { name: 'Cart summary' })).getByRole('link', {
+        name: /View Cart/i,
+      }),
+    )
     expect(await screen.findByText('Your cart')).toBeInTheDocument()
     expect((await screen.findAllByText('₹80.00')).length).toBeGreaterThanOrEqual(1)
 

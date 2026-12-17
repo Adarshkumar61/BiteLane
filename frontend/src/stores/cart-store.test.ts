@@ -96,4 +96,61 @@ describe('useCartStore persistence and migration', () => {
     expect(useCartStore.getState().checkout.orderLocationType).toBeNull()
     expect(useCartStore.getState().checkout.customerLocation).toBe('')
   })
+
+  it('enforces integer quantities 1-20, decrements to removal, and sanitizes malformed persisted carts without losing valid items', async () => {
+    const store = useCartStore.getState()
+    expect(store.addItem('', 'item-1')).toBe('invalid-input')
+    expect(store.addItem('campus-cafe', '')).toBe('invalid-input')
+
+    expect(store.addItem('campus-cafe', 'item-1')).toBe('added')
+    // Reject invalid quantities.
+    store.setQuantity('item-1', 0)
+    store.setQuantity('item-1', -3)
+    store.setQuantity('item-1', 1.5)
+    store.setQuantity('item-1', Number.NaN)
+    store.setQuantity('item-1', 21)
+    expect(useCartStore.getState().items).toEqual([{ menuItemId: 'item-1', quantity: 1 }])
+
+    // Cap increments at 20.
+    store.setQuantity('item-1', 20)
+    expect(useCartStore.getState().items).toEqual([{ menuItemId: 'item-1', quantity: 20 }])
+    expect(useCartStore.getState().addItem('campus-cafe', 'item-1')).toBe('quantity-limit')
+
+    // Decrement down to 0 removes item cleanly.
+    store.setQuantity('item-1', 1)
+    store.decrementItem('item-1')
+    expect(useCartStore.getState().items).toEqual([])
+    expect(useCartStore.getState().restaurantSlug).toBeNull()
+
+    // Sanitize malformed localStorage entries while preserving valid guest items across version migration.
+    localStorage.setItem(
+      'bitelane-customer-cart',
+      JSON.stringify({
+        state: {
+          restaurantSlug: 'campus-cafe',
+          items: [
+            { menuItemId: 'item-valid', quantity: 3, price: '0.01' },
+            { menuItemId: 'item-valid', quantity: 5 },
+            { menuItemId: 'item-zero', quantity: 0 },
+            { menuItemId: 'item-over', quantity: 25 },
+            { menuItemId: 'item-float', quantity: 1.5 },
+            { menuItemId: '', quantity: 2 },
+            null,
+          ],
+          checkout: {
+            orderLocationType: 'invalid-type',
+            customerLocation: 123,
+          },
+        },
+        version: 4,
+      }),
+    )
+
+    await useCartStore.persist.rehydrate()
+    const sanitized = useCartStore.getState()
+    expect(sanitized.restaurantSlug).toBe('campus-cafe')
+    expect(sanitized.items).toEqual([{ menuItemId: 'item-valid', quantity: 3 }])
+    expect(sanitized.checkout.orderLocationType).toBeNull()
+    expect(sanitized.checkout.customerLocation).toBe('')
+  })
 })

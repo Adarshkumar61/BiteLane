@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from '@/auth/AuthContext'
 import { AppShell } from '@/components/layout/AppShell'
+import { ItemThumbnail } from '@/components/menu/ItemThumbnail'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { CartSkeleton } from '@/components/ui/Skeleton'
@@ -24,7 +25,11 @@ import {
   type RazorpayPaymentFailure,
 } from '@/lib/razorpay-checkout'
 import { amountToPaise, formatPaise, formatRupees } from '@/lib/money'
-import { isCheckoutCartLocked, useCartStore } from '@/stores/cart-store'
+import {
+  MAX_ITEM_QUANTITY,
+  isCheckoutCartLocked,
+  useCartStore,
+} from '@/stores/cart-store'
 import type {
   CheckoutVerification,
   OrderLocationType,
@@ -582,7 +587,7 @@ export function CartPage() {
         ) : null}
 
         {items.length === 0 ? (
-          <section className="mt-8 rounded-2xl border border-line bg-card p-6">
+          <section className="mt-8 rounded-2xl border border-line bg-card p-8 text-center">
             <p className="text-ink-muted">Your cart is empty.</p>
             <Link
               className={buttonClassName('primary', 'mt-5')}
@@ -651,23 +656,30 @@ export function CartPage() {
                     className="flex flex-wrap items-center justify-between gap-4 p-5"
                     key={cartItem.menuItemId}
                   >
-                    <div className="min-w-0 flex-1">
-                      <h3 className="font-semibold">
-                        {cartItem.menuItem
-                          ? cartItem.menuItem.name
-                          : menuQuery.isSuccess
-                            ? 'Unavailable menu item'
-                            : 'Menu item'}
-                      </h3>
-                      {cartItem.menuItem ? (
-                        <p className="mt-1 text-sm text-ink-muted">
-                          {formatRupees(cartItem.menuItem.price)} each
-                        </p>
-                      ) : menuQuery.isSuccess ? (
-                        <p className="mt-1 text-sm text-red-700">
-                          No longer listed in the current menu.
-                        </p>
-                      ) : null}
+                    <div className="flex min-w-0 flex-1 items-start gap-3">
+                      <ItemThumbnail
+                        imageUrl={cartItem.menuItem?.image_url}
+                        itemName={cartItem.menuItem?.name}
+                        sizeClass="h-14 w-14"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <h3 className="font-semibold">
+                          {cartItem.menuItem
+                            ? cartItem.menuItem.name
+                            : menuQuery.isSuccess
+                              ? 'Unavailable menu item'
+                              : 'Menu item'}
+                        </h3>
+                        {cartItem.menuItem ? (
+                          <p className="mt-1 text-sm text-ink-muted">
+                            {formatRupees(cartItem.menuItem.price)} each
+                          </p>
+                        ) : menuQuery.isSuccess ? (
+                          <p className="mt-1 text-sm text-red-700">
+                            No longer listed in the current menu.
+                          </p>
+                        ) : null}
+                      </div>
                     </div>
 
                     <div className="flex items-center gap-2">
@@ -694,7 +706,11 @@ export function CartPage() {
                         aria-label={`Increase quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
                         variant="ghost"
                         className="h-11 w-11 px-0 py-0"
-                        disabled={checkoutBusy || cartLocked || cartItem.quantity >= 99}
+                        disabled={
+                          checkoutBusy ||
+                          cartLocked ||
+                          cartItem.quantity >= MAX_ITEM_QUANTITY
+                        }
                         onClick={() => {
                           if (!checkoutBusy && !cartLocked) {
                             setQuantity(
@@ -870,7 +886,7 @@ export function CartPage() {
                             aria-checked={effectiveLocationType === 'campus'}
                             disabled={checkoutBusy}
                             onClick={() => selectLocationType('campus')}
-                            className={`flex flex-col items-start rounded-2xl border p-4 text-left transition ${
+                            className={`flex cursor-pointer flex-col items-start rounded-2xl border p-4 text-left transition duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
                               effectiveLocationType === 'campus'
                                 ? 'border-sage bg-sage/10 ring-2 ring-sage/30'
                                 : 'border-line bg-card hover:border-ink/40'
@@ -892,7 +908,7 @@ export function CartPage() {
                             aria-checked={effectiveLocationType === 'outside'}
                             disabled={checkoutBusy}
                             onClick={() => selectLocationType('outside')}
-                            className={`flex flex-col items-start rounded-2xl border p-4 text-left transition ${
+                            className={`flex cursor-pointer flex-col items-start rounded-2xl border p-4 text-left transition duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
                               effectiveLocationType === 'outside'
                                 ? 'border-chili bg-chili/10 ring-2 ring-chili/30'
                                 : 'border-line bg-card hover:border-ink/40'
@@ -1048,8 +1064,8 @@ export function CartPage() {
                   </Button>
                 </>
               ) : (
-                <>
-                  <p className="mt-3 text-sm leading-relaxed text-ink-muted">
+                <div className="mt-4 rounded-2xl border border-line bg-card p-6 text-center">
+                  <p className="text-sm leading-relaxed text-ink-muted">
                     Sign in is required before an order can be created.
                   </p>
                   <Link
@@ -1059,7 +1075,7 @@ export function CartPage() {
                   >
                     Sign in to continue
                   </Link>
-                </>
+                </div>
               )}
             </section>
           </>

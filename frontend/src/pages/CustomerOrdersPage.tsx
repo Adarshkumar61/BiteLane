@@ -306,7 +306,7 @@ export function CustomerOrdersPage() {
             </Button>
           </div>
         ) : ordersQuery.data.length === 0 && !activeOrder ? (
-          <section className="mt-8 rounded-2xl border border-line bg-card p-6">
+          <section className="mt-8 rounded-2xl border border-line bg-card p-8 text-center">
             <p className="text-ink-muted">You have not placed any orders yet.</p>
             <Link
               className={buttonClassName('primary', 'mt-5')}
@@ -371,7 +371,7 @@ export function CustomerOrdersPage() {
                                   setSelectedOrderId(order.id)
                                   setPickupCodeError(null)
                                 }}
-                                className={`w-full rounded-2xl border p-4 text-left transition ${
+                                className={`w-full cursor-pointer rounded-2xl border p-4 text-left transition duration-150 active:scale-[0.98] motion-reduce:active:scale-100 ${
                                   selected
                                     ? 'border-chili bg-card ring-2 ring-chili/25'
                                     : 'border-line bg-card hover:border-ink/40'

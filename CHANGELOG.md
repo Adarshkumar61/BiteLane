@@ -2,6 +2,19 @@
 
 All notable verified validation updates and documentation records for BiteLane are tracked in this file.
 
+## 2026-12-17 — Customer UI/UX, Performance & Security Upgrade
+
+### Implemented Improvements (No Schema, Migration, or API Contract Changes)
+- **Clean Minimal UI & Tactile Feedback**: Added subtle 150ms tactile transitions (`cursor-pointer`, `disabled:cursor-not-allowed`, `active:scale-[0.98] motion-reduce:active:scale-100`) on [Button.tsx](file:///C:/BiteLane/frontend/src/components/ui/Button.tsx) and interactive discovery/cart/order cards while preserving warm orange/cream styling and 44px touch targets across [LandingPage.tsx](file:///C:/BiteLane/frontend/src/pages/LandingPage.tsx), [PublicRestaurantPage.tsx](file:///C:/BiteLane/frontend/src/pages/PublicRestaurantPage.tsx), [CartPage.tsx](file:///C:/BiteLane/frontend/src/pages/CartPage.tsx), and [CustomerOrdersPage.tsx](file:///C:/BiteLane/frontend/src/pages/CustomerOrdersPage.tsx).
+- **`ADD` Button & Quantity Stepper (`1–20`)**: Extracted memoized `MenuProductRow` cards on [PublicRestaurantPage.tsx](file:///C:/BiteLane/frontend/src/pages/PublicRestaurantPage.tsx) with per-item Zustand selectors, high-contrast `ADD` button, centered `[ − qty + ]` stepper capped at `MAX_ITEM_QUANTITY = 20`, inline `In cart` feedback, and decrement-to-zero item removal. Hardened [cart-store.ts](file:///C:/BiteLane/frontend/src/stores/cart-store.ts) (`version: 5`) to sanitize invalid persisted quantities cleanly without losing valid guest carts.
+- **Sticky Floating Cart Bar**: Added [StickyCartBar.tsx](file:///C:/BiteLane/frontend/src/components/cart/StickyCartBar.tsx), [cart-ui.ts](file:///C:/BiteLane/frontend/src/lib/cart-ui.ts), and bottom-padding coordination in [AppShell.tsx](file:///C:/BiteLane/frontend/src/components/layout/AppShell.tsx) using live TanStack Query menu prices (hidden on `/cart`, auth, restaurant, and admin routes).
+- **Fixed Thumbnail Layout & 6-Category Fallbacks**: Upgraded [ItemThumbnail.tsx](file:///C:/BiteLane/frontend/src/components/menu/ItemThumbnail.tsx) to `80×80` square (`aspect-square`) lazy thumbnails with loading skeleton state (`onLoad`) and smart `onError` SVG fallbacks across Biscuits & Snacks, Maggi & Instant, Chai & Coffee, Street Food, Soaps & Daily Essentials, and Beverages.
+- **Privacy & Authorization Hardening + RLS Audit**: Added [test_customer_privacy_security.py](file:///C:/BiteLane/backend/tests/test_customer_privacy_security.py) and [CustomerUXAndSecurity.test.tsx](file:///C:/BiteLane/frontend/src/pages/CustomerUXAndSecurity.test.tsx), and verified read-only on staging Supabase (`dzrnmzouodvgwxeqcmzd`) that all `16` `public.*` tables have `relrowsecurity = true` with `policy_count = 0` while FastAPI SQL filters enforce tenant/customer ownership.
+
+### Limitations
+- Local `BITELANE_TEST_DATABASE_URL` is unset, so live PostgreSQL migration/concurrency tests in `backend/tests/integration/` that require a PostgreSQL database are skipped; local automated verification used SQLite, `httpx.MockTransport`, and Vitest mocks.
+- Live browser visual/touch interaction on a phone viewport and live production Razorpay checkout remain outside automated test coverage.
+
 ## 2026-12-17 — Local API, Menu & End-to-End Customer Order Journey Validation
 
 ### Verified Behavior

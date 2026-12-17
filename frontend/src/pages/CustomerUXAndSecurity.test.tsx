@@ -1,0 +1,197 @@
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AuthContext, type AuthContextValue } from '@/auth/AuthContext'
+import { ItemThumbnail } from '@/components/menu/ItemThumbnail'
+import { CartPage } from '@/pages/CartPage'
+import { LandingPage } from '@/pages/LandingPage'
+import { PublicRestaurantPage } from '@/pages/PublicRestaurantPage'
+import { fetchPublicRestaurant, fetchPublicRestaurants } from '@/lib/api'
+import { MAX_ITEM_QUANTITY, useCartStore } from '@/stores/cart-store'
+import type { PublicRestaurant, PublicRestaurantMenu } from '@/types'
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>()
+  return {
+    ...actual,
+    fetchPublicRestaurant: vi.fn(),
+    fetchPublicRestaurants: vi.fn(),
+  }
+})
+
+function makeGuestAuth(): AuthContextValue {
+  return {
+    session: null,
+    loading: false,
+    isConfigured: true,
+    initializationError: null,
+    signInWithGoogle: vi.fn(),
+    signOut: vi.fn(),
+  }
+}
+
+const sampleVendor: PublicRestaurant = {
+  name: 'Mart Nine',
+  slug: 'mart-nine',
+  vendor_type: 'shop',
+  description: 'Snacks, Maggi, chai, cold drinks & daily essentials',
+  address: 'Hostel 4 Ground Floor',
+  logo_url: null,
+}
+
+const sampleMenu: PublicRestaurantMenu = {
+  restaurant: sampleVendor,
+  categories: [
+    {
+      name: 'Maggi, Chai & Hot Snacks',
+      display_order: 2,
+      items: [
+        {
+          id: 'item-maggi',
+          name: 'Hot Prepared Masala Maggi',
+          description: 'Steaming hot bowl',
+          price: '40.00',
+          image_url: 'https://cdn.example.com/maggi.jpg',
+          is_available: true,
+        },
+        {
+          id: 'item-chai',
+          name: 'Masala Chai',
+          description: 'Fresh ginger spiced tea',
+          price: '10.00',
+          image_url: null,
+          is_available: false,
+        },
+      ],
+    },
+  ],
+  uncategorized_items: [],
+}
+
+describe('Customer UI/UX upgrades: ADD stepper, sticky cart bar, thumbnails, and guest cart safety', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    useCartStore.getState().resetCheckout()
+    useCartStore.getState().clearCart()
+  })
+
+  afterEach(() => {
+    cleanup()
+    localStorage.clear()
+    useCartStore.getState().resetCheckout()
+    useCartStore.getState().clearCart()
+  })
+
+  it('supports guest browsing, ADD -> stepper transitions, max-20 cap, decrement removal, sticky cart bar, and cart sign-in gate', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchPublicRestaurants).mockResolvedValue([sampleVendor])
+    vi.mocked(fetchPublicRestaurant).mockResolvedValue(sampleMenu)
+
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider value={makeGuestAuth()}>
+          <MemoryRouter initialEntries={['/r/mart-nine']}>
+            <Routes>
+              <Route path="/" element={<LandingPage />} />
+              <Route path="/r/:slug" element={<PublicRestaurantPage />} />
+              <Route path="/cart" element={<CartPage />} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('Hot Prepared Masala Maggi')).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Cart summary' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Out of Stock' })).toBeDisabled()
+
+    // Click ADD -> transitions immediately into centered [ - 1 + ] stepper + StickyCartBar.
+    await user.click(screen.getByRole('button', { name: 'ADD' }))
+    expect(screen.queryByRole('button', { name: 'ADD' })).not.toBeInTheDocument()
+    expect(screen.getByText('In cart')).toBeInTheDocument()
+
+    const cartBar = screen.getByRole('region', { name: 'Cart summary' })
+    expect(cartBar).toHaveTextContent(/1 item · ₹40\.00/)
+
+    const incBtn = screen.getByRole('button', {
+      name: 'Increase quantity of Hot Prepared Masala Maggi',
+    })
+    const decBtn = screen.getByRole('button', {
+      name: 'Decrease quantity of Hot Prepared Masala Maggi',
+    })
+
+    await user.click(incBtn)
+    expect(cartBar).toHaveTextContent(/2 items · ₹80\.00/)
+
+    // Decrement back to 0 removes item cleanly and hides StickyCartBar.
+    await user.click(decBtn)
+    await user.click(decBtn)
+    expect(useCartStore.getState().items).toEqual([])
+    expect(screen.queryByRole('region', { name: 'Cart summary' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'ADD' })).toBeInTheDocument()
+
+    // Add again and reach MAX_ITEM_QUANTITY (20) limit -> increment button disables.
+    await user.click(screen.getByRole('button', { name: 'ADD' }))
+    useCartStore.getState().setQuantity('item-maggi', MAX_ITEM_QUANTITY)
+    const cappedInc = await screen.findByRole('button', {
+      name: 'Increase quantity of Hot Prepared Masala Maggi',
+    })
+    expect(cappedInc).toBeDisabled()
+
+    // Navigate to /cart as guest -> StickyCartBar hides and guest sees sign-in prompt before checkout.
+    const viewCartLink = within(screen.getByRole('region', { name: 'Cart summary' })).getByRole(
+      'link',
+      { name: /View Cart/i },
+    )
+    await user.click(viewCartLink)
+    expect(await screen.findByText('Your cart')).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Cart summary' })).not.toBeInTheDocument()
+    expect(
+      screen.getByText('Sign in is required before an order can be created.'),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Sign in to continue' })).toHaveAttribute(
+      'href',
+      '/login',
+    )
+  })
+
+  it('shows skeleton during thumbnail load and category-mapped visual fallbacks across all 6 product groups', () => {
+    const { container, rerender } = render(
+      <ItemThumbnail
+        imageUrl="https://cdn.example.com/maggi.jpg"
+        categoryName="Maggi, Chai & Hot Snacks"
+        itemName="Hot Prepared Masala Maggi"
+      />,
+    )
+
+    // Loading skeleton present before image load; disappears after load; fallback SVG appears on error.
+    expect(container.querySelector('.animate-pulse')).not.toBeNull()
+    const img = container.querySelector('img')!
+    expect(img).toHaveAttribute('loading', 'lazy')
+    expect(img).toHaveAttribute('decoding', 'async')
+    fireEvent.load(img)
+    expect(container.querySelector('.animate-pulse')).toBeNull()
+
+    fireEvent.error(img)
+    expect(container.querySelector('img')).toBeNull()
+    expect(container.querySelector('svg')).not.toBeNull()
+
+    // Distinct category fallback badges across all 6 categories.
+    const cases: Array<[string, string, string]> = [
+      ['Biscuits & Chocolates', 'Britannia Good Day', 'bg-yellow-50'],
+      ['Maggi, Chai & Hot Snacks', 'Hot Prepared Masala Maggi', 'bg-orange-50'],
+      ['Maggi, Chai & Hot Snacks', 'Masala Chai', 'bg-amber-50'],
+      ['Chaat & Snacks', 'Pani Puri Chaat', 'bg-red-50'],
+      ['Soaps & Daily Essentials', 'Dettol Soap', 'bg-sage/10'],
+      ['Beverages', 'Diet Coke Can', 'bg-sky-50'],
+    ]
+    for (const [categoryName, itemName, expectedClass] of cases) {
+      rerender(<ItemThumbnail imageUrl={null} categoryName={categoryName} itemName={itemName} />)
+      expect(container.firstElementChild?.className).toContain(expectedClass)
+      expect(container.querySelector('svg')).not.toBeNull()
+    }
+  })
+})

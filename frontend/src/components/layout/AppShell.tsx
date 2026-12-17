@@ -1,15 +1,33 @@
 import type { ReactNode } from 'react'
 import { WifiOff } from 'lucide-react'
+import { useLocation } from 'react-router-dom'
+import { StickyCartBar } from '@/components/cart/StickyCartBar'
 import { SiteFooter } from '@/components/layout/SiteFooter'
 import { SiteHeader } from '@/components/layout/SiteHeader'
 import { Container } from '@/components/ui/Container'
 import { useOnlineStatus } from '@/hooks/useOnlineStatus'
+import { shouldShowStickyCartBar } from '@/lib/cart-ui'
+import { useCartStore } from '@/stores/cart-store'
 
 export function AppShell({ children }: { children: ReactNode }) {
   const isOnline = useOnlineStatus()
+  const location = useLocation()
+  const cartItemCount = useCartStore((state) =>
+    state.items.reduce((total, entry) => total + entry.quantity, 0),
+  )
+  const hasStickyCartBar = shouldShowStickyCartBar(
+    location.pathname,
+    cartItemCount,
+  )
 
   return (
-    <div className="flex min-h-svh flex-col">
+    <div
+      className={
+        hasStickyCartBar
+          ? 'flex min-h-svh flex-col pb-24 sm:pb-20'
+          : 'flex min-h-svh flex-col'
+      }
+    >
       <SiteHeader />
       {!isOnline ? (
         <div
@@ -27,6 +45,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       ) : null}
       <main className="flex-1">{children}</main>
       <SiteFooter />
+      <StickyCartBar />
     </div>
   )
 }

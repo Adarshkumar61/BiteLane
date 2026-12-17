@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { memo, useCallback, useMemo, useState } from 'react'
+import { Check, Minus, Plus } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -13,12 +14,136 @@ import { PublicMenuSkeleton } from '@/components/ui/Skeleton'
 import { fetchPublicRestaurant } from '@/lib/api'
 import { formatRupees } from '@/lib/money'
 import { getVendorTypeLabel } from '@/lib/vendor-types'
-import { useCartStore } from '@/stores/cart-store'
+import {
+  MAX_ITEM_QUANTITY,
+  isCheckoutCartLocked,
+  useCartStore,
+} from '@/stores/cart-store'
 import type { PublicMenuItem } from '@/types'
+
+type MenuProductRowProps = {
+  item: PublicMenuItem
+  restaurantSlug: string
+  categoryName?: string
+  onAdd: (item: PublicMenuItem) => void
+  onDecrement: (itemId: string) => void
+}
+
+const MenuProductRow = memo(function MenuProductRow({
+  item,
+  restaurantSlug,
+  categoryName,
+  onAdd,
+  onDecrement,
+}: MenuProductRowProps) {
+  const isOutOfStock = item.is_available === false
+  const quantityInCart = useCartStore((state) => {
+    if (state.restaurantSlug !== restaurantSlug) {
+      return 0
+    }
+    return state.items.find((entry) => entry.menuItemId === item.id)?.quantity ?? 0
+  })
+  const cartLocked = useCartStore((state) =>
+    isCheckoutCartLocked(state.checkout, state.items.length),
+  )
+
+  return (
+    <li
+      className={`flex flex-col gap-4 p-5 transition-colors duration-150 sm:flex-row sm:items-center sm:justify-between sm:p-6 ${
+        isOutOfStock ? 'bg-paper/60 opacity-65' : ''
+      }`}
+    >
+      <div className="flex min-w-0 flex-1 items-start gap-4">
+        <ItemThumbnail
+          imageUrl={item.image_url}
+          categoryName={categoryName}
+          itemName={item.name}
+        />
+        <div className="min-w-0 flex-1 text-left">
+          <div className="flex flex-wrap items-center gap-2">
+            <h4 className="font-semibold text-ink">{item.name}</h4>
+            {isOutOfStock ? (
+              <span className="rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-[11px] font-semibold text-red-700">
+                Out of Stock
+              </span>
+            ) : quantityInCart > 0 ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-sage/30 bg-sage/10 px-2.5 py-0.5 text-[11px] font-semibold text-sage">
+                <Check size={12} aria-hidden />
+                In cart
+              </span>
+            ) : null}
+          </div>
+          {item.description ? (
+            <p className="mt-1 text-sm leading-relaxed text-ink-muted">
+              {item.description}
+            </p>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-4 sm:justify-end">
+        <span className="shrink-0 font-semibold text-ink">
+          {formatRupees(item.price)}
+        </span>
+
+        {isOutOfStock ? (
+          <Button
+            variant="ghost"
+            className="min-w-28 px-4 py-2"
+            disabled
+          >
+            Out of Stock
+          </Button>
+        ) : quantityInCart > 0 ? (
+          <div
+            className="inline-flex min-h-11 items-center rounded-full border border-chili/30 bg-paper p-1 shadow-2xs"
+            role="group"
+            aria-label={`Quantity controls for ${item.name}`}
+          >
+            <button
+              type="button"
+              aria-label={`Decrease quantity of ${item.name}`}
+              disabled={cartLocked}
+              onClick={() => onDecrement(item.id)}
+              className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-ink transition duration-150 hover:bg-card active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Minus size={15} aria-hidden />
+            </button>
+            <span
+              className="min-w-8 text-center text-sm font-semibold text-ink"
+              aria-live="polite"
+            >
+              {quantityInCart}
+            </span>
+            <button
+              type="button"
+              aria-label={`Increase quantity of ${item.name}`}
+              disabled={cartLocked || quantityInCart >= MAX_ITEM_QUANTITY}
+              onClick={() => onAdd(item)}
+              className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-chili transition duration-150 hover:bg-card active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Plus size={15} aria-hidden />
+            </button>
+          </div>
+        ) : (
+          <Button
+            variant="primary"
+            className="min-w-28 px-5 py-2"
+            disabled={cartLocked}
+            onClick={() => onAdd(item)}
+          >
+            ADD
+          </Button>
+        )}
+      </div>
+    </li>
+  )
+})
 
 export function PublicRestaurantPage() {
   const { slug = '' } = useParams()
   const addItem = useCartStore((state) => state.addItem)
+  const decrementItem = useCartStore((state) => state.decrementItem)
   const replaceCartWithItem = useCartStore((state) => state.replaceCartWithItem)
   const cartRestaurantSlug = useCartStore((state) => state.restaurantSlug)
   const cartItems = useCartStore((state) => state.items)
@@ -35,89 +160,62 @@ export function PublicRestaurantPage() {
     gcTime: PUBLIC_DISCOVERY_GC_TIME_MS,
   })
 
-  function addMenuItem(item: PublicMenuItem) {
-    setCartMessage(null)
-    const result = addItem(slug, item.id)
-    if (result === 'checkout-locked') {
-      setCartMessage('Finish your current checkout in your cart before modifying items.')
-    } else if (result === 'different-restaurant') {
-      setPendingReplacement(item)
-    } else if (result === 'quantity-limit') {
-      setCartMessage('The maximum quantity for an item is 99.')
-    } else {
-      setCartMessage(`${item.name} added to your cart.`)
-    }
-  }
+  const handleAddMenuItem = useCallback(
+    (item: PublicMenuItem) => {
+      setCartMessage(null)
+      const result = addItem(slug, item.id)
+      if (result === 'checkout-locked') {
+        setCartMessage('Finish your current checkout in your cart before modifying items.')
+      } else if (result === 'different-restaurant') {
+        setPendingReplacement(item)
+      } else if (result === 'quantity-limit') {
+        setCartMessage(`Maximum ${MAX_ITEM_QUANTITY} units allowed per item.`)
+      } else if (result === 'added') {
+        setCartMessage(`${item.name} added to your cart.`)
+      }
+    },
+    [addItem, slug],
+  )
 
-  function renderMenuItem(item: PublicMenuItem, categoryName?: string) {
-    const isOutOfStock = item.is_available === false
-    return (
-      <li
-        className={`flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6 ${
-          isOutOfStock ? 'bg-paper/60 opacity-65' : ''
-        }`}
-        key={item.id}
-      >
-        <div className="flex min-w-0 flex-1 items-start gap-4">
-          <ItemThumbnail
-            imageUrl={item.image_url}
-            categoryName={categoryName}
-            itemName={item.name}
-          />
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h4 className="font-semibold">{item.name}</h4>
-              {isOutOfStock ? (
-                <span className="rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-[11px] font-semibold text-red-700">
-                  Out of Stock
-                </span>
-              ) : null}
-            </div>
-            {item.description ? (
-              <p className="mt-1 text-sm leading-relaxed text-ink-muted">
-                {item.description}
-              </p>
-            ) : null}
-          </div>
-        </div>
-        <div className="flex items-center justify-between gap-4 sm:justify-end">
-          <span className="shrink-0 font-semibold">
-            {formatRupees(item.price)}
-          </span>
-          <Button
-            variant={isOutOfStock ? 'ghost' : 'secondary'}
-            className="px-4 py-2"
-            disabled={isOutOfStock}
-            onClick={() => addMenuItem(item)}
-          >
-            {isOutOfStock ? 'Out of Stock' : 'Add to cart'}
-          </Button>
-        </div>
-      </li>
-    )
-  }
+  const handleDecrementMenuItem = useCallback(
+    (itemId: string) => {
+      setCartMessage(null)
+      decrementItem(itemId)
+    },
+    [decrementItem],
+  )
 
-  const menuItemCount = restaurantQuery.data
-    ? restaurantQuery.data.uncategorized_items.length +
-      restaurantQuery.data.categories.reduce(
-        (total, category) => total + category.items.length,
-        0,
-      )
-    : 0
+  const menuItemCount = useMemo(
+    () =>
+      restaurantQuery.data
+        ? restaurantQuery.data.uncategorized_items.length +
+          restaurantQuery.data.categories.reduce(
+            (total, category) => total + category.items.length,
+            0,
+          )
+        : 0,
+    [restaurantQuery.data],
+  )
 
-  const cartItemCountForRestaurant =
-    cartRestaurantSlug === slug
-      ? cartItems.reduce((total, entry) => total + entry.quantity, 0)
-      : 0
+  const cartItemCountForRestaurant = useMemo(
+    () =>
+      cartRestaurantSlug === slug
+        ? cartItems.reduce((total, entry) => total + entry.quantity, 0)
+        : 0,
+    [cartItems, cartRestaurantSlug, slug],
+  )
   const hasOtherRestaurantCart = Boolean(
     cartRestaurantSlug && cartRestaurantSlug !== slug && cartItems.length > 0,
   )
-  const visibleCategories =
-    selectedCategory === 'all'
-      ? (restaurantQuery.data?.categories ?? [])
-      : (restaurantQuery.data?.categories ?? []).filter(
-          (category) => category.name === selectedCategory,
-        )
+  const visibleCategories = useMemo(
+    () =>
+      selectedCategory === 'all'
+        ? (restaurantQuery.data?.categories ?? [])
+        : (restaurantQuery.data?.categories ?? []).filter(
+            (category) => category.name === selectedCategory,
+          ),
+    [restaurantQuery.data, selectedCategory],
+  )
 
   return (
     <AppShell>
@@ -198,7 +296,7 @@ export function PublicRestaurantPage() {
                 Menu
               </h2>
               {menuItemCount === 0 ? (
-                <p className="mt-5 rounded-2xl border border-line bg-card p-6 text-ink-muted">
+                <p className="mt-5 rounded-2xl border border-line bg-card p-8 text-center text-ink-muted">
                   This restaurant has no available menu items right now. Check back shortly or explore another kitchen.
                 </p>
               ) : (
@@ -242,7 +340,16 @@ export function PublicRestaurantPage() {
                         </p>
                       ) : (
                         <ul className="mt-4 divide-y divide-line rounded-2xl border border-line bg-card">
-                          {category.items.map((item) => renderMenuItem(item, category.name))}
+                          {category.items.map((item) => (
+                            <MenuProductRow
+                              key={item.id}
+                              item={item}
+                              restaurantSlug={slug}
+                              categoryName={category.name}
+                              onAdd={handleAddMenuItem}
+                              onDecrement={handleDecrementMenuItem}
+                            />
+                          ))}
                         </ul>
                       )}
                     </section>
@@ -255,7 +362,15 @@ export function PublicRestaurantPage() {
                         Other available items
                       </h3>
                       <ul className="mt-4 divide-y divide-line rounded-2xl border border-line bg-card">
-                        {restaurantQuery.data.uncategorized_items.map((item) => renderMenuItem(item))}
+                        {restaurantQuery.data.uncategorized_items.map((item) => (
+                          <MenuProductRow
+                            key={item.id}
+                            item={item}
+                            restaurantSlug={slug}
+                            onAdd={handleAddMenuItem}
+                            onDecrement={handleDecrementMenuItem}
+                          />
+                        ))}
                       </ul>
                     </section>
                   ) : null}

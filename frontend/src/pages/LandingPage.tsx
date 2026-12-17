@@ -174,7 +174,7 @@ export function LandingPage() {
                       role="tab"
                       aria-selected={active}
                       onClick={() => setSelectedVendorType(tab.value)}
-                      className={`min-h-10 rounded-full border px-4 py-1.5 text-sm font-medium transition ${
+                      className={`min-h-11 cursor-pointer rounded-full border px-4 py-1.5 text-sm font-medium transition duration-150 active:scale-[0.98] motion-reduce:active:scale-100 ${
                         active
                           ? 'border-chili bg-chili text-white'
                           : 'border-line bg-card text-ink hover:border-ink/40'
@@ -219,11 +219,11 @@ export function LandingPage() {
               </Button>
             </div>
           ) : restaurantsQuery.data.length === 0 ? (
-            <p className="mt-8 rounded-2xl border border-line bg-card p-6 text-ink-muted">
+            <p className="mt-8 rounded-2xl border border-line bg-card p-8 text-center text-ink-muted">
               No approved restaurants are available yet. Please check back soon.
             </p>
           ) : visibleRestaurants.length === 0 ? (
-            <div className="mt-8 rounded-2xl border border-line bg-card p-6">
+            <div className="mt-8 rounded-2xl border border-line bg-card p-8 text-center">
               <p className="text-ink-muted">
                 {normalizedSearch
                   ? `No kitchens match "${searchTerm}".`
@@ -244,7 +244,7 @@ export function LandingPage() {
             <ul className="mt-8 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
               {visibleRestaurants.map((restaurant) => (
                 <li
-                  className="flex flex-col rounded-2xl border border-line bg-card p-6"
+                  className="flex flex-col rounded-2xl border border-line bg-card p-6 transition duration-150 hover:border-ink/25 hover:shadow-xs"
                   key={restaurant.slug}
                 >
                   <div className="flex items-start gap-4">

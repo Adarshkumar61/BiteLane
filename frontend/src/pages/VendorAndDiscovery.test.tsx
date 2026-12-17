@@ -233,7 +233,7 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
       expect.objectContaining({ includeUnavailable: true }),
     )
 
-    const addButtons = screen.getAllByRole('button', { name: 'Add to cart' })
+    const addButtons = screen.getAllByRole('button', { name: 'ADD' })
     expect(addButtons).toHaveLength(1)
     expect(addButtons[0]).not.toBeDisabled()
 
