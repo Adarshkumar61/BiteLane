@@ -27,19 +27,15 @@ def test_migration_0015_metadata_and_privileges() -> None:
 
     assert 'revision: str = "0015_revoke_security_definer_exec"' in source
     assert 'down_revision: Union[str, Sequence[str], None] = "0014_vendor_types"' in source
-    for fn_name in (
-        "public.handle_new_user()",
-        "public.handle_auth_user_email_updated()",
-        "public.rls_auto_enable()",
-    ):
-        assert f"REVOKE ALL ON FUNCTION {fn_name} FROM PUBLIC;" in source
-        assert f"REVOKE EXECUTE ON FUNCTION {fn_name} FROM anon;" in source
-        assert f"REVOKE EXECUTE ON FUNCTION {fn_name} FROM authenticated;" in source
-    assert "GRANT EXECUTE ON FUNCTION public.handle_new_user() TO supabase_auth_admin;" in source
-    assert (
-        "GRANT EXECUTE ON FUNCTION public.handle_auth_user_email_updated() TO supabase_auth_admin;"
-        in source
-    )
+    assert "current_schema()" in source
+    assert "quote_ident(v_schema) || '.' || quote_ident(v_fn_name) || '()'" in source
+    for fn_name in ("handle_new_user", "handle_auth_user_email_updated", "rls_auto_enable"):
+        assert f"'{fn_name}'" in source
+    assert "REVOKE ALL ON FUNCTION ' || v_qualified || ' FROM PUBLIC" in source
+    assert "REVOKE EXECUTE ON FUNCTION ' || v_qualified || ' FROM anon" in source
+    assert "REVOKE EXECUTE ON FUNCTION ' || v_qualified || ' FROM authenticated" in source
+    assert "GRANT EXECUTE ON FUNCTION ' || v_qualified || ' TO supabase_auth_admin" in source
+    assert "GRANT EXECUTE ON FUNCTION ' || v_qualified || ' TO PUBLIC" in source
 
 
 def test_migration_0015_sqlite_noop_round_trip() -> None:
