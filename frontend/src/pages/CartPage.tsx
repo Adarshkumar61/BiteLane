@@ -93,6 +93,7 @@ export function CartPage() {
   const [checkoutMessage, setCheckoutMessage] = useState<string | null>(null)
   const verificationInProgress = useRef(false)
   const checkoutStarting = useRef(false)
+  const activeCheckoutOpRef = useRef(0)
 
   const menuQuery = useQuery({
     queryKey: ['public-restaurant', 'checkout', restaurantSlug],
@@ -245,12 +246,30 @@ export function CartPage() {
     })
   }
 
-  async function openCheckout(attempt: PaymentAttempt, orderNumber: string | null) {
+  async function openCheckout(
+    attempt: PaymentAttempt,
+    orderNumber: string | null,
+    guard: {
+      opId: number
+      userId: string
+      expectedOrderId: string
+      expectedOrderKey: string | null
+      expectedPaymentKey: string
+      expectedPaymentId: string
+      expectedFingerprint: string
+    },
+  ) {
+    if (!isCheckoutStillCurrent(guard)) {
+      return
+    }
     if (!attempt.checkout) {
       setCheckoutMessage(paymentStatusMessage(attempt))
       return
     }
     await loadRazorpayCheckout()
+    if (!isCheckoutStillCurrent(guard)) {
+      return
+    }
     const options = {
       key: attempt.checkout.key,
       amount: attempt.checkout.amount,
@@ -282,6 +301,53 @@ export function CartPage() {
         failure,
       )
     })
+  }
+
+  function isCheckoutStillCurrent(params: {
+    opId: number
+    userId: string
+    expectedOrderId: string | null
+    expectedOrderKey: string | null
+    expectedPaymentKey?: string | null
+    expectedPaymentId?: string | null
+    expectedFingerprint: string
+  }): boolean {
+    if (activeCheckoutOpRef.current !== params.opId) {
+      return false
+    }
+    const latest = useCartStore.getState()
+    if (latest.items.length === 0) {
+      return false
+    }
+    if (latest.checkout.ownerId !== params.userId) {
+      return false
+    }
+    if (latest.checkout.orderId !== params.expectedOrderId) {
+      return false
+    }
+    if (latest.checkout.orderIdempotencyKey !== params.expectedOrderKey) {
+      return false
+    }
+    if (
+      params.expectedPaymentKey !== undefined &&
+      latest.checkout.paymentIdempotencyKey !== params.expectedPaymentKey
+    ) {
+      return false
+    }
+    if (
+      params.expectedPaymentId !== undefined &&
+      latest.checkout.paymentId !== params.expectedPaymentId
+    ) {
+      return false
+    }
+    const currentFingerprint = buildCartCheckoutFingerprint({
+      restaurantSlug: latest.restaurantSlug,
+      items: latest.items,
+      orderLocationType: latest.checkout.orderLocationType,
+      customerLocation: latest.checkout.customerLocation,
+      specialInstructions: latest.checkout.specialInstructions,
+    })
+    return currentFingerprint === params.expectedFingerprint
   }
 
   const effectiveLocationType = checkout.orderLocationType
@@ -364,19 +430,47 @@ export function CartPage() {
     }
 
     checkoutStarting.current = true
+    const opId = ++activeCheckoutOpRef.current
     setCheckoutBusy(true)
     setCheckoutError(null)
     setCheckoutMessage(null)
+
+    const userId = session.user.id
+    let guardState = {
+      opId,
+      userId,
+      expectedOrderId: null as string | null,
+      expectedOrderKey: null as string | null,
+      expectedFingerprint: '',
+    }
+
     try {
-      const userId = session.user.id
       let progress = useCartStore.getState().checkout
       if (progress.ownerId !== userId) {
         setCheckoutOwner(userId)
         progress = useCartStore.getState().checkout
       }
 
+      const initialState = useCartStore.getState()
+      let boundFingerprint = buildCartCheckoutFingerprint({
+        restaurantSlug: initialState.restaurantSlug,
+        items: initialState.items,
+        orderLocationType: initialState.checkout.orderLocationType,
+        customerLocation: initialState.checkout.customerLocation,
+        specialInstructions: initialState.checkout.specialInstructions,
+      })
+
       let orderId = progress.orderId
       let orderNumber = progress.orderNumber
+      let boundOrderKey = progress.orderIdempotencyKey
+      guardState = {
+        opId,
+        userId,
+        expectedOrderId: orderId,
+        expectedOrderKey: boundOrderKey,
+        expectedFingerprint: boundFingerprint,
+      }
+
       if (!orderId) {
         if (
           (selectedLocationType !== 'campus' && selectedLocationType !== 'outside') ||
@@ -387,17 +481,18 @@ export function CartPage() {
           )
         }
         const orderKey = progress.orderIdempotencyKey ?? createIdempotencyKey()
-        const requestItems = items.map((item) => ({
+        boundOrderKey = orderKey
+        const requestItems = initialState.items.map((item) => ({
           menu_item_id: item.menuItemId,
           quantity: item.quantity,
         }))
-        const requestFingerprint = buildCartCheckoutFingerprint({
-          restaurantSlug,
-          items,
-          orderLocationType: selectedLocationType,
-          customerLocation: validatedLocation,
-          specialInstructions: validatedInstructions,
-        })
+        guardState = {
+          opId,
+          userId,
+          expectedOrderId: null,
+          expectedOrderKey: orderKey,
+          expectedFingerprint: boundFingerprint,
+        }
         setCheckoutProgress({
           ownerId: userId,
           orderLocationType: selectedLocationType,
@@ -407,7 +502,7 @@ export function CartPage() {
         })
         const order = await createOrder(
           {
-            restaurant_slug: restaurantSlug,
+            restaurant_slug: initialState.restaurantSlug ?? restaurantSlug,
             items: requestItems,
             order_location_type: selectedLocationType,
             customer_location: validatedLocation,
@@ -417,56 +512,69 @@ export function CartPage() {
           },
           orderKey,
         )
-        const latestState = useCartStore.getState()
-        const currentFingerprint = buildCartCheckoutFingerprint({
-          restaurantSlug: latestState.restaurantSlug,
-          items: latestState.items,
-          orderLocationType: latestState.checkout.orderLocationType,
-          customerLocation: latestState.checkout.customerLocation,
-          specialInstructions: latestState.checkout.specialInstructions,
-        })
-        if (currentFingerprint !== requestFingerprint) {
-          detachOrderForModification({
-            ownerId: userId,
-            orderId: order.id,
-            orderNumber: order.order_number,
-            paymentId: null,
-          })
-          setCheckoutMessage(
-            `Order ${order.order_number} was created before your cart changes. Continue to payment below to place a new order for your updated cart.`,
-          )
+        if (!isCheckoutStillCurrent(guardState)) {
+          const latestState = useCartStore.getState()
+          if (latestState.items.length > 0 && latestState.checkout.ownerId === userId) {
+            detachOrderForModification({
+              ownerId: userId,
+              orderId: order.id,
+              orderNumber: order.order_number,
+              paymentId: null,
+            })
+            setCheckoutMessage(
+              `Order ${order.order_number} was created before your cart changes. Continue to payment below to place a new order for your updated cart.`,
+            )
+          }
           return
         }
         orderId = order.id
         orderNumber = order.order_number
+        const resolvedLocation = order.customer_location ?? validatedLocation
+        const resolvedInstructions = order.special_instructions ?? validatedInstructions
+        const resolvedLocationType = order.order_location_type ?? selectedLocationType
+        boundFingerprint = buildCartCheckoutFingerprint({
+          restaurantSlug: useCartStore.getState().restaurantSlug,
+          items: useCartStore.getState().items,
+          orderLocationType: resolvedLocationType,
+          customerLocation: resolvedLocation,
+          specialInstructions: resolvedInstructions,
+        })
+        guardState = {
+          opId,
+          userId,
+          expectedOrderId: orderId,
+          expectedOrderKey: orderKey,
+          expectedFingerprint: boundFingerprint,
+        }
         setCheckoutProgress({
           orderId,
           orderNumber,
-          orderLocationType: order.order_location_type ?? selectedLocationType,
-          customerLocation: order.customer_location ?? validatedLocation,
-          specialInstructions: order.special_instructions ?? validatedInstructions,
+          orderLocationType: resolvedLocationType,
+          customerLocation: resolvedLocation,
+          specialInstructions: resolvedInstructions,
         })
       }
       if (!orderId) {
         throw new Error('Order creation did not return an order ID.')
       }
 
+      progress = useCartStore.getState().checkout
       let attempt: PaymentAttempt | undefined
       if (progress.paymentId && progress.orderId === orderId) {
-        attempt = await fetchPaymentAttempt(orderId, progress.paymentId)
+        const fetchedAttempt = await fetchPaymentAttempt(orderId, progress.paymentId)
+        queryClient.setQueryData(
+          ['payment-attempt', userId, orderId, fetchedAttempt.id],
+          fetchedAttempt,
+        )
+        if (!isCheckoutStillCurrent(guardState)) {
+          return
+        }
+        attempt = fetchedAttempt
         if (attempt.attempt_status === 'success') {
-          queryClient.setQueryData(
-            ['payment-attempt', userId, orderId, attempt.id],
-            attempt,
-          )
           applyPaymentAttempt(attempt)
           return
         }
         if (attempt.attempt_status === 'late_captured' || attempt.requires_reconciliation) {
-          queryClient.setQueryData(
-            ['payment-attempt', userId, orderId, attempt.id],
-            attempt,
-          )
           applyPaymentAttempt(attempt)
           return
         }
@@ -479,48 +587,83 @@ export function CartPage() {
           return
         }
         if (attempt.attempt_status === 'failed') {
-          progress = {
-            ...progress,
-            paymentId: null,
-            paymentIdempotencyKey: createIdempotencyKey(),
-          }
+          const rotatedKey = createIdempotencyKey()
           setCheckoutProgress({
             paymentId: null,
-            paymentIdempotencyKey: progress.paymentIdempotencyKey,
+            paymentIdempotencyKey: rotatedKey,
           })
+          progress = useCartStore.getState().checkout
         }
       }
 
+      if (!isCheckoutStillCurrent(guardState)) {
+        return
+      }
+
+      let activePaymentKey = progress.paymentIdempotencyKey
       if (!attempt || attempt.attempt_status === 'failed') {
-        const paymentKey =
-          progress.paymentIdempotencyKey ?? createIdempotencyKey()
+        const paymentKey = progress.paymentIdempotencyKey ?? createIdempotencyKey()
+        activePaymentKey = paymentKey
         setCheckoutProgress({
           ownerId: userId,
           orderId,
           orderNumber,
           paymentIdempotencyKey: paymentKey,
         })
-        attempt = await startPaymentAttempt(orderId, paymentKey)
+        const startedAttempt = await startPaymentAttempt(orderId, paymentKey)
+        queryClient.setQueryData(
+          ['payment-attempt', userId, orderId, startedAttempt.id],
+          startedAttempt,
+        )
+        if (
+          !isCheckoutStillCurrent({
+            ...guardState,
+            expectedPaymentKey: paymentKey,
+          })
+        ) {
+          return
+        }
+        attempt = startedAttempt
+        setCheckoutProgress({ paymentId: attempt.id })
+      } else {
         queryClient.setQueryData(
           ['payment-attempt', userId, orderId, attempt.id],
           attempt,
         )
-        setCheckoutProgress({ paymentId: attempt.id })
       }
 
       if (!attempt) {
         throw new Error('Payment status could not be loaded. Please try again.')
       }
-      queryClient.setQueryData(
-        ['payment-attempt', userId, orderId, attempt.id],
-        attempt,
-      )
+      const finalPaymentKey =
+        activePaymentKey ?? useCartStore.getState().checkout.paymentIdempotencyKey
+      if (
+        !finalPaymentKey ||
+        !isCheckoutStillCurrent({
+          ...guardState,
+          expectedPaymentKey: finalPaymentKey,
+          expectedPaymentId: attempt.id,
+        })
+      ) {
+        return
+      }
       if (attempt.attempt_status === 'success') {
         applyPaymentAttempt(attempt)
         return
       }
-      await openCheckout(attempt, orderNumber)
+      await openCheckout(attempt, orderNumber, {
+        opId,
+        userId,
+        expectedOrderId: orderId,
+        expectedOrderKey: boundOrderKey,
+        expectedPaymentKey: finalPaymentKey,
+        expectedPaymentId: attempt.id,
+        expectedFingerprint: boundFingerprint,
+      })
     } catch (error) {
+      if (!isCheckoutStillCurrent(guardState)) {
+        return
+      }
       if (error instanceof ApiError && error.status === 404) {
         resetCheckout()
       }
@@ -530,8 +673,10 @@ export function CartPage() {
           : 'Checkout could not be started. Please try again.',
       )
     } finally {
-      checkoutStarting.current = false
-      setCheckoutBusy(false)
+      if (activeCheckoutOpRef.current === opId) {
+        checkoutStarting.current = false
+        setCheckoutBusy(false)
+      }
     }
   }
 

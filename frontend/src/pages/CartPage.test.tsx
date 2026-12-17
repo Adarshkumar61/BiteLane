@@ -658,4 +658,277 @@ describe('CartPage pickup location and checkout safety', () => {
     expect(screen.queryByText('Locked for this order')).not.toBeInTheDocument()
     expect(screen.getByLabelText('Special instructions (optional)')).toBeEnabled()
   })
+
+  it('aborts attaching stale order/payment IDs when cart changes while createOrder is pending', async () => {
+    const user = userEvent.setup()
+    let resolveOrder!: (order: CustomerOrder) => void
+    vi.mocked(createOrder).mockImplementationOnce(
+      () =>
+        new Promise<CustomerOrder>((resolve) => {
+          resolveOrder = resolve
+        }),
+    )
+
+    renderCartPage(customerSession)
+    await screen.findByText('Veg Bowl')
+    await user.click(screen.getByRole('radio', { name: 'Campus' }))
+    fireEvent.change(
+      screen.getByLabelText('Where inside campus should the restaurant meet you?'),
+      { target: { value: 'Main Gate' } },
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Continue to payment' }))
+    await waitFor(() => {
+      expect(createOrder).toHaveBeenCalledTimes(1)
+    })
+
+    // Customer edits quantity while createOrder is still in flight.
+    await user.click(screen.getByRole('button', { name: 'Increase quantity of Veg Bowl' }))
+    expect(useCartStore.getState().items).toEqual([{ menuItemId: 'item-1', quantity: 2 }])
+
+    resolveOrder({
+      id: 'order-inflight',
+      order_number: 'BL-INFLIGHT',
+      restaurant: { name: 'Campus Cafe', slug: 'campus-cafe' },
+      subtotal: '80.00',
+      commission_amount: '4.00',
+      restaurant_amount: '76.00',
+      total_amount: '80.00',
+      order_status: 'pending_acceptance',
+      payment_status: 'pending',
+      order_location_type: 'campus',
+      customer_location: 'Main Gate',
+      special_instructions: null,
+      created_at: '2026-12-05T10:00:00Z',
+      updated_at: '2026-12-05T10:00:00Z',
+      items: [],
+    })
+
+    expect(
+      await screen.findByText(/Order BL-INFLIGHT was created before your cart changes\./),
+    ).toBeInTheDocument()
+    expect(useCartStore.getState().checkout.orderId).toBeNull()
+    expect(useCartStore.getState().checkout.orderIdempotencyKey).toBeNull()
+    expect(useCartStore.getState().checkout.paymentId).toBeNull()
+    expect(useCartStore.getState().previousOrder?.orderId).toBe('order-inflight')
+    expect(startPaymentAttempt).not.toHaveBeenCalled()
+    expect(openRazorpayCheckout).not.toHaveBeenCalled()
+  })
+
+  it('does not persist returned paymentId or open Razorpay when cart changes while startPaymentAttempt is pending', async () => {
+    const user = userEvent.setup()
+    useCartStore.setState({
+      restaurantSlug: 'campus-cafe',
+      items: [{ menuItemId: 'item-1', quantity: 1 }],
+      checkout: {
+        ownerId: 'customer-1',
+        orderLocationType: 'campus',
+        customerLocation: 'Library Courtyard',
+        specialInstructions: '',
+        orderIdempotencyKey: 'order-key-start-race',
+        orderId: 'order-start-race',
+        orderNumber: 'BL-STARTRACE',
+        paymentIdempotencyKey: null,
+        paymentId: null,
+      },
+      previousOrder: null,
+    })
+
+    let resolveAttempt!: (attempt: PaymentAttempt) => void
+    vi.mocked(startPaymentAttempt).mockImplementationOnce(
+      () =>
+        new Promise<PaymentAttempt>((resolve) => {
+          resolveAttempt = resolve
+        }),
+    )
+
+    renderCartPage(customerSession)
+    await screen.findByText('Veg Bowl')
+    await user.click(screen.getByRole('button', { name: 'Continue secure checkout' }))
+    await waitFor(() => {
+      expect(startPaymentAttempt).toHaveBeenCalledWith('order-start-race', 'idem-key-1')
+    })
+
+    // Customer toggles quantity 1 -> 2 -> 1 while startPaymentAttempt is awaiting.
+    await user.click(screen.getByRole('button', { name: 'Increase quantity of Veg Bowl' }))
+    await user.click(screen.getByRole('button', { name: 'Decrease quantity of Veg Bowl' }))
+
+    resolveAttempt({
+      id: 'pay-stale-response',
+      order_id: 'order-start-race',
+      attempt_status: 'pending',
+      order_status: 'pending_acceptance',
+      order_payment_status: 'pending',
+      amount: '80.00',
+      currency: 'INR',
+      expires_at: '2026-12-05T10:10:00Z',
+      checkout: {
+        key: 'rzp_test_key',
+        order_id: 'order_rzp_stale',
+        amount: 8000,
+        currency: 'INR',
+      },
+      requires_reconciliation: false,
+      message: null,
+    })
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Continue to payment' })).toBeEnabled()
+    })
+    expect(useCartStore.getState().checkout.paymentId).toBeNull()
+    expect(useCartStore.getState().checkout.paymentIdempotencyKey).toBeNull()
+    expect(useCartStore.getState().checkout.orderId).toBeNull()
+    expect(useCartStore.getState().previousOrder?.orderId).toBe('order-start-race')
+    expect(loadRazorpayCheckout).not.toHaveBeenCalled()
+    expect(openRazorpayCheckout).not.toHaveBeenCalled()
+  })
+
+  it('ignores stale fetchPaymentAttempt result without wiping edited pickup details or calling startPaymentAttempt', async () => {
+    const user = userEvent.setup()
+    useCartStore.setState({
+      restaurantSlug: 'campus-cafe',
+      items: [{ menuItemId: 'item-1', quantity: 1 }],
+      checkout: {
+        ownerId: 'customer-1',
+        orderLocationType: 'campus',
+        customerLocation: 'Hostel 4',
+        specialInstructions: '',
+        orderIdempotencyKey: 'order-key-fetch-race',
+        orderId: 'order-fetch-race',
+        orderNumber: 'BL-FETCHRACE',
+        paymentIdempotencyKey: 'pay-key-old',
+        paymentId: 'pay-old',
+      },
+      previousOrder: null,
+    })
+
+    let resolveFetch!: (attempt: PaymentAttempt) => void
+    vi.mocked(fetchPaymentAttempt)
+      .mockResolvedValueOnce({
+        id: 'pay-old',
+        order_id: 'order-fetch-race',
+        attempt_status: 'pending',
+        order_status: 'pending_acceptance',
+        order_payment_status: 'pending',
+        amount: '80.00',
+        currency: 'INR',
+        expires_at: '2026-12-05T10:10:00Z',
+        checkout: null,
+        requires_reconciliation: false,
+        message: null,
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise<PaymentAttempt>((resolve) => {
+            resolveFetch = resolve
+          }),
+      )
+
+    renderCartPage(customerSession)
+    await screen.findByText('Veg Bowl')
+    await screen.findByText('Payment status: pending.')
+    await user.click(screen.getByRole('button', { name: 'Continue secure checkout' }))
+    await waitFor(() => {
+      expect(fetchPaymentAttempt).toHaveBeenCalledTimes(2)
+    })
+
+    // Switch pickup location while fetchPaymentAttempt is pending.
+    await user.click(screen.getByRole('radio', { name: 'Outside Campus' }))
+    fireEvent.change(
+      screen.getByLabelText('Where outside campus should the restaurant meet you?'),
+      { target: { value: 'New East Gate' } },
+    )
+
+    // Even if old attempt was expired or failed, it must not clear edited location or start a payment.
+    resolveFetch({
+      id: 'pay-old',
+      order_id: 'order-fetch-race',
+      attempt_status: 'expired',
+      order_status: 'expired',
+      order_payment_status: 'failed',
+      amount: '80.00',
+      currency: 'INR',
+      expires_at: '2026-12-05T09:00:00Z',
+      checkout: null,
+      requires_reconciliation: false,
+      message: 'Expired',
+    })
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Continue to payment' })).toBeEnabled()
+    })
+    expect(useCartStore.getState().checkout.orderLocationType).toBe('outside')
+    expect(useCartStore.getState().checkout.customerLocation).toBe('New East Gate')
+    expect(useCartStore.getState().checkout.orderId).toBeNull()
+    expect(startPaymentAttempt).not.toHaveBeenCalled()
+    expect(openRazorpayCheckout).not.toHaveBeenCalled()
+  })
+
+  it('prevents Razorpay Checkout from opening if cart is edited while loadRazorpayCheckout resolves', async () => {
+    const user = userEvent.setup()
+    useCartStore.setState({
+      restaurantSlug: 'campus-cafe',
+      items: [{ menuItemId: 'item-1', quantity: 1 }],
+      checkout: {
+        ownerId: 'customer-1',
+        orderLocationType: 'campus',
+        customerLocation: 'Library Courtyard',
+        specialInstructions: '',
+        orderIdempotencyKey: 'order-key-rzp-race',
+        orderId: 'order-rzp-race',
+        orderNumber: 'BL-RZPRACE',
+        paymentIdempotencyKey: null,
+        paymentId: null,
+      },
+      previousOrder: null,
+    })
+
+    const rzpRaceAttempt: PaymentAttempt = {
+      id: 'pay-rzp-race',
+      order_id: 'order-rzp-race',
+      attempt_status: 'pending',
+      order_status: 'pending_acceptance',
+      order_payment_status: 'pending',
+      amount: '80.00',
+      currency: 'INR',
+      expires_at: '2026-12-05T10:10:00Z',
+      checkout: {
+        key: 'rzp_test_key',
+        order_id: 'order_provider_race',
+        amount: 8000,
+        currency: 'INR',
+      },
+      requires_reconciliation: false,
+      message: null,
+    }
+    vi.mocked(fetchPaymentAttempt).mockResolvedValue(rzpRaceAttempt)
+    vi.mocked(startPaymentAttempt).mockResolvedValueOnce(rzpRaceAttempt)
+
+    let resolveSdk!: () => void
+    vi.mocked(loadRazorpayCheckout).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSdk = resolve
+        }),
+    )
+
+    renderCartPage(customerSession)
+    await screen.findByText('Veg Bowl')
+    await user.click(screen.getByRole('button', { name: 'Continue secure checkout' }))
+    await waitFor(() => {
+      expect(loadRazorpayCheckout).toHaveBeenCalledTimes(1)
+    })
+
+    // Edit special instructions while checkout script is loading.
+    fireEvent.change(screen.getByLabelText('Special instructions (optional)'), {
+      target: { value: 'Call at gate' },
+    })
+
+    resolveSdk()
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Continue to payment' })).toBeEnabled()
+    })
+    expect(openRazorpayCheckout).not.toHaveBeenCalled()
+    expect(useCartStore.getState().checkout.paymentId).toBeNull()
+  })
 })
