@@ -104,7 +104,7 @@ npm run build
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0014_vendor_types` (building on `0013_admin_audit_logs`). Connected Supabase staging was previously observed at `0013_admin_audit_logs` (missing `0014_vendor_types`), while older un-upgraded environments may still sit at earlier revisions. Always inspect `alembic current` against the target database, do not assume remote databases have applied pending migrations, and do not run migrations against Supabase during local documentation or validation tasks.
+Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0014_vendor_types` (building on `0013_admin_audit_logs`); connected Supabase staging has already been verified at `0014_vendor_types`, while production rollout remains pending. Always inspect `alembic current` against target databases, do not assume unverified environments have applied pending migrations, and do not run migrations against Supabase during local documentation or validation tasks.
 
 ### Pickup verification configuration (Phase E)
 
@@ -173,7 +173,7 @@ The frontend homepage (`/`) loads the public vendor list with category tabs (`Al
 
 ## Customer cart and order foundation
 
-The public menu page allows adding items to a persisted, single-restaurant cart. Cart storage contains only the restaurant slug, menu-item IDs, and quantities; displayed prices are loaded from the public menu and are not authoritative. Replacing a different restaurant's cart requires confirmation. Quantity is limited to 1–99 per item. Removed/unavailable menu items can be removed from the cart, and the cart can be cleared.
+The public menu page allows adding items to a persisted, single-restaurant cart (`bitelane-customer-cart`). Cart storage contains only the restaurant slug, menu-item IDs, and quantities; displayed prices are loaded from the public menu and are not authoritative. Replacing a different restaurant's cart requires confirmation. Frontend cart quantity is limited to 1–20 per item (`MAX_ITEM_QUANTITY = 20`), while the backend `POST /orders` API retains its `1–99` validation limit. Removed/unavailable menu items can be removed from the cart, and the cart can be cleared.
 
 `/cart` is available to guests and signed-in customers. Guests receive a sign-in action before order creation. Signed-in customers must select a pickup location type (`campus` or `outside`) and enter a mandatory `customer_location` pickup point before creating an order; both options remain restaurant pickup only (no delivery). Selected location state is persisted with checkout progress and locked once order creation starts so payment retries cannot silently alter an order's location or create a duplicate order.
 
@@ -472,14 +472,14 @@ Production requirements & test boundaries:
 - **Important caveats / pending external configuration**:
   - Live Razorpay Route settlements/payouts are not configured (`razorpay_route_configured: false`); commission summaries reflect recorded ledger entries only.
   - Persistent `admin_audit_logs` records begin at migration `0013_admin_audit_logs`; earlier pre-`0013` admin decisions were not captured separately and are not fabricated.
-  - Staging and production rollouts require running any pending Alembic revisions through `0014_vendor_types` on the target PostgreSQL/Supabase instance (`alembic current` must match `0014_vendor_types`) and verifying live Razorpay/VAPID/Supabase credentials.
+  - Staging has already been verified at `0014_vendor_types`; production rollout requires running any pending Alembic revisions through `0014_vendor_types` (`alembic current` must match `0014_vendor_types`) and verifying live Razorpay/VAPID/Supabase credentials before deploying code referencing `restaurants.vendor_type`.
 
 ## Local Development vs. Staging & Production Validation
 
 Do **not** treat local API/UI checks or mocked automated tests as staging or production verification:
 
 - **Local development validation (isolated / mocked)**: Exercises local Vite + FastAPI endpoints and automated `pytest` / `vitest` runs using isolated SQLite and mocked Razorpay HTTP transport (`httpx.MockTransport`) / mocked Checkout callbacks.
-- **Staging validation (pending full rollout)**: Exercises live Supabase Auth, PostgreSQL schema at `0014_vendor_types`, Supabase Realtime private Broadcast RLS, Web Push delivery, and Razorpay Test Mode webhooks against an identified staging Supabase project.
+- **Staging validation (migration verified; live runtime checks pending)**: Staging PostgreSQL schema has been verified at `0014_vendor_types`; end-to-end live verification of payments, signed Razorpay webhooks, Supabase Realtime private Broadcast delivery, and external Web Push notifications against staging remains pending.
 - **Production validation (pending deployment)**: Live Vercel frontend, managed FastAPI backend, `app.worker`, live Razorpay keys/webhooks, and real production checkout remain unverified and must not be claimed complete prior to deployment verification.
 
 ### Recorded Local Validation (`2026-12-17`)
@@ -502,8 +502,8 @@ Do **not** treat local API/UI checks or mocked automated tests as staging or pro
 
 ### Customer UI/UX, Performance & Privacy Upgrade (`2026-12-17`)
 
-- **Interactive Menu Stepper & Persistent Cart Limits (`frontend/src/stores/cart-store.ts`)**: Public menu cards render a clear `ADD` button that transitions immediately into a centered `[ − qty + ]` stepper capped at `MAX_ITEM_QUANTITY = 20` per item (`1..20` integers). Decrementing from `1` removes the item and clears temporary checkout selection when empty. Persisted Zustand `bitelane-cart-storage` (`version: 5`) sanitizes malformed or out-of-range persisted quantities during hydration while retaining valid guest cart items across refreshes, and backend `POST /orders` keeps its existing `1–99` validation contract unchanged.
-- **Sticky Floating Cart Bar (`frontend/src/components/cart/StickyCartBar.tsx`, `frontend/src/lib/cart-ui.ts`)**: Displays item count, live TanStack Query food subtotal (never cached localStorage prices), and `View Cart` CTA while browsing discovery/menu pages, and stays hidden on `/cart`, authentication, restaurant, and admin routes.
+- **Interactive Menu Stepper & Persistent Cart Limits (`frontend/src/stores/cart-store.ts`)**: Public menu cards render a clear `ADD` button that transitions immediately into a centered `[ − qty + ]` stepper capped at `MAX_ITEM_QUANTITY = 20` per item (`1–20` integers). Decrementing from `1` removes the item and clears temporary checkout selection when empty. Persisted Zustand storage key `bitelane-customer-cart` (`version: 5`) sanitizes malformed or out-of-range persisted quantities during hydration while retaining valid guest cart items across refreshes, while backend `POST /orders` retains its `1–99` validation limit unchanged.
+- **Sticky Floating Cart Bar (`frontend/src/components/cart/StickyCartBar.tsx`, `frontend/src/lib/cart-ui.ts`)**: Displays item count, live TanStack Query food subtotal only when every cart item resolves to an available menu item (never showing partial subtotals or persisted prices), a clear `Price unverified` / review notice when any cart item is unavailable or missing, and a `View Cart` CTA while browsing discovery/menu pages; stays hidden on `/cart`, authentication, restaurant, and admin routes.
 - **Product Thumbnails & Smart Category Fallbacks (`frontend/src/components/menu/ItemThumbnail.tsx`)**: Fixed `80×80` (`h-20 w-20`) `object-cover` square frames with `loading="lazy"`, `decoding="async"`, loading skeleton overlays cleared on `onLoad`, and `onError` SVG fallbacks mapped by item/category across Maggi & instant snacks, chai & coffee, beverages, biscuits & chips, street food, and soaps & daily essentials.
 - **Staging PostgreSQL RLS & Authorization Verification (read-only)**: Inspected staging project `dzrnmzouodvgwxeqcmzd` via read-only `supabase_mcp` queries; all `16` `public.*` tables have `relrowsecurity = true` with `0` client policies (blocking direct PostgREST access), while FastAPI queries run via `DATABASE_URL` as the table owner/pooler role and enforce `Order.customer_id` isolation in `backend/app/api/orders.py` and `backend/app/api/payments.py` (verified in `backend/tests/test_customer_privacy_security.py`).
 

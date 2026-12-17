@@ -13,6 +13,37 @@ import { shouldShowStickyCartBar } from '@/lib/cart-ui'
 import { amountToPaise, formatPaise } from '@/lib/money'
 import { useCartStore } from '@/stores/cart-store'
 
+function computeStickyCartEstimate(
+  menuData: Awaited<ReturnType<typeof fetchPublicRestaurant>> | undefined,
+  items: ReadonlyArray<{ menuItemId: string; quantity: number }>,
+): { estimatedTotalPaise: bigint | null; hasUnresolvedPrices: boolean } {
+  if (!menuData || items.length === 0) {
+    return { estimatedTotalPaise: null, hasUnresolvedPrices: false }
+  }
+  const priceById = new Map<string, string>()
+  for (const category of menuData.categories) {
+    for (const item of category.items) {
+      if (item.is_available !== false) {
+        priceById.set(item.id, item.price)
+      }
+    }
+  }
+  for (const item of menuData.uncategorized_items) {
+    if (item.is_available !== false) {
+      priceById.set(item.id, item.price)
+    }
+  }
+  let total = 0n
+  for (const cartItem of items) {
+    const unitPrice = priceById.get(cartItem.menuItemId)
+    if (unitPrice === undefined) {
+      return { estimatedTotalPaise: null, hasUnresolvedPrices: true }
+    }
+    total += amountToPaise(unitPrice) * BigInt(cartItem.quantity)
+  }
+  return { estimatedTotalPaise: total, hasUnresolvedPrices: false }
+}
+
 export function StickyCartBar() {
   const location = useLocation()
   const restaurantSlug = useCartStore((state) => state.restaurantSlug)
@@ -37,34 +68,11 @@ export function StickyCartBar() {
     gcTime: PUBLIC_DISCOVERY_GC_TIME_MS,
   })
 
-  const estimatedTotalPaise = useMemo(() => {
-    if (!menuQuery.data) {
-      return null
-    }
-    const priceById = new Map<string, string>()
-    for (const category of menuQuery.data.categories) {
-      for (const item of category.items) {
-        if (item.is_available !== false) {
-          priceById.set(item.id, item.price)
-        }
-      }
-    }
-    for (const item of menuQuery.data.uncategorized_items) {
-      if (item.is_available !== false) {
-        priceById.set(item.id, item.price)
-      }
-    }
-    let total = 0n
-    let resolvedAny = false
-    for (const cartItem of items) {
-      const unitPrice = priceById.get(cartItem.menuItemId)
-      if (unitPrice !== undefined) {
-        total += amountToPaise(unitPrice) * BigInt(cartItem.quantity)
-        resolvedAny = true
-      }
-    }
-    return resolvedAny ? total : null
-  }, [items, menuQuery.data])
+  const menuData = menuQuery.data
+  const { estimatedTotalPaise, hasUnresolvedPrices } = useMemo(
+    () => computeStickyCartEstimate(menuData, items),
+    [items, menuData],
+  )
 
   if (!visible) {
     return null
@@ -93,11 +101,20 @@ export function StickyCartBar() {
                     {' · '}
                     <span>{formatPaise(estimatedTotalPaise)}</span>
                   </>
+                ) : hasUnresolvedPrices ? (
+                  <>
+                    {' · '}
+                    <span>Price unverified</span>
+                  </>
                 ) : null}
               </p>
               <p className="mt-0.5 truncate text-xs text-paper/75">
                 {menuQuery.data?.restaurant.name ?? restaurantSlug ?? 'Selected kitchen'}
-                {estimatedTotalPaise === null ? ' · Price verified at checkout' : ' · Est. payable'}
+                {hasUnresolvedPrices
+                  ? ' · Some items unavailable or unpriced — review in cart'
+                  : estimatedTotalPaise === null
+                    ? ' · Price verified at checkout'
+                    : ' · Est. payable'}
               </p>
             </div>
           </div>

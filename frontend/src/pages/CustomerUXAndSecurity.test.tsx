@@ -194,4 +194,63 @@ describe('Customer UI/UX upgrades: ADD stepper, sticky cart bar, thumbnails, and
       expect(container.querySelector('svg')).not.toBeNull()
     }
   })
+
+  it('does not display a partial subtotal when cart contains an unavailable or missing menu item', async () => {
+    vi.mocked(fetchPublicRestaurants).mockResolvedValue([sampleVendor])
+    vi.mocked(fetchPublicRestaurant).mockResolvedValue(sampleMenu)
+
+    // Pre-populate mixed persisted cart: one available (₹40) + one unavailable (item-chai).
+    useCartStore.setState({
+      restaurantSlug: 'mart-nine',
+      items: [
+        { menuItemId: 'item-maggi', quantity: 1 },
+        { menuItemId: 'item-chai', quantity: 1 },
+      ],
+    })
+
+    const { rerender } = render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider value={makeGuestAuth()}>
+          <MemoryRouter initialEntries={['/']}>
+            <Routes>
+              <Route path="/" element={<LandingPage />} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    const cartBar = await screen.findByRole('region', { name: 'Cart summary' })
+    expect(await within(cartBar).findByText('Price unverified')).toBeInTheDocument()
+    expect(cartBar).toHaveTextContent('2 items')
+    expect(cartBar).toHaveTextContent('Some items unavailable or unpriced — review in cart')
+    expect(cartBar).not.toHaveTextContent('₹40.00')
+    expect(cartBar).not.toHaveTextContent('₹50.00')
+    expect(cartBar).not.toHaveTextContent('Est. payable')
+
+    // Also verify missing menu item ID alongside an available item omits partial subtotal.
+    useCartStore.setState({
+      restaurantSlug: 'mart-nine',
+      items: [
+        { menuItemId: 'item-maggi', quantity: 1 },
+        { menuItemId: 'item-does-not-exist', quantity: 2 },
+      ],
+    })
+    rerender(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider value={makeGuestAuth()}>
+          <MemoryRouter initialEntries={['/']}>
+            <Routes>
+              <Route path="/" element={<LandingPage />} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    const updatedBar = await screen.findByRole('region', { name: 'Cart summary' })
+    expect(updatedBar).toHaveTextContent('3 items')
+    expect(updatedBar).toHaveTextContent('Price unverified')
+    expect(updatedBar).not.toHaveTextContent('₹40.00')
+  })
 })
