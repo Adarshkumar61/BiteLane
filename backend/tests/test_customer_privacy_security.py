@@ -294,3 +294,79 @@ def test_strict_customer_order_pickup_and_payment_isolation(privacy_env) -> None
     assert "+919876543210" not in rest_order_res.text
     assert expected_code_a not in str(rest_order_res.json().get("pickup_code", ""))
     assert "pickup_code" not in rest_order_res.json()
+
+
+def test_modified_cart_creates_separate_order_without_mutating_existing_order_snapshot(privacy_env) -> None:
+    client: TestClient = privacy_env["client"]
+    session_factory = privacy_env["session_factory"]
+    state: dict[str, Any] = privacy_env["state"]
+
+    with session_factory() as session:
+        customer_id = _create_user(session, phone="+919876543219")
+        restaurant = Restaurant(
+            name="Snapshot Cafe",
+            slug="snapshot-cafe",
+            vendor_type=VendorType.SHOP.value,
+            status=RestaurantStatus.APPROVED.value,
+        )
+        session.add(restaurant)
+        session.flush()
+        item = MenuItem(
+            restaurant_id=restaurant.id,
+            name="Masala Maggi",
+            price=Decimal("40.00"),
+            is_available=True,
+        )
+        session.add(item)
+        session.commit()
+        item_id = item.id
+
+    state["user_id"] = customer_id
+    first_order_res = client.post(
+        "/orders",
+        json={
+            "restaurant_slug": "snapshot-cafe",
+            "items": [{"menu_item_id": str(item_id), "quantity": 1}],
+            "order_location_type": "campus",
+            "customer_location": "Main Gate",
+        },
+        headers={"Idempotency-Key": "snap-order-1"},
+    )
+    assert first_order_res.status_code == 201
+    first_order_id = first_order_res.json()["id"]
+
+    # Reusing the same idempotency key for a modified cart fails safely (no silent update).
+    conflict_res = client.post(
+        "/orders",
+        json={
+            "restaurant_slug": "snapshot-cafe",
+            "items": [{"menu_item_id": str(item_id), "quantity": 2}],
+            "order_location_type": "outside",
+            "customer_location": "East Gate",
+        },
+        headers={"Idempotency-Key": "snap-order-1"},
+    )
+    assert conflict_res.status_code == 409
+
+    # A modified cart with a fresh idempotency key creates an independent order while Order 1 remains immutable.
+    second_order_res = client.post(
+        "/orders",
+        json={
+            "restaurant_slug": "snapshot-cafe",
+            "items": [{"menu_item_id": str(item_id), "quantity": 2}],
+            "order_location_type": "outside",
+            "customer_location": "East Gate",
+        },
+        headers={"Idempotency-Key": "snap-order-2"},
+    )
+    assert second_order_res.status_code == 201
+    assert second_order_res.json()["id"] != first_order_id
+    assert second_order_res.json()["subtotal"] == "80.00"
+    assert second_order_res.json()["order_location_type"] == "outside"
+    assert second_order_res.json()["customer_location"] == "East Gate"
+
+    first_snapshot = client.get(f"/orders/{first_order_id}").json()
+    assert first_snapshot["subtotal"] == "40.00"
+    assert first_snapshot["order_location_type"] == "campus"
+    assert first_snapshot["customer_location"] == "Main Gate"
+    assert first_snapshot["items"][0]["quantity"] == 1

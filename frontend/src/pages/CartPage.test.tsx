@@ -75,6 +75,13 @@ const sampleMenu: PublicRestaurantMenu = {
           price: '80.00',
           image_url: null,
         },
+        {
+          id: 'item-2',
+          name: 'Masala Chai',
+          description: 'Hot spiced tea',
+          price: '20.00',
+          image_url: null,
+        },
       ],
     },
   ],
@@ -277,7 +284,7 @@ describe('CartPage pickup location and checkout safety', () => {
     expect(useCartStore.getState().checkout.orderId).toBeNull()
   })
 
-  it('hydrates persisted location, locks location across lost order responses and payment retries', async () => {
+  it('hydrates persisted location, keeps controls unlocked after lost order responses, and reuses idempotency key when unmodified', async () => {
     const user = userEvent.setup()
     localStorage.setItem(
       'bitelane-customer-cart',
@@ -346,15 +353,20 @@ describe('CartPage pickup location and checkout safety', () => {
     await user.click(screen.getByRole('button', { name: 'Continue to payment' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Network response lost')
 
-    // Once the order request started, both location and cart mutation controls are locked.
-    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument()
-    expect(screen.getByText('Opposite East Gate, College Road')).toBeInTheDocument()
-    expect(screen.getByText('Locked for this order')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Clear cart' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Remove' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Increase quantity of Veg Bowl' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Decrease quantity of Veg Bowl' })).toBeDisabled()
+    // Controls and pickup location remain completely unlocked even after an order attempt started.
+    expect(screen.queryByText('Locked for this order')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Cart items are locked while an order request or payment is in progress.'),
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('radiogroup', { name: 'Pickup location type' })).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'Campus' })).toBeEnabled()
+    expect(screen.getByRole('radio', { name: 'Outside Campus' })).toBeEnabled()
+    expect(outsideInput).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Clear cart' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Remove' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Increase quantity of Veg Bowl' })).toBeEnabled()
 
+    // Retrying without changing cart or location reuses the same idempotency key.
     await user.click(screen.getByRole('button', { name: 'Continue to payment' }))
     await waitFor(() => {
       expect(createOrder).toHaveBeenCalledTimes(2)
@@ -369,15 +381,18 @@ describe('CartPage pickup location and checkout safety', () => {
       },
       'idem-key-1',
     )
-    expect(screen.getByText('Locked for this order')).toBeInTheDocument()
+    expect(screen.queryByText('Locked for this order')).not.toBeInTheDocument()
     expect(fetchOrder).not.toHaveBeenCalled()
   })
 
-  it('locks cart controls for existing orders across rerenders and uncertain payment verification', async () => {
+  it('keeps cart and pickup location editable when an earlier order/payment attempt exists and places a separate order after edits', async () => {
     const user = userEvent.setup()
     useCartStore.setState({
       restaurantSlug: 'campus-cafe',
-      items: [{ menuItemId: 'item-1', quantity: 2 }],
+      items: [
+        { menuItemId: 'item-1', quantity: 2 },
+        { menuItemId: 'item-2', quantity: 1 },
+      ],
       checkout: {
         ownerId: 'customer-1',
         orderLocationType: 'campus',
@@ -389,6 +404,7 @@ describe('CartPage pickup location and checkout safety', () => {
         paymentIdempotencyKey: 'pay-existing-key',
         paymentId: 'pay-existing',
       },
+      previousOrder: null,
     })
     const failedAttempt: PaymentAttempt = {
       id: 'pay-existing',
@@ -396,7 +412,7 @@ describe('CartPage pickup location and checkout safety', () => {
       attempt_status: 'failed',
       order_status: 'pending_acceptance',
       order_payment_status: 'failed',
-      amount: '160.00',
+      amount: '180.00',
       currency: 'INR',
       expires_at: '2026-12-05T10:10:00Z',
       checkout: null,
@@ -409,40 +425,98 @@ describe('CartPage pickup location and checkout safety', () => {
       attempt_status: 'pending',
       order_status: 'pending_acceptance',
       order_payment_status: 'pending',
-      amount: '160.00',
+      amount: '180.00',
       currency: 'INR',
       expires_at: '2026-12-05T10:10:00Z',
       checkout: {
         key: 'rzp_test_key',
         order_id: 'order_rzp_existing',
-        amount: 16000,
+        amount: 18000,
         currency: 'INR',
       },
       requires_reconciliation: false,
       message: null,
     }
-    vi.mocked(fetchPaymentAttempt).mockResolvedValue(failedAttempt)
-    vi.mocked(startPaymentAttempt).mockResolvedValueOnce(checkoutAttempt)
-    vi.mocked(verifyPaymentAttempt).mockRejectedValueOnce(
-      new Error('Network error verifying payment'),
+    const replacementOrder: CustomerOrder = {
+      id: 'order-replacement',
+      order_number: 'BL-REPLACE',
+      restaurant: { name: 'Campus Cafe', slug: 'campus-cafe' },
+      subtotal: '240.00',
+      commission_amount: '12.00',
+      restaurant_amount: '228.00',
+      total_amount: '240.00',
+      order_status: 'pending_acceptance',
+      payment_status: 'pending',
+      order_location_type: 'outside',
+      customer_location: 'Opposite East Gate',
+      special_instructions: 'Ring on arrival',
+      created_at: '2026-12-05T10:02:00Z',
+      updated_at: '2026-12-05T10:02:00Z',
+      items: [],
+    }
+    const replacementAttempt: PaymentAttempt = {
+      id: 'pay-replacement',
+      order_id: 'order-replacement',
+      attempt_status: 'pending',
+      order_status: 'pending_acceptance',
+      order_payment_status: 'pending',
+      amount: '240.00',
+      currency: 'INR',
+      expires_at: '2026-12-05T10:12:00Z',
+      checkout: {
+        key: 'rzp_test_key',
+        order_id: 'order_rzp_replace',
+        amount: 24000,
+        currency: 'INR',
+      },
+      requires_reconciliation: false,
+      message: null,
+    }
+    const replacementSuccess: PaymentAttempt = {
+      ...replacementAttempt,
+      attempt_status: 'success',
+      order_payment_status: 'success',
+    }
+    vi.mocked(fetchPaymentAttempt).mockImplementation(async (orderId) =>
+      orderId === 'order-replacement' ? replacementSuccess : failedAttempt,
     )
-    vi.mocked(openRazorpayCheckout).mockImplementationOnce((options) => {
-      options.handler({
-        razorpay_order_id: 'order_rzp_existing',
-        razorpay_payment_id: 'pay_rzp_uncertain',
-        razorpay_signature: 'sig_uncertain',
+    vi.mocked(startPaymentAttempt)
+      .mockResolvedValueOnce(checkoutAttempt)
+      .mockResolvedValueOnce(replacementAttempt)
+    vi.mocked(verifyPaymentAttempt)
+      .mockRejectedValueOnce(new Error('Network error verifying payment'))
+      .mockResolvedValueOnce(replacementSuccess)
+    vi.mocked(createOrder).mockResolvedValueOnce(replacementOrder)
+    vi.mocked(openRazorpayCheckout)
+      .mockImplementationOnce((options) => {
+        options.handler({
+          razorpay_order_id: 'order_rzp_existing',
+          razorpay_payment_id: 'pay_rzp_uncertain',
+          razorpay_signature: 'sig_uncertain',
+        })
       })
-    })
+      .mockImplementationOnce((options) => {
+        options.handler({
+          razorpay_order_id: 'order_rzp_replace',
+          razorpay_payment_id: 'pay_rzp_replace',
+          razorpay_signature: 'sig_replace',
+        })
+      })
 
-    const { rerender } = renderCartPage()
+    renderCartPage()
     expect(await screen.findByText('Veg Bowl')).toBeInTheDocument()
-    expect(screen.getByText('Library Courtyard')).toBeInTheDocument()
-    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Clear cart' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Remove' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Increase quantity of Veg Bowl' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Decrease quantity of Veg Bowl' })).toBeDisabled()
+    expect(screen.getByRole('radio', { name: 'Campus' })).toBeEnabled()
+    expect(screen.getByLabelText('Where inside campus should the restaurant meet you?')).toHaveValue(
+      'Library Courtyard',
+    )
+    expect(screen.queryByText('Locked for this order')).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Cart items are locked while an order request or payment is in progress.'),
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Clear cart' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Increase quantity of Veg Bowl' })).toBeEnabled()
 
+    // Retrying unmodified still resumes existing order without calling createOrder.
     await user.click(screen.getByRole('button', { name: 'Continue secure checkout' }))
     await waitFor(() => {
       expect(startPaymentAttempt).toHaveBeenCalledWith('order-existing', 'idem-key-1')
@@ -452,34 +526,49 @@ describe('CartPage pickup location and checkout safety', () => {
       'Network error verifying payment',
     )
 
-    // Uncertain verification and rerenders keep order, payment recovery keys, and items intact.
-    const authValue: AuthContextValue = {
-      session: customerSession,
-      loading: false,
-      isConfigured: true,
-      initializationError: null,
-      signInWithGoogle: vi.fn(),
-      signOut: vi.fn(),
-    }
-    rerender(
-      <QueryClientProvider client={new QueryClient()}>
-        <AuthContext.Provider value={authValue}>
-          <MemoryRouter>
-            <CartPage />
-          </MemoryRouter>
-        </AuthContext.Provider>
-      </QueryClientProvider>,
+    // Now edit items, remove an item, switch Campus -> Outside Campus, and edit location & notes.
+    await user.click(screen.getByRole('button', { name: 'Increase quantity of Veg Bowl' }))
+    const removeButtons = screen.getAllByRole('button', { name: 'Remove' })
+    await user.click(removeButtons[1])
+    expect(useCartStore.getState().items).toEqual([{ menuItemId: 'item-1', quantity: 3 }])
+
+    await user.click(screen.getByRole('radio', { name: 'Outside Campus' }))
+    fireEvent.change(
+      screen.getByLabelText('Where outside campus should the restaurant meet you?'),
+      { target: { value: 'Opposite East Gate' } },
     )
-    expect(await screen.findByText('Veg Bowl')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Clear cart' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Remove' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Increase quantity of Veg Bowl' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Decrease quantity of Veg Bowl' })).toBeDisabled()
-    expect(useCartStore.getState().items).toEqual([{ menuItemId: 'item-1', quantity: 2 }])
-    expect(useCartStore.getState().checkout.orderId).toBe('order-existing')
-    expect(useCartStore.getState().checkout.orderIdempotencyKey).toBe('existing-order-key')
-    expect(useCartStore.getState().checkout.paymentId).toBe('pay-new')
-    expect(useCartStore.getState().checkout.paymentIdempotencyKey).toBe('idem-key-1')
+    fireEvent.change(screen.getByLabelText('Special instructions (optional)'), {
+      target: { value: 'Ring on arrival' },
+    })
+
+    // Previous order snapshot notice appears, old payment attempt is detached, button returns to Continue to payment.
+    expect(
+      screen.getByText(/Your cart or pickup details changed after order BL-EXISTING was created\./),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'View earlier order' })).toHaveAttribute(
+      'href',
+      '/orders/order-existing',
+    )
+    expect(useCartStore.getState().checkout.orderId).toBeNull()
+    expect(useCartStore.getState().checkout.paymentId).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Continue to payment' }))
+    await waitFor(() => {
+      expect(createOrder).toHaveBeenCalledWith(
+        {
+          restaurant_slug: 'campus-cafe',
+          items: [{ menu_item_id: 'item-1', quantity: 3 }],
+          order_location_type: 'outside',
+          customer_location: 'Opposite East Gate',
+          special_instructions: 'Ring on arrival',
+        },
+        'idem-key-2',
+      )
+    })
+    await waitFor(() => {
+      expect(startPaymentAttempt).toHaveBeenNthCalledWith(2, 'order-replacement', 'idem-key-3')
+    })
+    expect(await screen.findByText('Payment verified')).toBeInTheDocument()
   })
 
   it('blocks checkout for incomplete profiles without auto-filling per-order pickup location', async () => {
@@ -516,7 +605,7 @@ describe('CartPage pickup location and checkout safety', () => {
     ).toBeDisabled()
   })
 
-  it('submits trimmed special instructions with Outside Campus checkout and preserves instructions across location lock', async () => {
+  it('submits trimmed special instructions with Outside Campus checkout and keeps fields editable', async () => {
     const user = userEvent.setup()
     const createdOrder: CustomerOrder = {
       id: 'order-outside-1',
@@ -566,8 +655,7 @@ describe('CartPage pickup location and checkout safety', () => {
         'idem-key-1',
       )
     })
-    expect(
-      await screen.findByText('Special instructions: Extra tissue and less spicy'),
-    ).toBeInTheDocument()
+    expect(screen.queryByText('Locked for this order')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Special instructions (optional)')).toBeEnabled()
   })
 })

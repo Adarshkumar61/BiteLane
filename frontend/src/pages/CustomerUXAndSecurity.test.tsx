@@ -108,10 +108,16 @@ describe('Customer UI/UX upgrades: ADD stepper, sticky cart bar, thumbnails, and
     expect(screen.queryByRole('region', { name: 'Cart summary' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Out of Stock' })).toBeDisabled()
 
-    // Click ADD -> transitions immediately into centered [ - 1 + ] stepper + StickyCartBar.
+    // Click ADD -> transitions immediately into centered [ - 1 + ] stepper + StickyCartBar, even if an order request started.
+    useCartStore.getState().setCheckoutProgress({
+      ownerId: 'user-1',
+      orderIdempotencyKey: 'order-req-1',
+      orderId: 'order-pending-1',
+    })
     await user.click(screen.getByRole('button', { name: 'ADD' }))
     expect(screen.queryByRole('button', { name: 'ADD' })).not.toBeInTheDocument()
     expect(screen.getByText('In cart')).toBeInTheDocument()
+    expect(useCartStore.getState().checkout.orderId).toBeNull()
 
     const cartBar = screen.getByRole('region', { name: 'Cart summary' })
     expect(cartBar).toHaveTextContent(/1 item · ₹40\.00/)

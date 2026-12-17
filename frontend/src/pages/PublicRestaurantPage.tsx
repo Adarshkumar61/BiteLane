@@ -16,7 +16,6 @@ import { formatRupees } from '@/lib/money'
 import { getVendorTypeLabel } from '@/lib/vendor-types'
 import {
   MAX_ITEM_QUANTITY,
-  isCheckoutCartLocked,
   useCartStore,
 } from '@/stores/cart-store'
 import type { PublicMenuItem } from '@/types'
@@ -43,9 +42,6 @@ const MenuProductRow = memo(function MenuProductRow({
     }
     return state.items.find((entry) => entry.menuItemId === item.id)?.quantity ?? 0
   })
-  const cartLocked = useCartStore((state) =>
-    isCheckoutCartLocked(state.checkout, state.items.length),
-  )
 
   return (
     <li
@@ -103,7 +99,6 @@ const MenuProductRow = memo(function MenuProductRow({
             <button
               type="button"
               aria-label={`Decrease quantity of ${item.name}`}
-              disabled={cartLocked}
               onClick={() => onDecrement(item.id)}
               className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-ink transition duration-150 hover:bg-card active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -118,7 +113,7 @@ const MenuProductRow = memo(function MenuProductRow({
             <button
               type="button"
               aria-label={`Increase quantity of ${item.name}`}
-              disabled={cartLocked || quantityInCart >= MAX_ITEM_QUANTITY}
+              disabled={quantityInCart >= MAX_ITEM_QUANTITY}
               onClick={() => onAdd(item)}
               className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-chili transition duration-150 hover:bg-card active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -129,7 +124,6 @@ const MenuProductRow = memo(function MenuProductRow({
           <Button
             variant="primary"
             className="min-w-28 px-5 py-2"
-            disabled={cartLocked}
             onClick={() => onAdd(item)}
           >
             ADD
@@ -164,9 +158,7 @@ export function PublicRestaurantPage() {
     (item: PublicMenuItem) => {
       setCartMessage(null)
       const result = addItem(slug, item.id)
-      if (result === 'checkout-locked') {
-        setCartMessage('Finish your current checkout in your cart before modifying items.')
-      } else if (result === 'different-restaurant') {
+      if (result === 'different-restaurant') {
         setPendingReplacement(item)
       } else if (result === 'quantity-limit') {
         setCartMessage(`Maximum ${MAX_ITEM_QUANTITY} units allowed per item.`)

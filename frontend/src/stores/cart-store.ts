@@ -9,12 +9,6 @@ export type CartLine = {
   quantity: number
 }
 
-type CartData = {
-  restaurantSlug: string | null
-  items: CartLine[]
-  checkout: CheckoutProgress
-}
-
 export type CheckoutProgress = {
   ownerId: string | null
   orderLocationType: OrderLocationType | null
@@ -27,11 +21,24 @@ export type CheckoutProgress = {
   paymentId: string | null
 }
 
+export type PreviousOrderReference = {
+  ownerId: string | null
+  orderId: string
+  orderNumber: string | null
+  paymentId: string | null
+}
+
+type CartData = {
+  restaurantSlug: string | null
+  items: CartLine[]
+  checkout: CheckoutProgress
+  previousOrder: PreviousOrderReference | null
+}
+
 type AddItemResult =
   | 'added'
   | 'different-restaurant'
   | 'quantity-limit'
-  | 'checkout-locked'
   | 'invalid-input'
 
 export function isValidCartQuantity(value: unknown): value is number {
@@ -44,16 +51,23 @@ export function isValidCartQuantity(value: unknown): value is number {
   )
 }
 
-export function isCheckoutCartLocked(
-  checkout: Pick<CheckoutProgress, 'orderId' | 'orderIdempotencyKey'>,
-  itemCount?: number,
-): boolean {
-  const hasOrderStarted = Boolean(
-    checkout.orderId || checkout.orderIdempotencyKey,
-  )
-  return itemCount === undefined
-    ? hasOrderStarted
-    : itemCount > 0 && hasOrderStarted
+export function buildCartCheckoutFingerprint(params: {
+  restaurantSlug: string | null
+  items: ReadonlyArray<CartLine>
+  orderLocationType: OrderLocationType | null
+  customerLocation: string
+  specialInstructions: string
+}): string {
+  const normalizedItems = [...params.items]
+    .sort((a, b) => a.menuItemId.localeCompare(b.menuItemId))
+    .map((item) => `${item.menuItemId}:${item.quantity}`)
+  return JSON.stringify({
+    restaurantSlug: params.restaurantSlug ?? '',
+    items: normalizedItems,
+    orderLocationType: params.orderLocationType ?? '',
+    customerLocation: params.customerLocation.trim(),
+    specialInstructions: params.specialInstructions.trim(),
+  })
 }
 
 type CartStore = CartData & {
@@ -64,12 +78,14 @@ type CartStore = CartData & {
   removeItem: (menuItemId: string) => void
   clearCart: () => void
   clearPurchasedCart: () => void
+  clearPreviousOrder: () => void
   setCheckoutProgress: (progress: Partial<CheckoutProgress>) => void
   setCheckoutOwner: (ownerId: string) => void
+  detachOrderForModification: (previous?: PreviousOrderReference | null) => void
   resetCheckout: () => void
 }
 
-type PersistedCart = Pick<CartData, 'restaurantSlug' | 'items' | 'checkout'>
+type PersistedCart = Pick<CartData, 'restaurantSlug' | 'items' | 'checkout' | 'previousOrder'>
 
 function emptyCheckoutProgress(): CheckoutProgress {
   return {
@@ -85,11 +101,40 @@ function emptyCheckoutProgress(): CheckoutProgress {
   }
 }
 
+function detachBoundOrder(
+  checkout: CheckoutProgress,
+  existingPreviousOrder: PreviousOrderReference | null,
+): {
+  nextCheckout: CheckoutProgress
+  nextPreviousOrder: PreviousOrderReference | null
+} {
+  const nextPreviousOrder = checkout.orderId
+    ? {
+        ownerId: checkout.ownerId,
+        orderId: checkout.orderId,
+        orderNumber: checkout.orderNumber,
+        paymentId: checkout.paymentId,
+      }
+    : existingPreviousOrder
+  return {
+    nextCheckout: {
+      ...checkout,
+      orderIdempotencyKey: null,
+      orderId: null,
+      orderNumber: null,
+      paymentIdempotencyKey: null,
+      paymentId: null,
+    },
+    nextPreviousOrder,
+  }
+}
+
 function sanitizePersistedCart(persistedState: unknown): PersistedCart {
   const previous =
     typeof persistedState === 'object' && persistedState !== null
       ? (persistedState as Partial<PersistedCart> & {
           checkout?: Partial<CheckoutProgress>
+          previousOrder?: Partial<PreviousOrderReference> | null
         })
       : {}
 
@@ -129,6 +174,28 @@ function sanitizePersistedCart(persistedState: unknown): PersistedCart {
       ? prevCheckout.orderLocationType
       : null
 
+  const prevOrder =
+    typeof previous.previousOrder === 'object' &&
+    previous.previousOrder !== null &&
+    typeof previous.previousOrder.orderId === 'string' &&
+    previous.previousOrder.orderId.trim().length > 0
+      ? {
+          ownerId:
+            typeof previous.previousOrder.ownerId === 'string'
+              ? previous.previousOrder.ownerId
+              : null,
+          orderId: previous.previousOrder.orderId,
+          orderNumber:
+            typeof previous.previousOrder.orderNumber === 'string'
+              ? previous.previousOrder.orderNumber
+              : null,
+          paymentId:
+            typeof previous.previousOrder.paymentId === 'string'
+              ? previous.previousOrder.paymentId
+              : null,
+        }
+      : null
+
   const empty = emptyCheckoutProgress()
   return {
     restaurantSlug: cleanItems.length > 0 ? cleanRestaurantSlug : null,
@@ -159,6 +226,7 @@ function sanitizePersistedCart(persistedState: unknown): PersistedCart {
       paymentId:
         typeof prevCheckout?.paymentId === 'string' ? prevCheckout.paymentId : null,
     },
+    previousOrder: prevOrder,
   }
 }
 
@@ -168,6 +236,7 @@ export const useCartStore = create<CartStore>()(
       restaurantSlug: null,
       items: [],
       checkout: emptyCheckoutProgress(),
+      previousOrder: null,
       addItem: (restaurantSlug, menuItemId) => {
         const cleanSlug = typeof restaurantSlug === 'string' ? restaurantSlug.trim() : ''
         const cleanItemId = typeof menuItemId === 'string' ? menuItemId.trim() : ''
@@ -176,9 +245,6 @@ export const useCartStore = create<CartStore>()(
         }
 
         const current = get()
-        if (isCheckoutCartLocked(current.checkout, current.items.length)) {
-          return 'checkout-locked'
-        }
         if (
           current.restaurantSlug !== null &&
           current.restaurantSlug !== cleanSlug
@@ -193,9 +259,19 @@ export const useCartStore = create<CartStore>()(
           return 'quantity-limit'
         }
 
+        const baseCheckout =
+          current.items.length === 0
+            ? { ...emptyCheckoutProgress(), ownerId: current.checkout.ownerId }
+            : current.checkout
+        const { nextCheckout, nextPreviousOrder } = detachBoundOrder(
+          baseCheckout,
+          current.items.length === 0 ? null : current.previousOrder,
+        )
+
         set({
           restaurantSlug: cleanSlug,
-          checkout: emptyCheckoutProgress(),
+          checkout: nextCheckout,
+          previousOrder: nextPreviousOrder,
           items: existingItem
             ? current.items.map((item) =>
                 item.menuItemId === cleanItemId
@@ -213,20 +289,22 @@ export const useCartStore = create<CartStore>()(
           return
         }
         const current = get()
-        if (isCheckoutCartLocked(current.checkout, current.items.length)) {
-          return
-        }
+        const { nextPreviousOrder } = detachBoundOrder(
+          current.checkout,
+          current.previousOrder,
+        )
         set({
           restaurantSlug: cleanSlug,
           items: [{ menuItemId: cleanItemId, quantity: 1 }],
-          checkout: emptyCheckoutProgress(),
+          checkout: {
+            ...emptyCheckoutProgress(),
+            ownerId: current.checkout.ownerId,
+          },
+          previousOrder: nextPreviousOrder,
         })
       },
       decrementItem: (menuItemId) => {
         set((state) => {
-          if (isCheckoutCartLocked(state.checkout, state.items.length)) {
-            return state
-          }
           const existing = state.items.find((item) => item.menuItemId === menuItemId)
           if (!existing) {
             return state
@@ -239,10 +317,18 @@ export const useCartStore = create<CartStore>()(
                     ? { ...item, quantity: item.quantity - 1 }
                     : item,
                 )
+          const { nextCheckout, nextPreviousOrder } = detachBoundOrder(
+            state.checkout,
+            state.previousOrder,
+          )
           return {
             items,
             restaurantSlug: items.length === 0 ? null : state.restaurantSlug,
-            checkout: emptyCheckoutProgress(),
+            checkout:
+              items.length === 0
+                ? { ...emptyCheckoutProgress(), ownerId: nextCheckout.ownerId }
+                : nextCheckout,
+            previousOrder: items.length === 0 ? null : nextPreviousOrder,
           }
         })
       },
@@ -251,11 +337,17 @@ export const useCartStore = create<CartStore>()(
           return
         }
         set((state) => {
-          if (isCheckoutCartLocked(state.checkout, state.items.length)) {
+          const existing = state.items.find((item) => item.menuItemId === menuItemId)
+          if (!existing || existing.quantity === quantity) {
             return state
           }
+          const { nextCheckout, nextPreviousOrder } = detachBoundOrder(
+            state.checkout,
+            state.previousOrder,
+          )
           return {
-            checkout: emptyCheckoutProgress(),
+            checkout: nextCheckout,
+            previousOrder: nextPreviousOrder,
             items: state.items.map((item) =>
               item.menuItemId === menuItemId ? { ...item, quantity } : item,
             ),
@@ -264,43 +356,84 @@ export const useCartStore = create<CartStore>()(
       },
       removeItem: (menuItemId) => {
         set((state) => {
-          if (isCheckoutCartLocked(state.checkout, state.items.length)) {
-            return state
-          }
           const items = state.items.filter(
             (item) => item.menuItemId !== menuItemId,
+          )
+          if (items.length === state.items.length) {
+            return state
+          }
+          const { nextCheckout, nextPreviousOrder } = detachBoundOrder(
+            state.checkout,
+            state.previousOrder,
           )
           return {
             items,
             restaurantSlug: items.length === 0 ? null : state.restaurantSlug,
-            checkout: emptyCheckoutProgress(),
+            checkout:
+              items.length === 0
+                ? { ...emptyCheckoutProgress(), ownerId: nextCheckout.ownerId }
+                : nextCheckout,
+            previousOrder: items.length === 0 ? null : nextPreviousOrder,
           }
         })
       },
       clearCart: () =>
-        set((state) => {
-          if (isCheckoutCartLocked(state.checkout, state.items.length)) {
-            return state
-          }
-          return {
-            restaurantSlug: null,
-            items: [],
-            checkout: emptyCheckoutProgress(),
-          }
-        }),
+        set((state) => ({
+          restaurantSlug: null,
+          items: [],
+          checkout: {
+            ...emptyCheckoutProgress(),
+            ownerId: state.checkout.ownerId,
+          },
+          previousOrder: null,
+        })),
       clearPurchasedCart: () =>
         set({
           restaurantSlug: null,
           items: [],
+          previousOrder: null,
         }),
+      clearPreviousOrder: () => set({ previousOrder: null }),
       setCheckoutProgress: (progress) =>
-        set((state) => ({
-          checkout: { ...state.checkout, ...progress },
-        })),
+        set((state) => {
+          const touchesOrderMetadata =
+            'orderIdempotencyKey' in progress ||
+            'orderId' in progress ||
+            'paymentIdempotencyKey' in progress ||
+            'paymentId' in progress
+          const changesDraftPayload =
+            ('orderLocationType' in progress &&
+              progress.orderLocationType !== state.checkout.orderLocationType) ||
+            ('customerLocation' in progress &&
+              progress.customerLocation !== state.checkout.customerLocation) ||
+            ('specialInstructions' in progress &&
+              progress.specialInstructions !== state.checkout.specialInstructions)
+
+          if (!touchesOrderMetadata && changesDraftPayload) {
+            const { nextCheckout, nextPreviousOrder } = detachBoundOrder(
+              state.checkout,
+              state.previousOrder,
+            )
+            return {
+              checkout: { ...nextCheckout, ...progress },
+              previousOrder: nextPreviousOrder,
+            }
+          }
+          return {
+            checkout: { ...state.checkout, ...progress },
+            previousOrder: 'orderId' in progress && progress.orderId ? null : state.previousOrder,
+          }
+        }),
       setCheckoutOwner: (ownerId) =>
         set((state) => {
+          const nextPreviousOrder =
+            state.previousOrder && state.previousOrder.ownerId === ownerId
+              ? state.previousOrder
+              : null
           if (state.checkout.ownerId === ownerId) {
-            return state
+            return nextPreviousOrder === state.previousOrder
+              ? state
+              : { previousOrder: nextPreviousOrder }
           }
           if (
             state.checkout.ownerId === null &&
@@ -312,6 +445,7 @@ export const useCartStore = create<CartStore>()(
                 ...state.checkout,
                 ownerId,
               },
+              previousOrder: nextPreviousOrder,
             }
           }
           return {
@@ -319,13 +453,25 @@ export const useCartStore = create<CartStore>()(
               ...emptyCheckoutProgress(),
               ownerId,
             },
+            previousOrder: nextPreviousOrder,
           }
         }),
-      resetCheckout: () => set({ checkout: emptyCheckoutProgress() }),
+      detachOrderForModification: (previous) =>
+        set((state) => {
+          const { nextCheckout, nextPreviousOrder } = detachBoundOrder(
+            state.checkout,
+            previous ?? state.previousOrder,
+          )
+          return {
+            checkout: nextCheckout,
+            previousOrder: previous ?? nextPreviousOrder,
+          }
+        }),
+      resetCheckout: () => set({ checkout: emptyCheckoutProgress(), previousOrder: null }),
     }),
     {
       name: 'bitelane-customer-cart',
-      version: 5,
+      version: 6,
       migrate: (persistedState) => sanitizePersistedCart(persistedState),
       merge: (persistedState, currentState) => ({
         ...currentState,
@@ -335,6 +481,7 @@ export const useCartStore = create<CartStore>()(
         restaurantSlug: state.restaurantSlug,
         items: state.items,
         checkout: state.checkout,
+        previousOrder: state.previousOrder,
       }),
     },
   ),

@@ -12,7 +12,6 @@ import {
   ApiError,
   createOrder,
   fetchCurrentProfile,
-  fetchOrder,
   fetchPaymentAttempt,
   fetchPublicRestaurant,
   startPaymentAttempt,
@@ -27,7 +26,7 @@ import {
 import { amountToPaise, formatPaise, formatRupees } from '@/lib/money'
 import {
   MAX_ITEM_QUANTITY,
-  isCheckoutCartLocked,
+  buildCartCheckoutFingerprint,
   useCartStore,
 } from '@/stores/cart-store'
 import type {
@@ -78,12 +77,16 @@ export function CartPage() {
   const restaurantSlug = useCartStore((state) => state.restaurantSlug)
   const items = useCartStore((state) => state.items)
   const checkout = useCartStore((state) => state.checkout)
+  const previousOrder = useCartStore((state) => state.previousOrder)
   const setQuantity = useCartStore((state) => state.setQuantity)
   const removeItem = useCartStore((state) => state.removeItem)
   const clearCart = useCartStore((state) => state.clearCart)
   const clearPurchasedCart = useCartStore((state) => state.clearPurchasedCart)
   const setCheckoutProgress = useCartStore((state) => state.setCheckoutProgress)
   const setCheckoutOwner = useCartStore((state) => state.setCheckoutOwner)
+  const detachOrderForModification = useCartStore(
+    (state) => state.detachOrderForModification,
+  )
   const resetCheckout = useCartStore((state) => state.resetCheckout)
   const [checkoutBusy, setCheckoutBusy] = useState(false)
   const [checkoutError, setCheckoutError] = useState<string | null>(null)
@@ -116,14 +119,6 @@ export function CartPage() {
     refetchOnWindowFocus: false,
   })
 
-  const savedOrderQuery = useQuery({
-    queryKey: ['customer-order', session?.user.id, checkout.orderId],
-    queryFn: ({ signal }) => fetchOrder(checkout.orderId ?? '', { signal }),
-    enabled: Boolean(session && checkout.orderId && !checkout.customerLocation),
-    retry: false,
-    refetchOnWindowFocus: false,
-  })
-
   const profileQuery = useQuery({
     queryKey: ['current-profile', session?.user.id],
     queryFn: ({ signal }) => fetchCurrentProfile({ signal }),
@@ -144,11 +139,13 @@ export function CartPage() {
     if (
       attempt?.attempt_status === 'success' &&
       attempt.order_payment_status === 'success' &&
-      items.length > 0
+      items.length > 0 &&
+      checkout.orderId === attempt.order_id
     ) {
       clearPurchasedCart()
     }
   }, [
+    checkout.orderId,
     clearPurchasedCart,
     items.length,
     paymentAttemptQuery.data,
@@ -183,7 +180,9 @@ export function CartPage() {
       attempt.attempt_status === 'success' &&
       attempt.order_payment_status === 'success'
     ) {
-      clearPurchasedCart()
+      if (useCartStore.getState().checkout.orderId === attempt.order_id) {
+        clearPurchasedCart()
+      }
       setCheckoutError(null)
       setCheckoutMessage(null)
       return
@@ -285,12 +284,9 @@ export function CartPage() {
     })
   }
 
-  const effectiveLocationType =
-    checkout.orderLocationType ?? savedOrderQuery.data?.order_location_type ?? null
-  const effectiveCustomerLocation =
-    checkout.customerLocation || savedOrderQuery.data?.customer_location || ''
-  const effectiveSpecialInstructions =
-    checkout.specialInstructions ?? savedOrderQuery.data?.special_instructions ?? ''
+  const effectiveLocationType = checkout.orderLocationType
+  const effectiveCustomerLocation = checkout.customerLocation
+  const effectiveSpecialInstructions = checkout.specialInstructions
   const trimmedLocation = effectiveCustomerLocation.trim()
   const trimmedInstructions = effectiveSpecialInstructions.trim()
   const hasValidLocation = Boolean(
@@ -299,13 +295,8 @@ export function CartPage() {
       trimmedLocation.length <= MAX_CUSTOMER_LOCATION_LENGTH &&
       trimmedInstructions.length <= MAX_SPECIAL_INSTRUCTIONS_LENGTH,
   )
-  const cartLocked = isCheckoutCartLocked(checkout, items.length)
-  const locationLocked = cartLocked
 
   function selectLocationType(nextType: OrderLocationType): void {
-    if (locationLocked) {
-      return
-    }
     setCheckoutError(null)
     if (checkout.orderLocationType === nextType) {
       return
@@ -318,9 +309,6 @@ export function CartPage() {
   }
 
   function updateCustomerLocation(value: string): void {
-    if (locationLocked) {
-      return
-    }
     setCheckoutError(null)
     setCheckoutProgress({
       ownerId: session?.user.id ?? checkout.ownerId,
@@ -329,9 +317,6 @@ export function CartPage() {
   }
 
   function updateSpecialInstructions(value: string): void {
-    if (locationLocked) {
-      return
-    }
     setCheckoutError(null)
     setCheckoutProgress({
       ownerId: session?.user.id ?? checkout.ownerId,
@@ -402,6 +387,17 @@ export function CartPage() {
           )
         }
         const orderKey = progress.orderIdempotencyKey ?? createIdempotencyKey()
+        const requestItems = items.map((item) => ({
+          menu_item_id: item.menuItemId,
+          quantity: item.quantity,
+        }))
+        const requestFingerprint = buildCartCheckoutFingerprint({
+          restaurantSlug,
+          items,
+          orderLocationType: selectedLocationType,
+          customerLocation: validatedLocation,
+          specialInstructions: validatedInstructions,
+        })
         setCheckoutProgress({
           ownerId: userId,
           orderLocationType: selectedLocationType,
@@ -412,10 +408,7 @@ export function CartPage() {
         const order = await createOrder(
           {
             restaurant_slug: restaurantSlug,
-            items: items.map((item) => ({
-              menu_item_id: item.menuItemId,
-              quantity: item.quantity,
-            })),
+            items: requestItems,
             order_location_type: selectedLocationType,
             customer_location: validatedLocation,
             ...(validatedInstructions
@@ -424,6 +417,26 @@ export function CartPage() {
           },
           orderKey,
         )
+        const latestState = useCartStore.getState()
+        const currentFingerprint = buildCartCheckoutFingerprint({
+          restaurantSlug: latestState.restaurantSlug,
+          items: latestState.items,
+          orderLocationType: latestState.checkout.orderLocationType,
+          customerLocation: latestState.checkout.customerLocation,
+          specialInstructions: latestState.checkout.specialInstructions,
+        })
+        if (currentFingerprint !== requestFingerprint) {
+          detachOrderForModification({
+            ownerId: userId,
+            orderId: order.id,
+            orderNumber: order.order_number,
+            paymentId: null,
+          })
+          setCheckoutMessage(
+            `Order ${order.order_number} was created before your cart changes. Continue to payment below to place a new order for your updated cart.`,
+          )
+          return
+        }
         orderId = order.id
         orderNumber = order.order_number
         setCheckoutProgress({
@@ -557,11 +570,8 @@ export function CartPage() {
           {items.length > 0 ? (
             <Button
               variant="ghost"
-              disabled={checkoutBusy || cartLocked}
               onClick={() => {
-                if (!checkoutBusy && !cartLocked) {
-                  clearCart()
-                }
+                clearCart()
               }}
             >
               Clear cart
@@ -642,14 +652,6 @@ export function CartPage() {
                   </Link>
                 ) : null}
               </div>
-              {cartLocked ? (
-                <p
-                  className="mb-4 rounded-xl border border-line bg-card px-4 py-3 text-sm text-ink-muted"
-                  role="status"
-                >
-                  Cart items are locked while an order request or payment is in progress.
-                </p>
-              ) : null}
               <ul className="divide-y divide-line rounded-2xl border border-line bg-card">
                 {cartItems.map((cartItem) => (
                   <li
@@ -687,14 +689,12 @@ export function CartPage() {
                         aria-label={`Decrease quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
                         variant="ghost"
                         className="h-11 w-11 px-0 py-0"
-                        disabled={checkoutBusy || cartLocked || cartItem.quantity <= 1}
+                        disabled={cartItem.quantity <= 1}
                         onClick={() => {
-                          if (!checkoutBusy && !cartLocked) {
-                            setQuantity(
-                              cartItem.menuItemId,
-                              cartItem.quantity - 1,
-                            )
-                          }
+                          setQuantity(
+                            cartItem.menuItemId,
+                            cartItem.quantity - 1,
+                          )
                         }}
                       >
                         −
@@ -706,18 +706,12 @@ export function CartPage() {
                         aria-label={`Increase quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
                         variant="ghost"
                         className="h-11 w-11 px-0 py-0"
-                        disabled={
-                          checkoutBusy ||
-                          cartLocked ||
-                          cartItem.quantity >= MAX_ITEM_QUANTITY
-                        }
+                        disabled={cartItem.quantity >= MAX_ITEM_QUANTITY}
                         onClick={() => {
-                          if (!checkoutBusy && !cartLocked) {
-                            setQuantity(
-                              cartItem.menuItemId,
-                              cartItem.quantity + 1,
-                            )
-                          }
+                          setQuantity(
+                            cartItem.menuItemId,
+                            cartItem.quantity + 1,
+                          )
                         }}
                       >
                         +
@@ -736,11 +730,8 @@ export function CartPage() {
                       <Button
                         variant="ghost"
                         className="px-3 py-2"
-                        disabled={checkoutBusy || cartLocked}
                         onClick={() => {
-                          if (!checkoutBusy && !cartLocked) {
-                            removeItem(cartItem.menuItemId)
-                          }
+                          removeItem(cartItem.menuItemId)
                         }}
                       >
                         Remove
@@ -754,11 +745,7 @@ export function CartPage() {
                 <div className="flex justify-between gap-4 text-sm text-ink-muted">
                   <span>Food subtotal</span>
                   <span>
-                    {savedOrderQuery.data
-                      ? formatRupees(savedOrderQuery.data.subtotal)
-                      : menuQuery.data
-                        ? formatPaise(estimatedSubtotal)
-                        : '—'}
+                    {menuQuery.data ? formatPaise(estimatedSubtotal) : '—'}
                   </span>
                 </div>
                 <div className="flex justify-between gap-4 text-sm text-ink-muted">
@@ -766,13 +753,9 @@ export function CartPage() {
                   <span>₹0.00</span>
                 </div>
                 <div className="flex justify-between gap-4 border-t border-line pt-2 font-semibold text-ink">
-                  <span>{savedOrderQuery.data ? 'Final order total' : 'Estimated total'}</span>
+                  <span>Estimated total</span>
                   <span>
-                    {savedOrderQuery.data
-                      ? formatRupees(savedOrderQuery.data.total_amount)
-                      : menuQuery.data
-                        ? formatPaise(estimatedSubtotal)
-                        : '—'}
+                    {menuQuery.data ? formatPaise(estimatedSubtotal) : '—'}
                   </span>
                 </div>
                 <p className="pt-1 text-sm leading-relaxed text-ink-muted">
@@ -843,181 +826,166 @@ export function CartPage() {
                       </p>
                     </div>
 
-                    {locationLocked ? (
-                      <div
-                        className="rounded-2xl border border-line bg-card p-5"
-                        aria-label="Saved pickup location"
+                    <div
+                      className="grid gap-3 sm:grid-cols-2"
+                      role="radiogroup"
+                      aria-label="Pickup location type"
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-label="Campus"
+                        aria-checked={effectiveLocationType === 'campus'}
+                        onClick={() => selectLocationType('campus')}
+                        className={`flex cursor-pointer flex-col items-start rounded-2xl border p-4 text-left transition duration-150 active:scale-[0.98] ${
+                          effectiveLocationType === 'campus'
+                            ? 'border-sage bg-sage/10 ring-2 ring-sage/30'
+                            : 'border-line bg-card hover:border-ink/40'
+                        }`}
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-2 rounded-full border border-line bg-paper px-3 py-1 text-xs font-semibold tracking-wide text-ink uppercase">
-                            {effectiveLocationType === 'outside'
-                              ? 'Outside Campus pickup'
-                              : 'Campus pickup'}
+                        <span className="flex items-center gap-2 font-semibold text-ink">
+                          <Building2 size={18} className="text-sage" aria-hidden />
+                          Campus
+                        </span>
+                        <span className="mt-1 text-xs text-ink-muted">
+                          Inside campus hostel, block, or building
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-label="Outside Campus"
+                        aria-checked={effectiveLocationType === 'outside'}
+                        onClick={() => selectLocationType('outside')}
+                        className={`flex cursor-pointer flex-col items-start rounded-2xl border p-4 text-left transition duration-150 active:scale-[0.98] ${
+                          effectiveLocationType === 'outside'
+                            ? 'border-chili bg-chili/10 ring-2 ring-chili/30'
+                            : 'border-line bg-card hover:border-ink/40'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 font-semibold text-ink">
+                          <MapPin size={18} className="text-chili" aria-hidden />
+                          Outside Campus
+                        </span>
+                        <span className="mt-1 text-xs text-ink-muted">
+                          Outside-campus landmark, road, or address
+                        </span>
+                      </button>
+                    </div>
+
+                    {effectiveLocationType === 'campus' ? (
+                      <div
+                        className="space-y-3 rounded-2xl border border-sage/40 bg-sage/10 p-5"
+                        data-testid="campus-location-panel"
+                      >
+                        <span className="inline-block rounded-full bg-sage px-3 py-1 text-xs font-semibold text-paper">
+                          Campus pickup point
+                        </span>
+                        <label
+                          className="block text-sm font-medium text-ink"
+                          htmlFor="campus-location"
+                        >
+                          Where inside campus should the restaurant meet you?
+                        </label>
+                        <input
+                          id="campus-location"
+                          className="w-full rounded-xl border border-line bg-paper px-4 py-3 text-sm"
+                          type="text"
+                          maxLength={MAX_CUSTOMER_LOCATION_LENGTH}
+                          required
+                          placeholder="e.g. Hostel 4 gate, Academic Block B entrance"
+                          value={effectiveCustomerLocation}
+                          onChange={(event) => updateCustomerLocation(event.target.value)}
+                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs text-ink-muted">
+                            Common campus spots:
                           </span>
-                          <span className="text-xs font-medium text-ink-muted">
-                            Locked for this order
-                          </span>
+                          {CAMPUS_PICKUP_SUGGESTIONS.map((spot) => (
+                            <button
+                              key={spot}
+                              type="button"
+                              className="rounded-full border border-sage/40 bg-paper px-3 py-1 text-xs font-medium text-ink hover:bg-card"
+                              onClick={() => updateCustomerLocation(spot)}
+                            >
+                              {spot}
+                            </button>
+                          ))}
                         </div>
-                        <p className="mt-3 text-sm font-medium text-ink">
-                          {effectiveCustomerLocation || 'Saved with this order'}
-                        </p>
-                        {effectiveSpecialInstructions ? (
-                          <p className="mt-2 text-xs text-ink-muted">
-                            Special instructions: {effectiveSpecialInstructions}
-                          </p>
-                        ) : null}
-                        <p className="mt-2 text-xs text-ink-muted">
-                          {checkout.orderId
-                            ? 'This location is already saved with your order and cannot be changed during payment.'
-                            : 'An order request is already in progress with this location so retrying keeps your idempotency key safe.'}
+                      </div>
+                    ) : effectiveLocationType === 'outside' ? (
+                      <div
+                        className="space-y-3 rounded-2xl border border-chili/40 bg-card p-5"
+                        data-testid="outside-location-panel"
+                      >
+                        <span className="inline-block rounded-full bg-chili px-3 py-1 text-xs font-semibold text-white">
+                          Outside-campus pickup point
+                        </span>
+                        <label
+                          className="block text-sm font-medium text-ink"
+                          htmlFor="outside-location"
+                        >
+                          Where outside campus should the restaurant meet you?
+                        </label>
+                        <textarea
+                          id="outside-location"
+                          rows={3}
+                          className="w-full rounded-xl border border-line bg-paper px-4 py-3 text-sm"
+                          maxLength={MAX_CUSTOMER_LOCATION_LENGTH}
+                          required
+                          placeholder="e.g. Opposite East Gate, College Road, near Central Pharmacy"
+                          value={effectiveCustomerLocation}
+                          onChange={(event) => updateCustomerLocation(event.target.value)}
+                        />
+                        <p className="text-xs text-ink-muted">
+                          Pickup only — no delivery riders or delivery charges. Provide a clear street or landmark outside campus.
                         </p>
                       </div>
                     ) : (
-                      <>
-                        <div
-                          className="grid gap-3 sm:grid-cols-2"
-                          role="radiogroup"
-                          aria-label="Pickup location type"
-                        >
-                          <button
-                            type="button"
-                            role="radio"
-                            aria-label="Campus"
-                            aria-checked={effectiveLocationType === 'campus'}
-                            disabled={checkoutBusy}
-                            onClick={() => selectLocationType('campus')}
-                            className={`flex cursor-pointer flex-col items-start rounded-2xl border p-4 text-left transition duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
-                              effectiveLocationType === 'campus'
-                                ? 'border-sage bg-sage/10 ring-2 ring-sage/30'
-                                : 'border-line bg-card hover:border-ink/40'
-                            }`}
-                          >
-                            <span className="flex items-center gap-2 font-semibold text-ink">
-                              <Building2 size={18} className="text-sage" aria-hidden />
-                              Campus
-                            </span>
-                            <span className="mt-1 text-xs text-ink-muted">
-                              Inside campus hostel, block, or building
-                            </span>
-                          </button>
-
-                          <button
-                            type="button"
-                            role="radio"
-                            aria-label="Outside Campus"
-                            aria-checked={effectiveLocationType === 'outside'}
-                            disabled={checkoutBusy}
-                            onClick={() => selectLocationType('outside')}
-                            className={`flex cursor-pointer flex-col items-start rounded-2xl border p-4 text-left transition duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
-                              effectiveLocationType === 'outside'
-                                ? 'border-chili bg-chili/10 ring-2 ring-chili/30'
-                                : 'border-line bg-card hover:border-ink/40'
-                            }`}
-                          >
-                            <span className="flex items-center gap-2 font-semibold text-ink">
-                              <MapPin size={18} className="text-chili" aria-hidden />
-                              Outside Campus
-                            </span>
-                            <span className="mt-1 text-xs text-ink-muted">
-                              Outside-campus landmark, road, or address
-                            </span>
-                          </button>
-                        </div>
-
-                        {effectiveLocationType === 'campus' ? (
-                          <div
-                            className="space-y-3 rounded-2xl border border-sage/40 bg-sage/10 p-5"
-                            data-testid="campus-location-panel"
-                          >
-                            <span className="inline-block rounded-full bg-sage px-3 py-1 text-xs font-semibold text-paper">
-                              Campus pickup point
-                            </span>
-                            <label
-                              className="block text-sm font-medium text-ink"
-                              htmlFor="campus-location"
-                            >
-                              Where inside campus should the restaurant meet you?
-                            </label>
-                            <input
-                              id="campus-location"
-                              className="w-full rounded-xl border border-line bg-paper px-4 py-3 text-sm"
-                              type="text"
-                              maxLength={MAX_CUSTOMER_LOCATION_LENGTH}
-                              required
-                              placeholder="e.g. Hostel 4 gate, Academic Block B entrance"
-                              value={effectiveCustomerLocation}
-                              onChange={(event) => updateCustomerLocation(event.target.value)}
-                            />
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-xs text-ink-muted">
-                                Common campus spots:
-                              </span>
-                              {CAMPUS_PICKUP_SUGGESTIONS.map((spot) => (
-                                <button
-                                  key={spot}
-                                  type="button"
-                                  className="rounded-full border border-sage/40 bg-paper px-3 py-1 text-xs font-medium text-ink hover:bg-card"
-                                  onClick={() => updateCustomerLocation(spot)}
-                                >
-                                  {spot}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        ) : effectiveLocationType === 'outside' ? (
-                          <div
-                            className="space-y-3 rounded-2xl border border-chili/40 bg-card p-5"
-                            data-testid="outside-location-panel"
-                          >
-                            <span className="inline-block rounded-full bg-chili px-3 py-1 text-xs font-semibold text-white">
-                              Outside-campus pickup point
-                            </span>
-                            <label
-                              className="block text-sm font-medium text-ink"
-                              htmlFor="outside-location"
-                            >
-                              Where outside campus should the restaurant meet you?
-                            </label>
-                            <textarea
-                              id="outside-location"
-                              rows={3}
-                              className="w-full rounded-xl border border-line bg-paper px-4 py-3 text-sm"
-                              maxLength={MAX_CUSTOMER_LOCATION_LENGTH}
-                              required
-                              placeholder="e.g. Opposite East Gate, College Road, near Central Pharmacy"
-                              value={effectiveCustomerLocation}
-                              onChange={(event) => updateCustomerLocation(event.target.value)}
-                            />
-                            <p className="text-xs text-ink-muted">
-                              Pickup only — no delivery riders or delivery charges. Provide a clear street or landmark outside campus.
-                            </p>
-                          </div>
-                        ) : (
-                          <p className="text-sm text-ink-muted" role="status">
-                            Select Campus or Outside Campus to enter your pickup location.
-                          </p>
-                        )}
-                        <div>
-                          <label
-                            className="block text-sm font-medium text-ink"
-                            htmlFor="special-instructions"
-                          >
-                            Special instructions (optional)
-                          </label>
-                          <textarea
-                            id="special-instructions"
-                            rows={2}
-                            maxLength={MAX_SPECIAL_INSTRUCTIONS_LENGTH}
-                            disabled={checkoutBusy}
-                            placeholder="Any spice preference or pickup note for the kitchen"
-                            className="mt-2 w-full rounded-xl border border-line bg-card px-4 py-3 text-sm"
-                            value={effectiveSpecialInstructions}
-                            onChange={(event) => updateSpecialInstructions(event.target.value)}
-                          />
-                        </div>
-                      </>
+                      <p className="text-sm text-ink-muted" role="status">
+                        Select Campus or Outside Campus to enter your pickup location.
+                      </p>
                     )}
+                    <div>
+                      <label
+                        className="block text-sm font-medium text-ink"
+                        htmlFor="special-instructions"
+                      >
+                        Special instructions (optional)
+                      </label>
+                      <textarea
+                        id="special-instructions"
+                        rows={2}
+                        maxLength={MAX_SPECIAL_INSTRUCTIONS_LENGTH}
+                        placeholder="Any spice preference or pickup note for the kitchen"
+                        className="mt-2 w-full rounded-xl border border-line bg-card px-4 py-3 text-sm"
+                        value={effectiveSpecialInstructions}
+                        onChange={(event) => updateSpecialInstructions(event.target.value)}
+                      />
+                    </div>
                   </div>
+
+                  {previousOrder && !confirmedOrderNumber ? (
+                    <div
+                      className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950"
+                      role="status"
+                    >
+                      <p className="font-medium">
+                        Your cart or pickup details changed after order{' '}
+                        {previousOrder.orderNumber ?? previousOrder.orderId} was created.
+                      </p>
+                      <p className="mt-1 text-xs leading-relaxed">
+                        That earlier order stays unchanged on the server with its original items and pickup location. Continuing to payment creates a new order for your updated cart.{' '}
+                        <Link
+                          className="font-semibold underline"
+                          to={`/orders/${previousOrder.orderId}`}
+                        >
+                          View earlier order
+                        </Link>
+                      </p>
+                    </div>
+                  ) : null}
 
                   <p className="mt-5 text-sm leading-relaxed text-ink-muted">
                     Secure payment is handled by Razorpay Checkout. BiteLane verifies every payment on the server; a paid order still awaits the restaurant&apos;s response.

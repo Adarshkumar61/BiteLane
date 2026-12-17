@@ -8,7 +8,7 @@ describe('useCartStore persistence and migration', () => {
     useCartStore.getState().clearCart()
   })
 
-  it('locks cart mutations once order checkout starts and unlocks after clearPurchasedCart', () => {
+  it('never locks cart mutations when order checkout starts, detaches bound order state, and keeps previousOrder separate', () => {
     const store = useCartStore.getState()
     expect(store.addItem('campus-cafe', 'item-1')).toBe('added')
     store.setQuantity('item-1', 2)
@@ -16,24 +16,67 @@ describe('useCartStore persistence and migration', () => {
 
     store.setCheckoutProgress({
       ownerId: 'user-1',
+      orderLocationType: 'campus',
+      customerLocation: 'Library Courtyard',
+      specialInstructions: 'No onions',
       orderIdempotencyKey: 'order-key-1',
       orderId: 'order-1',
+      orderNumber: 'BL-ORDER1',
+      paymentId: 'pay-1',
+      paymentIdempotencyKey: 'pay-key-1',
     })
 
-    expect(useCartStore.getState().addItem('campus-cafe', 'item-2')).toBe('checkout-locked')
-    useCartStore.getState().replaceCartWithItem('other-cafe', 'item-3')
-    useCartStore.getState().setQuantity('item-1', 5)
-    useCartStore.getState().removeItem('item-1')
-    useCartStore.getState().clearCart()
-
-    expect(useCartStore.getState().items).toEqual([{ menuItemId: 'item-1', quantity: 2 }])
-    expect(useCartStore.getState().checkout.orderId).toBe('order-1')
-    expect(useCartStore.getState().checkout.orderIdempotencyKey).toBe('order-key-1')
-
-    useCartStore.getState().clearPurchasedCart()
-    expect(useCartStore.getState().items).toEqual([])
-    expect(useCartStore.getState().addItem('other-cafe', 'item-3')).toBe('added')
+    // Adding, incrementing, decrementing, and removing remain unlocked.
+    expect(useCartStore.getState().addItem('campus-cafe', 'item-2')).toBe('added')
+    expect(useCartStore.getState().items).toEqual([
+      { menuItemId: 'item-1', quantity: 2 },
+      { menuItemId: 'item-2', quantity: 1 },
+    ])
+    // Modifying the cart detaches bound order/payment keys while preserving editable location and recording previousOrder.
     expect(useCartStore.getState().checkout.orderId).toBeNull()
+    expect(useCartStore.getState().checkout.orderIdempotencyKey).toBeNull()
+    expect(useCartStore.getState().checkout.paymentId).toBeNull()
+    expect(useCartStore.getState().checkout.paymentIdempotencyKey).toBeNull()
+    expect(useCartStore.getState().checkout.orderLocationType).toBe('campus')
+    expect(useCartStore.getState().checkout.customerLocation).toBe('Library Courtyard')
+    expect(useCartStore.getState().previousOrder).toEqual({
+      ownerId: 'user-1',
+      orderId: 'order-1',
+      orderNumber: 'BL-ORDER1',
+      paymentId: 'pay-1',
+    })
+
+    useCartStore.getState().setQuantity('item-1', 5)
+    useCartStore.getState().decrementItem('item-2')
+    expect(useCartStore.getState().items).toEqual([{ menuItemId: 'item-1', quantity: 5 }])
+    useCartStore.getState().removeItem('item-1')
+    expect(useCartStore.getState().items).toEqual([])
+
+    // Replacing cart or switching pickup location never blocks even when another order was bound.
+    expect(useCartStore.getState().addItem('campus-cafe', 'item-1')).toBe('added')
+    useCartStore.getState().setCheckoutProgress({
+      ownerId: 'user-1',
+      orderIdempotencyKey: 'order-key-2',
+      orderId: 'order-2',
+      orderLocationType: 'campus',
+      customerLocation: 'Main Gate',
+    })
+    useCartStore.getState().setCheckoutProgress({
+      orderLocationType: 'outside',
+      customerLocation: 'East Gate',
+    })
+    expect(useCartStore.getState().checkout.orderId).toBeNull()
+    expect(useCartStore.getState().checkout.orderIdempotencyKey).toBeNull()
+    expect(useCartStore.getState().previousOrder?.orderId).toBe('order-2')
+
+    useCartStore.getState().replaceCartWithItem('other-cafe', 'item-3')
+    expect(useCartStore.getState().restaurantSlug).toBe('other-cafe')
+    expect(useCartStore.getState().items).toEqual([{ menuItemId: 'item-3', quantity: 1 }])
+
+    useCartStore.getState().clearCart()
+    expect(useCartStore.getState().items).toEqual([])
+    expect(useCartStore.getState().restaurantSlug).toBeNull()
+    expect(useCartStore.getState().previousOrder).toBeNull()
   })
 
   it('migrates persisted v2 cart checkout without losing items or checkout progress', async () => {
@@ -66,7 +109,7 @@ describe('useCartStore persistence and migration', () => {
     expect(state.checkout.customerLocation).toBe('')
   })
 
-  it('hydrates persisted v3 pickup location and resets checkout when cart items change', async () => {
+  it('hydrates persisted v3 pickup location, keeps editable location on item edits, and clears bound order keys', async () => {
     localStorage.setItem(
       'bitelane-customer-cart',
       JSON.stringify({
@@ -77,9 +120,9 @@ describe('useCartStore persistence and migration', () => {
             ownerId: 'user-1',
             orderLocationType: 'outside',
             customerLocation: 'Opposite East Gate',
-            orderIdempotencyKey: null,
-            orderId: null,
-            orderNumber: null,
+            orderIdempotencyKey: 'order-key-v3',
+            orderId: 'order-v3',
+            orderNumber: 'BL-V3',
             paymentIdempotencyKey: null,
             paymentId: null,
           },
@@ -93,8 +136,11 @@ describe('useCartStore persistence and migration', () => {
     expect(useCartStore.getState().checkout.customerLocation).toBe('Opposite East Gate')
 
     useCartStore.getState().setQuantity('item-1', 2)
-    expect(useCartStore.getState().checkout.orderLocationType).toBeNull()
-    expect(useCartStore.getState().checkout.customerLocation).toBe('')
+    expect(useCartStore.getState().checkout.orderLocationType).toBe('outside')
+    expect(useCartStore.getState().checkout.customerLocation).toBe('Opposite East Gate')
+    expect(useCartStore.getState().checkout.orderId).toBeNull()
+    expect(useCartStore.getState().checkout.orderIdempotencyKey).toBeNull()
+    expect(useCartStore.getState().previousOrder?.orderId).toBe('order-v3')
   })
 
   it('enforces integer quantities 1-20, decrements to removal, and sanitizes malformed persisted carts without losing valid items', async () => {
