@@ -115,7 +115,7 @@ def upgrade() -> None:
 
                 EXECUTE
                     'CREATE OR REPLACE FUNCTION ' || v_fn || '() RETURNS trigger '
-                    'LANGUAGE plpgsql SECURITY INVOKER SET search_path TO '''' AS $fn$ '
+                    'LANGUAGE plpgsql SECURITY INVOKER SET search_path TO ' || quote_literal('') || ' AS $fn$ '
                     'BEGIN '
                     '  RAISE EXCEPTION ''pickup_bypass_audit_logs records are immutable'' USING ERRCODE = ''42501''; '
                     'END; $fn$';
