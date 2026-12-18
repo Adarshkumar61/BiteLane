@@ -77,6 +77,7 @@ from app.models import (
 from app.services.pickup_verification import PickupCodeCryptoError, decrypt_pickup_code, encrypt_pickup_code
 from app.services.rate_limit import (
     pickup_code_read_rate_limiter,
+    pickup_bypass_rate_limiter,
     pickup_reissue_rate_limiter,
     pickup_verify_rate_limiter,
     profile_update_rate_limiter,
@@ -88,6 +89,7 @@ from app.services.razorpay_client import RazorpayClient
 def reset_rate_limiters() -> None:
     pickup_code_read_rate_limiter.reset()
     pickup_verify_rate_limiter.reset()
+    pickup_bypass_rate_limiter.reset()
     pickup_reissue_rate_limiter.reset()
     profile_update_rate_limiter.reset()
 
