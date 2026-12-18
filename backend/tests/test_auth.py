@@ -7346,12 +7346,12 @@ def test_concurrency_retry_recovers_from_deadlock_without_duplicate_history(
             raise OperationalError("COMMIT", {}, _FakeDeadlockOrig("deadlock detected"))
         original_commit()
 
-    monkeypatch.setattr(db_session, "commit", flaky_commit)
-    ready = client.post(
-        f"/restaurants/{order.restaurant_id}/orders/{order.id}/ready",
-        headers=bearer(token_factory(member_id)),
-    )
-    monkeypatch.undo()
+    with monkeypatch.context() as scoped_patch:
+        scoped_patch.setattr(db_session, "commit", flaky_commit)
+        ready = client.post(
+            f"/restaurants/{order.restaurant_id}/orders/{order.id}/ready",
+            headers=bearer(token_factory(member_id)),
+        )
 
     assert ready.status_code == 200
     assert attempts["count"] == 2
@@ -7372,17 +7372,22 @@ def test_concurrency_retry_recovers_from_deadlock_without_duplicate_history(
     db_session.commit()
     db_session.get_bind().commit()
 
+    exhausted_attempts = {"count": 0}
+
     def always_deadlock() -> None:
+        exhausted_attempts["count"] += 1
         raise OperationalError("COMMIT", {}, _FakeDeadlockOrig("deadlock detected"))
 
-    monkeypatch.setattr(db_session, "commit", always_deadlock)
-    exhausted = client.post(
-        f"/restaurants/{order_two.restaurant_id}/orders/{order_two.id}/preparing",
-        headers=bearer(token_factory(member_two)),
-    )
-    monkeypatch.undo()
+    with monkeypatch.context() as scoped_patch:
+        scoped_patch.setattr(db_session, "commit", always_deadlock)
+        exhausted = client.post(
+            f"/restaurants/{order_two.restaurant_id}/orders/{order_two.id}/preparing",
+            headers=bearer(token_factory(member_two)),
+        )
 
     assert exhausted.status_code == 503
+    assert exhausted.json() == {"detail": "The order is temporarily busy. Please try again."}
+    assert exhausted_attempts["count"] > 1
     assert db_session.scalars(
         select(OrderStatusHistory).where(OrderStatusHistory.order_id == order_two.id)
     ).all() == []

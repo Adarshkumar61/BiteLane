@@ -412,6 +412,8 @@ def _create_refund_app(
     database: PostgreSQLDatabase,
     seeded: SeededRefundOrder,
     provider_handler: Callable[[httpx.Request], httpx.Response],
+    *,
+    settings: Settings | None = None,
 ) -> FastAPI:
     app = FastAPI()
     app.include_router(refunds_api.router)
@@ -422,7 +424,7 @@ def _create_refund_app(
     app.state.connection_pids_lock = Lock()
     app.state.request_barrier = None
 
-    settings = Settings(
+    resolved_settings = settings or Settings(
         _env_file=None,
         razorpay_key_id=_TEST_KEY_ID,
         razorpay_key_secret=_TEST_KEY_SECRET,
@@ -471,7 +473,11 @@ def _create_refund_app(
     app.dependency_overrides[
         restaurant_orders_api.get_razorpay_client
     ] = override_razorpay_client
-    app.dependency_overrides[webhooks_api.get_settings] = lambda: settings
+    app.dependency_overrides[get_settings] = lambda: resolved_settings
+    app.dependency_overrides[webhooks_api.get_settings] = lambda: resolved_settings
+    app.dependency_overrides[
+        restaurant_orders_api.get_settings
+    ] = lambda: resolved_settings
     return app
 
 
@@ -1205,7 +1211,13 @@ def test_concurrent_pickup_verifications_complete_order_once(
     postgres_database: PostgreSQLDatabase,
 ) -> None:
     seeded = _seed_refund_order(postgres_database)
-    settings = get_settings()
+    settings = Settings(
+        _env_file=None,
+        razorpay_key_id=_TEST_KEY_ID,
+        razorpay_key_secret=_TEST_KEY_SECRET,
+        razorpay_webhook_secret=_TEST_WEBHOOK_SECRET,
+        pickup_code_secret="integration-test-pickup-secret",
+    )
     with postgres_database.session_factory() as session:
         order = session.get(Order, seeded.order_id)
         assert order is not None
@@ -1225,6 +1237,7 @@ def test_concurrent_pickup_verifications_complete_order_once(
         postgres_database,
         seeded,
         lambda _request: httpx.Response(502),
+        settings=settings,
     )
 
     def verify(client: TestClient) -> httpx.Response:
@@ -1405,7 +1418,13 @@ def test_concurrent_failed_pickup_attempts_cannot_exceed_limit(
     pickup_verify_rate_limiter.reset()
     pickup_reissue_rate_limiter.reset()
     seeded = _seed_refund_order(postgres_database)
-    settings = get_settings()
+    settings = Settings(
+        _env_file=None,
+        razorpay_key_id=_TEST_KEY_ID,
+        razorpay_key_secret=_TEST_KEY_SECRET,
+        razorpay_webhook_secret=_TEST_WEBHOOK_SECRET,
+        pickup_code_secret="integration-test-pickup-secret",
+    )
     with postgres_database.session_factory() as session:
         order = session.get(Order, seeded.order_id)
         assert order is not None
@@ -1426,6 +1445,7 @@ def test_concurrent_failed_pickup_attempts_cannot_exceed_limit(
         postgres_database,
         seeded,
         lambda _request: httpx.Response(502),
+        settings=settings,
     )
 
     def wrong_attempt(client: TestClient) -> httpx.Response:
