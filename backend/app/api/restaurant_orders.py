@@ -48,6 +48,7 @@ from app.services.pickup_verification import (
 )
 from app.services.rate_limit import (
     client_ip_from_request,
+    pickup_bypass_rate_limiter,
     pickup_reissue_rate_limiter,
     pickup_verify_rate_limiter,
 )
@@ -727,11 +728,19 @@ def complete_restaurant_order_without_otp(
     restaurant_id: UUID,
     order_id: UUID,
     payload: RestaurantOrderPickupBypassRequest,
+    request: Request,
     response: Response,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> RestaurantOrderResponse:
     _set_no_store_headers(response)
+    pickup_bypass_rate_limiter.check(
+        f"pickup-bypass:{membership.user_id}:{restaurant_id}:{client_ip_from_request(request)}",
+        max_requests=settings.pickup_bypass_rate_limit_max,
+        window_seconds=settings.pickup_bypass_rate_limit_window_seconds,
+        detail="Too many pickup bypass requests. Please wait before trying again.",
+    )
     if membership.role not in _BYPASS_ALLOWED_ROLES:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
