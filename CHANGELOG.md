@@ -2,6 +2,16 @@
 
 All notable verified validation updates and documentation records for BiteLane are tracked in this file.
 
+
+## 2026-12-18 — Phase K Pickup Bypass Hardening (Feature Branch)
+
+- Created `feature/phase-k-pickup-bypass-hardening` from the reviewed 22-file pickup-bypass implementation.
+- Added a dedicated per-actor/restaurant/client-IP sliding-window limiter for `complete-without-otp` (default 5 requests per 60 seconds per backend worker), with a repeated-attempt API test.
+- Hardened the PostgreSQL audit trigger function with an explicitly empty `search_path`; added a statement-level `BEFORE TRUNCATE` trigger alongside UPDATE/DELETE protection and PostgreSQL integration assertions.
+- Updated PRD, architecture, development, and roadmap documentation to reflect the approved reason-required, immutable-audited OTP-bypass exception for owner/manager/staff.
+- **Verification boundary:** changes are committed on this feature branch only. Automated tests have not been executed in this environment; migration `0016` has not been applied to staging or production.
+
+
 ## 2026-12-17 — Staging Integration Preflight & Phase 7 Security Migration Preparation
 
 ### Verified Checks & Configuration
