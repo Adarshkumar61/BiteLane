@@ -466,9 +466,10 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
     expect(window.localStorage.getItem('bitelane:restaurant-alert-muted')).toBe('true')
   })
 
-  it('supports Complete Without OTP dialog with mandatory non-blank reason across owner, manager, and staff roles', async () => {
-    const user = userEvent.setup()
-    for (const role of ['owner', 'manager', 'staff'] as const) {
+  it.each(['owner', 'manager', 'staff'] as const)(
+    'supports Complete Without OTP dialog with mandatory non-blank reason for %s role',
+    async (role) => {
+      const user = userEvent.setup()
       vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership(role)])
       vi.mocked(fetchRestaurantOrders).mockResolvedValue([
         makeRestaurantOrder({
@@ -518,10 +519,8 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
       expect(
         screen.getByText(/completed without OTP \(audit recorded\)/i),
       ).toBeInTheDocument()
-
-      cleanup()
-    }
-  })
+    },
+  )
 
   it('displays error and preserves dialog when Complete Without OTP backend request fails', async () => {
     const user = userEvent.setup()

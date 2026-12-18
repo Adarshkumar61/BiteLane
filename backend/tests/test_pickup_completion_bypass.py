@@ -312,20 +312,6 @@ def test_authorized_roles_can_complete_without_otp_and_record_immutable_audit(
     assert "Bearer" not in caplog.text
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {},
-        {"reason": ""},
-        {"reason": "   \t\n  "},
-        {
-            "reason": "Customer phone dead",
-            "actor_id": str(uuid4()),
-            "created_at": "2020-01-01T00:00:00Z",
-        },
-    ],
-)
-
 def test_pickup_bypass_rate_limit_blocks_repeated_attempts(
     client: TestClient,
     db_session: Session,
@@ -347,9 +333,41 @@ def test_pickup_bypass_rate_limit_blocks_repeated_attempts(
     assert responses[0].status_code == 200
     assert all(response.status_code == 409 for response in responses[1:5])
     assert responses[5].status_code == 429
-    assert responses[5].headers.get("Retry-After") is not None
+    retry_after = responses[5].headers.get("Retry-After")
+    assert retry_after is not None
+    assert int(retry_after) >= 1
 
 
+def test_pickup_bypass_rate_limit_settings_validation() -> None:
+    from pydantic import ValidationError
+
+    valid = Settings(
+        _env_file=None,
+        pickup_bypass_rate_limit_max=5,
+        pickup_bypass_rate_limit_window_seconds=60,
+    )
+    assert valid.pickup_bypass_rate_limit_max == 5
+    assert valid.pickup_bypass_rate_limit_window_seconds == 60
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, pickup_bypass_rate_limit_max=0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, pickup_bypass_rate_limit_window_seconds=5)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"reason": ""},
+        {"reason": "   \t\n  "},
+        {
+            "reason": "Customer phone dead",
+            "actor_id": str(uuid4()),
+            "created_at": "2020-01-01T00:00:00Z",
+        },
+    ],
+)
 def test_bypass_rejects_missing_blank_or_forged_fields(
     client: TestClient,
     db_session: Session,
