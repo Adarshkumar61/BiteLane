@@ -230,6 +230,27 @@ def test_migration_chain_fresh_0001_to_0016_postgres_and_audit_immutability(
                         {"id": audit_id},
                     )
 
+            # TRUNCATE must also be blocked by the statement-level immutable trigger.
+            with pytest.raises(DBAPIError, match="immutable"):
+                with conn.begin_nested():
+                    conn.execute(
+                        text(f'TRUNCATE TABLE "{pub_schema}".pickup_bypass_audit_logs')
+                    )
+
+            trigger_config = conn.execute(
+                text(
+                    """
+                    SELECT p.proconfig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = :schema_name
+                      AND p.proname = 'prevent_pickup_bypass_audit_log_mutation'
+                    """
+                ),
+                {"schema_name": pub_schema},
+            ).scalar_one()
+            assert any("search_path=\"\"" in item for item in trigger_config)
+
             # Verify notification_outbox accepts order.completed and downgrade fails closed while present.
             outbox_id = uuid4()
 
