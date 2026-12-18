@@ -58,6 +58,7 @@ _IDEMPOTENCY_CONFLICT = (
 _MENU_UNAVAILABLE = (
     "One or more items are unavailable for this restaurant. Review your cart."
 )
+CAMPUS_FIXED_PICKUP_LOCATION = "Main Gate"
 
 
 class OrderItemCreate(BaseModel):
@@ -87,10 +88,14 @@ class OrderCreate(BaseModel):
         return trimmed
 
     @model_validator(mode="after")
-    def reject_duplicate_items(self) -> "OrderCreate":
+    def validate_order_create(self) -> "OrderCreate":
         item_ids = [item.menu_item_id for item in self.items]
         if len(item_ids) != len(set(item_ids)):
             raise ValueError("Each menu item may appear once; combine its quantity.")
+        # Always enforce the fixed Campus pickup point on the server rather than
+        # trusting any alternative client-supplied campus spot.
+        if self.order_location_type == OrderLocationType.CAMPUS:
+            self.customer_location = CAMPUS_FIXED_PICKUP_LOCATION
         return self
 
 
@@ -105,6 +110,7 @@ class OrderItemSnapshotResponse(BaseModel):
 class OrderRestaurantResponse(BaseModel):
     name: str
     slug: str
+    vendor_type: str = "restaurant"
 
 
 class OrderRefundResponse(BaseModel):
@@ -301,6 +307,7 @@ def _order_response(order: Order, settings: Settings) -> OrderResponse:
         restaurant=OrderRestaurantResponse(
             name=order.restaurant.name,
             slug=order.restaurant.slug,
+            vendor_type=order.restaurant.vendor_type,
         ),
         subtotal=order.subtotal,
         commission_amount=order.commission_amount,

@@ -24,7 +24,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     <div
       className={
         hasStickyCartBar
-          ? 'flex min-h-svh flex-col pb-24 sm:pb-20'
+          ? 'flex min-h-svh flex-col pb-[calc(7.5rem+env(safe-area-inset-bottom))] sm:pb-[calc(5.5rem+env(safe-area-inset-bottom))]'
           : 'flex min-h-svh flex-col'
       }
     >

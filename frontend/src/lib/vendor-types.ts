@@ -11,8 +11,8 @@ export type VendorTypeOption = {
 export const VENDOR_TYPE_OPTIONS: readonly VendorTypeOption[] = [
   {
     value: 'shop',
-    label: 'Campus Shop',
-    shortLabel: 'Campus Shop',
+    label: 'Shop',
+    shortLabel: 'Shop',
     tagline: 'Snacks, packaged items, chai/Maggi & daily essentials',
     description:
       'Auto-preloads Beverages, Maggi & Chai, Chips, Biscuits, Soaps, and Other categories.',
@@ -36,7 +36,7 @@ export const VENDOR_TYPE_OPTIONS: readonly VendorTypeOption[] = [
 ]
 
 export const VENDOR_TYPE_LABELS: Record<VendorType, string> = {
-  shop: 'Campus Shop',
+  shop: 'Shop',
   restaurant: 'Restaurant',
   street_food: 'Street Food',
 }

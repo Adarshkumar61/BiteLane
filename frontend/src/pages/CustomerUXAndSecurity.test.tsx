@@ -121,6 +121,8 @@ describe('Customer UI/UX upgrades: ADD stepper, sticky cart bar, thumbnails, and
 
     const cartBar = screen.getByRole('region', { name: 'Cart summary' })
     expect(cartBar).toHaveTextContent(/1 item · ₹40\.00/)
+    expect(cartBar.className).toContain('safe-area-inset-bottom')
+    expect(cartBar.parentElement?.className).toContain('pb-[calc(7.5rem+env(safe-area-inset-bottom))]')
 
     const incBtn = screen.getByRole('button', {
       name: 'Increase quantity of Hot Prepared Masala Maggi',

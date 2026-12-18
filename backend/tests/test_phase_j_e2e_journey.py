@@ -236,7 +236,7 @@ def _seed_vendor_with_menu(session: Session, *, staff_id: UUID, owner_id: UUID) 
 @pytest.mark.parametrize(
     ("location_type", "customer_location", "instructions"),
     [
-        ("campus", "Hostel 4 Gate", "No chili oil"),
+        ("campus", "Main Gate", "No chili oil"),
         ("outside", "Opposite East Gate, Main Road", "Call at gate"),
     ],
 )

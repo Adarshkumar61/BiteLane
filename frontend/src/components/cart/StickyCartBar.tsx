@@ -85,16 +85,16 @@ export function StickyCartBar() {
       aria-label="Cart summary"
     >
       <Container className="max-w-4xl">
-        <div className="pointer-events-auto flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-ink/15 bg-ink px-4 py-3 text-paper shadow-lg">
-          <div className="flex min-w-0 items-center gap-3">
+        <div className="pointer-events-auto flex items-center justify-between gap-2.5 rounded-2xl border border-ink/15 bg-ink px-3 py-2.5 text-paper shadow-lg sm:gap-3 sm:px-4 sm:py-3">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
             <span
               aria-hidden="true"
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-chili text-white"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-chili text-white sm:h-10 sm:w-10"
             >
-              <ShoppingBag size={18} />
+              <ShoppingBag size={17} />
             </span>
-            <div className="min-w-0">
-              <p className="text-sm font-semibold leading-tight text-paper">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-xs font-semibold leading-tight text-paper sm:text-sm">
                 {totalCount} {totalCount === 1 ? 'item' : 'items'}
                 {estimatedTotalPaise !== null ? (
                   <>
@@ -108,7 +108,7 @@ export function StickyCartBar() {
                   </>
                 ) : null}
               </p>
-              <p className="mt-0.5 truncate text-xs text-paper/75">
+              <p className="mt-0.5 truncate text-[11px] text-paper/75 sm:text-xs">
                 {menuQuery.data?.restaurant.name ?? restaurantSlug ?? 'Selected kitchen'}
                 {hasUnresolvedPrices
                   ? ' · Some items unavailable or unpriced — review in cart'
@@ -123,11 +123,11 @@ export function StickyCartBar() {
             to="/cart"
             className={buttonClassName(
               'primary',
-              'min-h-11 shrink-0 px-4 py-2 text-sm',
+              'min-h-10 shrink-0 px-3 py-1.5 text-xs sm:min-h-11 sm:px-4 sm:py-2 sm:text-sm',
             )}
           >
             <span>View Cart</span>
-            <ArrowRight size={16} aria-hidden />
+            <ArrowRight size={15} aria-hidden />
           </Link>
         </div>
       </Container>

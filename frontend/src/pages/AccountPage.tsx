@@ -259,7 +259,7 @@ export function AccountPage() {
         {profile?.role === 'customer' ? (
           <div className="mt-8 border-t border-line pt-4">
             <p className="text-xs text-ink-muted">
-              Own a campus shop, restaurant, or street food stall?{' '}
+              Own a shop, restaurant, or street food stall?{' '}
               <Link className="font-medium text-ink underline hover:text-chili" to="/partner/apply">
                 Register your Shop / Restaurant (Partner with us →)
               </Link>

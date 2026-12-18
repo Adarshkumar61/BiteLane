@@ -77,7 +77,7 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
     useCartStore.getState().clearCart()
   })
 
-  it('lets partner select Campus Shop, Restaurant, or Street Food before filling application form', async () => {
+  it('lets partner select Shop, Restaurant, or Street Food before filling application form', async () => {
     const user = userEvent.setup()
     vi.mocked(createRestaurantApplication).mockResolvedValueOnce({
       id: 'app-shop-1',
@@ -103,7 +103,8 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
     )
 
     expect(screen.queryByRole('button', { name: 'Submit application' })).not.toBeInTheDocument()
-    await user.click(screen.getByRole('radio', { name: /Campus Shop/i }))
+    expect(screen.queryByText(/Campus Shop/i)).not.toBeInTheDocument()
+    await user.click(screen.getByRole('radio', { name: /Shop.*Snacks, packaged items/i }))
 
     const nameInput = await screen.findByLabelText(/Restaurant or shop name/i)
     await user.type(nameInput, 'Hostel 4 Tuck Shop')
@@ -123,7 +124,7 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
     ).toBeInTheDocument()
   })
 
-  it('filters customer discovery into Campus Shops, Restaurants, and Street Food tabs', async () => {
+  it('filters customer discovery into Shops, Restaurants, and Street Food tabs without Campus Shop wording', async () => {
     const user = userEvent.setup()
     const vendors: PublicRestaurant[] = [
       {
@@ -167,7 +168,8 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
     expect(screen.getByText('Campus Bistro')).toBeInTheDocument()
     expect(screen.getByText('Raju Chaat Tapri')).toBeInTheDocument()
 
-    await user.click(screen.getByRole('tab', { name: /Campus Shops \(1\)/i }))
+    expect(screen.queryByText(/Campus Shops?/i)).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: /^Shops \(1\)/i }))
     expect(screen.getByText('Mart Nine')).toBeInTheDocument()
     expect(screen.queryByText('Campus Bistro')).not.toBeInTheDocument()
     expect(screen.queryByText('Raju Chaat Tapri')).not.toBeInTheDocument()

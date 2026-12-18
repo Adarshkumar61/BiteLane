@@ -1,3 +1,4 @@
+import { Check, Copy } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -17,6 +18,7 @@ import {
   fetchOrder,
 } from '@/lib/api'
 import { formatRupees } from '@/lib/money'
+import { getVendorTypeLabel } from '@/lib/vendor-types'
 import type {
   CustomerOrder,
   OrderRealtimeEventPayload,
@@ -62,6 +64,58 @@ const ACTIVE_CUSTOMER_STATUSES = new Set([
   'ready_for_pickup',
 ])
 
+function formatItemsSummary(items: CustomerOrder['items']): string {
+  if (items.length === 0) {
+    return 'Order items recorded'
+  }
+  const totalCount = items.reduce((sum, item) => sum + item.quantity, 0)
+  const preview = items
+    .slice(0, 2)
+    .map((item) => `${item.quantity} × ${item.item_name}`)
+    .join(', ')
+  const extraCount = items.length > 2 ? ` +${items.length - 2} more` : ''
+  return `${totalCount} ${totalCount === 1 ? 'item' : 'items'}: ${preview}${extraCount}`
+}
+
+function CopyOrderIdButton({ orderNumber }: { orderNumber: string }) {
+  const [copied, setCopied] = useState(false)
+
+  async function handleCopy() {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(orderNumber)
+      }
+      setCopied(true)
+      window.setTimeout(() => {
+        setCopied(false)
+      }, 2000)
+    } catch {
+      setCopied(false)
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      aria-label="Copy order ID"
+      onClick={() => void handleCopy()}
+      className="inline-flex min-h-8 shrink-0 cursor-pointer items-center gap-1 rounded-full border border-line bg-paper px-2.5 py-1 text-xs font-medium text-ink transition hover:border-ink/40"
+    >
+      {copied ? (
+        <>
+          <Check size={12} className="text-sage" aria-hidden />
+          <span>Copied</span>
+        </>
+      ) : (
+        <>
+          <Copy size={12} aria-hidden />
+          <span>Copy ID</span>
+        </>
+      )}
+    </button>
+  )
+}
+
 export function CustomerOrdersPage() {
   const { orderId: routeOrderId } = useParams()
   const { session } = useAuth()
@@ -75,6 +129,7 @@ export function CustomerOrdersPage() {
   const [nowMs, setNowMs] = useState(() => Date.now())
   const refreshAbortRef = useRef<AbortController | null>(null)
   const refreshSequenceRef = useRef(0)
+  const detailSectionRef = useRef<HTMLElement | null>(null)
 
   const ordersQuery = useQuery({
     queryKey: ['customer-orders', userId, 'mine', visibleLimit],
@@ -253,21 +308,22 @@ export function CustomerOrdersPage() {
 
   return (
     <AppShell>
-      <Container className="max-w-5xl py-12 sm:py-16">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div>
+      <Container className="max-w-5xl py-6 sm:py-10">
+        <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
+          <div className="min-w-0">
             <p className="text-xs font-semibold tracking-[0.18em] text-chili uppercase">
               Customer orders
             </p>
-            <h1 className="mt-3 font-display text-4xl font-semibold tracking-tight">
+            <h1 className="mt-1.5 font-display text-3xl font-semibold tracking-tight sm:mt-2 sm:text-4xl">
               Your orders
             </h1>
-            <p className="mt-2 text-sm text-ink-muted">
+            <p className="mt-1.5 text-sm text-ink-muted">
               Track your order status, pickup point, and four-digit pickup code.
             </p>
           </div>
           <Button
             variant="ghost"
+            className="min-h-10 px-4 py-2 text-xs sm:min-h-11 sm:text-sm"
             disabled={ordersQuery.isFetching}
             onClick={() => {
               void ordersQuery.refetch()
@@ -280,18 +336,15 @@ export function CustomerOrdersPage() {
           </Button>
         </div>
 
-        <div className="mt-4 space-y-3">
-          {realtimeState === 'connected' ? (
-            <p className="text-xs font-medium text-sage" role="status">
-              Live order updates active
-            </p>
-          ) : realtimeState === 'reconnecting' ? (
-            <p className="text-xs text-ink-muted" role="status">
-              Reconnecting live order updates…
-            </p>
-          ) : null}
-          <PushNotificationSettings context="customer" />
-        </div>
+        {realtimeState === 'connected' ? (
+          <p className="mt-3 text-xs font-medium text-sage" role="status">
+            Live order updates active
+          </p>
+        ) : realtimeState === 'reconnecting' ? (
+          <p className="mt-3 text-xs text-ink-muted" role="status">
+            Reconnecting live order updates…
+          </p>
+        ) : null}
 
         {ordersQuery.isPending ? (
           <OrdersDashboardSkeleton
@@ -321,8 +374,8 @@ export function CustomerOrdersPage() {
             </Link>
           </section>
         ) : (
-          <div className="mt-8 grid gap-6 lg:grid-cols-[0.95fr_1.05fr] lg:items-start">
-            <section aria-label="Order list">
+          <div className="mt-6 grid min-w-0 gap-6 lg:mt-8 lg:grid-cols-[0.95fr_1.05fr] lg:items-start">
+            <section className="order-last min-w-0 lg:order-1" aria-label="Order list">
               {(() => {
                 const allOrders = ordersQuery.data
                 const activeCount = allOrders.filter((entry) =>
@@ -369,23 +422,29 @@ export function CustomerOrdersPage() {
                             order.order_status,
                           )
                           return (
-                            <li key={order.id}>
+                            <li
+                              key={order.id}
+                              className={`min-w-0 overflow-hidden rounded-2xl border transition duration-150 ${
+                                selected
+                                  ? 'border-chili bg-card ring-2 ring-chili/25'
+                                  : 'border-line bg-card hover:border-ink/40'
+                              }`}
+                            >
                               <button
                                 type="button"
                                 onClick={() => {
                                   setSelectedOrderId(order.id)
                                   setPickupCodeError(null)
+                                  if (window.matchMedia?.('(max-width: 1023px)').matches) {
+                                    detailSectionRef.current?.scrollIntoView({
+                                      behavior: 'smooth',
+                                      block: 'start',
+                                    })
+                                  }
                                 }}
-                                className={`w-full cursor-pointer rounded-2xl border p-4 text-left transition duration-150 active:scale-[0.98] motion-reduce:active:scale-100 ${
-                                  selected
-                                    ? 'border-chili bg-card ring-2 ring-chili/25'
-                                    : 'border-line bg-card hover:border-ink/40'
-                                }`}
+                                className="w-full min-w-0 cursor-pointer p-3.5 text-left active:scale-[0.99] motion-reduce:active:scale-100 sm:p-4"
                               >
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span className="font-semibold text-ink">
-                                    {order.order_number}
-                                  </span>
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   <span
                                     className={`rounded-full border px-2.5 py-0.5 text-xs font-medium capitalize ${
                                       isActiveOrder
@@ -395,14 +454,41 @@ export function CustomerOrdersPage() {
                                   >
                                     {formatOrderStatus(order.order_status)}
                                   </span>
+                                  <span className="rounded-full border border-line bg-paper px-2.5 py-0.5 text-[11px] font-semibold text-ink">
+                                    {getVendorTypeLabel(order.restaurant.vendor_type)}
+                                  </span>
+                                  <span className="rounded-full border border-line bg-paper px-2.5 py-0.5 text-[11px] capitalize text-ink-muted">
+                                    Payment: {order.payment_status.replaceAll('_', ' ')}
+                                  </span>
                                 </div>
-                                <p className="mt-1 text-sm text-ink-muted">
-                                  {order.restaurant.name} · {formatRupees(order.total_amount)}
+                                <div className="mt-2.5 flex items-start justify-between gap-3">
+                                  <span className="min-w-0 flex-1 break-words font-semibold text-ink">
+                                    {order.restaurant.name}
+                                  </span>
+                                  <span className="shrink-0 font-semibold text-ink tabular-nums">
+                                    {formatRupees(order.total_amount)}
+                                  </span>
+                                </div>
+                                <p className="mt-1.5 break-all font-mono text-xs font-semibold text-ink sm:text-sm">
+                                  {order.order_number}
                                 </p>
-                                <p className="mt-1 text-xs text-ink-muted">
-                                  Placed {formatTimestamp(order.created_at)}
-                                </p>
+                                <div className="mt-2 space-y-1 text-xs text-ink-muted">
+                                  <p className="break-words">
+                                    {formatLocationType(order.order_location_type)}:{' '}
+                                    {order.customer_location ?? 'Saved prior to location tracking'}
+                                  </p>
+                                  <p className="break-words">
+                                    {formatItemsSummary(order.items)}
+                                  </p>
+                                  <p>Placed {formatTimestamp(order.created_at)}</p>
+                                </div>
                               </button>
+                              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 bg-paper/45 px-3.5 py-2 sm:px-4">
+                                <CopyOrderIdButton orderNumber={order.order_number} />
+                                <span className="text-[11px] font-medium text-ink-muted">
+                                  {selected ? 'Showing full details' : 'Tap card for details'}
+                                </span>
+                              </div>
                             </li>
                           )
                         })}
@@ -427,21 +513,36 @@ export function CustomerOrdersPage() {
 
             {activeOrder ? (
               <section
-                className="rounded-2xl border border-line bg-card p-6"
+                ref={detailSectionRef}
+                className="order-first min-w-0 rounded-2xl border border-line bg-card p-4 sm:p-6 lg:order-2"
                 aria-label="Order details"
               >
-                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-4">
-                  <div>
-                    <p className="text-xs font-semibold tracking-wide text-ink-muted uppercase">
-                      {activeOrder.restaurant.name}
-                    </p>
-                    <h2 className="mt-1 font-display text-2xl font-semibold">
+                <div className="border-b border-line pb-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                      <p className="min-w-0 break-words text-xs font-semibold tracking-wide text-ink-muted uppercase">
+                        {activeOrder.restaurant.name}
+                      </p>
+                      <span className="rounded-full border border-line bg-paper px-2.5 py-0.5 text-[11px] font-semibold text-ink">
+                        {getVendorTypeLabel(activeOrder.restaurant.vendor_type)}
+                      </span>
+                    </div>
+                    <span className="rounded-full border border-line bg-paper px-3 py-1 text-xs font-semibold capitalize text-ink">
+                      {formatOrderStatus(activeOrder.order_status)}
+                    </span>
+                  </div>
+                  <div className="mt-2.5 flex flex-wrap items-start justify-between gap-2">
+                    <h2 className="min-w-0 flex-1 break-all font-display text-lg leading-snug font-semibold text-ink sm:text-2xl">
                       {activeOrder.order_number}
                     </h2>
+                    <CopyOrderIdButton orderNumber={activeOrder.order_number} />
                   </div>
-                  <span className="rounded-full border border-line bg-paper px-3 py-1 text-xs font-semibold capitalize text-ink">
-                    {formatOrderStatus(activeOrder.order_status)}
-                  </span>
+                  <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-muted">
+                    <span>Placed {formatTimestamp(activeOrder.created_at)}</span>
+                    <span className="font-semibold text-ink tabular-nums">
+                      Total: {formatRupees(activeOrder.total_amount)}
+                    </span>
+                  </div>
                 </div>
 
                 {activeOrder.order_status === 'ready_for_pickup' && !isOtpRequired ? (
@@ -604,7 +705,7 @@ export function CustomerOrdersPage() {
                   </p>
                 ) : null}
 
-                <div className="mt-5 rounded-xl border border-line bg-paper p-4">
+                <div className="mt-5 rounded-xl border border-line bg-paper p-3.5 sm:p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-semibold tracking-wide text-ink-muted uppercase">
                       {formatLocationType(activeOrder.order_location_type)}
@@ -613,11 +714,11 @@ export function CustomerOrdersPage() {
                       Payment: {activeOrder.payment_status.replaceAll('_', ' ')}
                     </span>
                   </div>
-                  <p className="mt-2 text-sm font-medium text-ink">
+                  <p className="mt-2 break-words text-sm font-medium text-ink">
                     {activeOrder.customer_location ?? 'Saved prior to location tracking'}
                   </p>
                   {activeOrder.special_instructions ? (
-                    <p className="mt-2 text-xs text-ink-muted">
+                    <p className="mt-2 break-words text-xs text-ink-muted">
                       Note: {activeOrder.special_instructions}
                     </p>
                   ) : null}
@@ -670,9 +771,9 @@ export function CustomerOrdersPage() {
                     {activeOrder.items.map((item, index) => (
                       <li
                         key={`${item.item_name}-${index}`}
-                        className="flex items-center justify-between gap-4 px-4 py-3 text-sm"
+                        className="flex flex-wrap items-start justify-between gap-2 px-3.5 py-3 text-sm sm:flex-nowrap sm:items-center sm:gap-4 sm:px-4"
                       >
-                        <div>
+                        <div className="min-w-0 flex-1 break-words">
                           <span className="font-medium text-ink">
                             {item.quantity} × {item.item_name}
                           </span>
@@ -680,7 +781,7 @@ export function CustomerOrdersPage() {
                             ({formatRupees(item.unit_price)} each)
                           </span>
                         </div>
-                        <span className="font-semibold text-ink">
+                        <span className="shrink-0 font-semibold text-ink tabular-nums">
                           {formatRupees(item.line_total)}
                         </span>
                       </li>
@@ -695,6 +796,10 @@ export function CustomerOrdersPage() {
             ) : null}
           </div>
         )}
+
+        <div className="mt-6">
+          <PushNotificationSettings context="customer" />
+        </div>
       </Container>
     </AppShell>
   )

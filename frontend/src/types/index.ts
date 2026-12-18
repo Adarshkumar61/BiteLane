@@ -283,6 +283,7 @@ export type CustomerOrder = {
   restaurant: {
     name: string
     slug: string
+    vendor_type?: VendorType
   }
   subtotal: string
   commission_amount: string

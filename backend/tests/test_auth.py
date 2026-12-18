@@ -2075,6 +2075,7 @@ def test_order_rounds_fixed_five_percent_commission_half_up_and_preserves_snapsh
     assert order_data["restaurant"] == {
         "name": "Order Cafe",
         "slug": restaurant.slug,
+        "vendor_type": "restaurant",
     }
     assert order_data["items"] == [
         {
@@ -2366,7 +2367,8 @@ def test_order_history_and_details_are_customer_scoped(
 @pytest.mark.parametrize(
     ("location_type", "raw_location", "expected_location"),
     [
-        ("campus", "  Hostel 4 Main Gate  ", "Hostel 4 Main Gate"),
+        ("campus", "  Hostel 4 Main Gate  ", "Main Gate"),
+        ("campus", "Library Courtyard", "Main Gate"),
         ("outside", "  College Road near East Gate  ", "College Road near East Gate"),
     ],
 )
@@ -2386,7 +2388,7 @@ def test_order_creation_persists_and_returns_pickup_location_without_phone_expos
     profile.verified_phone = "+919876543210"
     restaurant, menu_item = add_order_restaurant_and_item(
         db_session,
-        slug=f"pickup-{location_type}",
+        slug=f"pickup-{location_type}-{uuid4().hex[:6]}",
     )
 
     response = post_order(
@@ -2467,7 +2469,7 @@ def test_order_creation_rejects_missing_blank_invalid_or_overlong_location(
 @pytest.mark.parametrize(
     ("second_type", "second_location"),
     [
-        ("campus", "Library Porch"),
+        ("outside", "Main Gate"),
         ("outside", "Hostel 4 Gate"),
     ],
 )
@@ -2493,7 +2495,7 @@ def test_order_idempotency_conflicts_when_location_type_or_location_changes(
         restaurant_slug=restaurant.slug,
         items=[(menu_item.id, 1)],
         order_location_type="campus",
-        customer_location="Hostel 4 Gate",
+        customer_location="Main Gate",
     )
     replay = post_order(
         client,
@@ -2517,8 +2519,48 @@ def test_order_idempotency_conflicts_when_location_type_or_location_changes(
     assert first.status_code == 201
     assert replay.status_code == 200
     assert replay.json()["id"] == first.json()["id"]
+    assert replay.json()["customer_location"] == "Main Gate"
     assert conflict.status_code == 409
     assert len(db_session.scalars(select(Order)).all()) == 1
+
+
+def test_historical_campus_orders_retain_saved_pickup_location(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    user_id = uuid4()
+    add_profile(db_session, user_id)
+    restaurant, _ = add_order_restaurant_and_item(
+        db_session,
+        slug=f"legacy-campus-loc-{uuid4().hex[:6]}",
+    )
+    historical_order = Order(
+        customer_id=user_id,
+        restaurant_id=restaurant.id,
+        order_number="BL-HIST-CAMPUS",
+        subtotal=Decimal("50.00"),
+        commission_amount=Decimal("2.50"),
+        restaurant_amount=Decimal("47.50"),
+        total_amount=Decimal("50.00"),
+        order_location_type="campus",
+        customer_location="Library Courtyard",
+    )
+    db_session.add(historical_order)
+    db_session.commit()
+
+    mine = client.get("/orders/mine", headers=bearer(token_factory(user_id)))
+    detail = client.get(
+        f"/orders/{historical_order.id}",
+        headers=bearer(token_factory(user_id)),
+    )
+
+    assert mine.status_code == 200
+    assert mine.json()[0]["order_location_type"] == "campus"
+    assert mine.json()[0]["customer_location"] == "Library Courtyard"
+    assert detail.status_code == 200
+    assert detail.json()["order_location_type"] == "campus"
+    assert detail.json()["customer_location"] == "Library Courtyard"
 
 
 def test_historical_orders_with_null_location_remain_readable(

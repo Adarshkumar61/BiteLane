@@ -24,7 +24,7 @@ import type { VendorType } from '@/types'
 
 const DISCOVERY_TABS: readonly { value: 'all' | VendorType; label: string }[] = [
   { value: 'all', label: 'All kitchens' },
-  { value: 'shop', label: 'Campus Shops' },
+  { value: 'shop', label: 'Shops' },
   { value: 'restaurant', label: 'Restaurants' },
   { value: 'street_food', label: 'Street Food' },
 ]

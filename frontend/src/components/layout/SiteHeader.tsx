@@ -157,16 +157,16 @@ export function SiteHeader() {
 
   return (
     <header className="sticky top-0 z-40 border-b border-line/80 bg-paper/95 backdrop-blur">
-      <Container className="flex items-center justify-between gap-3 py-3.5">
+      <Container className="flex items-center justify-between gap-2 py-3 sm:gap-3 sm:py-3.5">
         <Link
           to={isAdmin ? '/admin' : '/'}
-          className="flex shrink-0 items-center gap-2 text-ink"
+          className="flex min-w-0 shrink-0 items-center gap-1.5 text-ink sm:gap-2"
           onClick={() => setMobileNavOpen(false)}
         >
-          <span className="flex h-9 w-9 items-center justify-center rounded-full bg-chili text-white">
-            <UtensilsCrossed size={18} aria-hidden />
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-chili text-white sm:h-9 sm:w-9">
+            <UtensilsCrossed size={16} className="sm:h-[18px] sm:w-[18px]" aria-hidden />
           </span>
-          <span className="font-display text-xl font-semibold tracking-tight">
+          <span className="font-display text-lg font-semibold tracking-tight sm:text-xl">
             BiteLane
           </span>
         </Link>
@@ -201,26 +201,26 @@ export function SiteHeader() {
           )}
         </nav>
 
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-2">
           {!roleLoading && !isAdmin ? (
             <Link
               to="/cart"
               className={buttonClassName(
                 'ghost',
-                'relative min-h-11 min-w-11 px-2.5 py-0 sm:w-auto sm:pr-4 sm:pl-3',
+                'relative min-h-10 min-w-10 px-2 py-0 sm:min-h-11 sm:w-auto sm:pr-4 sm:pl-3',
               )}
               aria-label={`Cart, ${cartItemCount} items`}
             >
               <ShoppingCart size={18} aria-hidden />
               <span className="hidden sm:inline">Cart</span>
-              <span className="absolute -top-1 -right-1 min-w-5 rounded-full bg-chili px-1 text-center text-[11px] leading-5 text-white">
+              <span className="absolute -top-0.5 -right-0.5 min-w-4 rounded-full bg-chili px-1 text-center text-[10px] leading-4 text-white sm:-top-1 sm:-right-1 sm:min-w-5 sm:text-[11px] sm:leading-5">
                 {cartItemCount}
               </span>
             </Link>
           ) : null}
 
           {roleLoading ? (
-            <Skeleton className="h-10 w-24 rounded-full" />
+            <Skeleton className="h-10 w-20 rounded-full sm:w-24" />
           ) : session && !isSessionRejected ? (
             <>
               {hasProfileLoadError ? (
@@ -243,7 +243,7 @@ export function SiteHeader() {
                 }}
                 className={buttonClassName(
                   'ghost',
-                  'min-h-11 px-3 py-2 text-xs sm:px-4 sm:text-sm',
+                  'min-h-10 px-2.5 py-1.5 text-xs sm:min-h-11 sm:px-4 sm:py-2 sm:text-sm',
                 )}
               >
                 Account
@@ -254,7 +254,7 @@ export function SiteHeader() {
               to="/login"
               className={buttonClassName(
                 'primary',
-                'min-h-11 px-3.5 py-2 text-xs sm:px-4 sm:text-sm',
+                'min-h-10 px-2.5 py-1.5 text-xs sm:min-h-11 sm:px-4 sm:py-2 sm:text-sm',
               )}
             >
               Sign in
@@ -263,7 +263,7 @@ export function SiteHeader() {
 
           <button
             type="button"
-            className="inline-flex h-11 w-11 items-center justify-center rounded-full text-ink md:hidden"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-full text-ink sm:h-11 sm:w-11 md:hidden"
             aria-expanded={mobileNavOpen}
             aria-controls="mobile-nav"
             onClick={() => setMobileNavOpen(!mobileNavOpen)}
@@ -310,7 +310,7 @@ export function SiteHeader() {
       {mobileNavOpen ? (
         <nav
           id="mobile-nav"
-          className="border-t border-line bg-paper px-5 py-4 md:hidden"
+          className="border-t border-line bg-paper px-4 py-3 md:hidden"
           aria-label="Mobile"
         >
           {roleLoading ? (

@@ -486,4 +486,47 @@ describe('CustomerOrdersPage tracking and pickup code experience', () => {
     expect(await screen.findByTestId('customer-pickup-code-card')).toHaveTextContent('6291')
     expect(screen.queryByTestId('customer-pickup-ready-no-otp')).not.toBeInTheDocument()
   })
+
+  it('safely wraps long order IDs, copies full ID, shows vendor type Shop & historical pickup location', async () => {
+    const user = userEvent.setup()
+    const writeTextMock = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    })
+
+    const longOrderId = 'BL-8F9A7B6C5D4E3F2A1B0C9D8E7F6A5B4C'
+    const historicalShopOrder = makeOrder({
+      id: 'order-long-1',
+      order_number: longOrderId,
+      restaurant: {
+        name: 'Hostel Corner Mart',
+        slug: 'hostel-corner-mart',
+        vendor_type: 'shop',
+      },
+      order_status: 'preparing',
+      payment_status: 'success',
+      order_location_type: 'campus',
+      customer_location: 'Library Courtyard',
+      total_amount: '140.00',
+    })
+
+    vi.mocked(fetchMyOrders).mockResolvedValue([historicalShopOrder])
+    vi.mocked(fetchOrder).mockResolvedValue(historicalShopOrder)
+
+    renderCustomerOrdersPage()
+
+    const heading = await screen.findByRole('heading', { name: longOrderId })
+    expect(heading).toHaveClass('break-all')
+    expect(screen.getAllByText('Shop').length).toBeGreaterThanOrEqual(2)
+    expect(screen.queryByText(/Campus Shop/i)).not.toBeInTheDocument()
+    expect(screen.getByText('Library Courtyard')).toBeInTheDocument()
+    expect(screen.getAllByText(/Payment: success/i).length).toBeGreaterThanOrEqual(1)
+    expect(screen.getAllByText(/2 × Veg Bowl/).length).toBeGreaterThanOrEqual(1)
+
+    const copyButtons = screen.getAllByRole('button', { name: 'Copy order ID' })
+    await user.click(copyButtons[0])
+    expect(writeTextMock).toHaveBeenCalledWith(longOrderId)
+    expect(await screen.findByText('Copied')).toBeInTheDocument()
+  })
 })

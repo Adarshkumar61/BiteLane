@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
@@ -164,12 +164,13 @@ describe('CartPage pickup location and checkout safety', () => {
     expect(screen.queryByTestId('outside-location-panel')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('radio', { name: 'Campus' }))
-    expect(screen.getByTestId('campus-location-panel')).toBeInTheDocument()
-    const campusInput = screen.getByLabelText(
-      'Where inside campus should the restaurant meet you?',
-    )
-    expect(campusInput.tagName).toBe('INPUT')
-    fireEvent.change(campusInput, { target: { value: 'Hostel 4' } })
+    const campusPanel = screen.getByTestId('campus-location-panel')
+    expect(campusPanel).toBeInTheDocument()
+    expect(screen.getByText('Campus pickup point: Main Gate')).toBeInTheDocument()
+    expect(within(campusPanel).queryByRole('textbox')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Hostel Block' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Academic Block' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Library Courtyard' })).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('radio', { name: 'Outside Campus' }))
     expect(screen.queryByTestId('campus-location-panel')).not.toBeInTheDocument()
@@ -182,10 +183,12 @@ describe('CartPage pickup location and checkout safety', () => {
 
     await user.click(screen.getByRole('radio', { name: 'Campus' }))
     expect(screen.getByTestId('campus-location-panel')).toBeInTheDocument()
+    expect(screen.getByText('Campus pickup point: Main Gate')).toBeInTheDocument()
     expect(screen.queryByTestId('outside-location-panel')).not.toBeInTheDocument()
+    expect(useCartStore.getState().checkout.customerLocation).toBe('Main Gate')
   })
 
-  it('blocks checkout without a non-blank location and sends trimmed location details to createOrder', async () => {
+  it('defaults Campus to fixed Main Gate, rejects blank Outside Campus, and sends selected location to createOrder', async () => {
     const user = userEvent.setup()
     const createdOrder: CustomerOrder = {
       id: 'order-1',
@@ -198,7 +201,7 @@ describe('CartPage pickup location and checkout safety', () => {
       order_status: 'pending_acceptance',
       payment_status: 'pending',
       order_location_type: 'campus',
-      customer_location: 'Hostel 4 Gate',
+      customer_location: 'Main Gate',
       special_instructions: null,
       created_at: '2026-12-05T10:00:00Z',
       updated_at: '2026-12-05T10:00:00Z',
@@ -251,17 +254,16 @@ describe('CartPage pickup location and checkout safety', () => {
     const payButton = screen.getByRole('button', { name: 'Continue to payment' })
     expect(payButton).toBeDisabled()
 
-    await user.click(screen.getByRole('radio', { name: 'Campus' }))
+    await user.click(screen.getByRole('radio', { name: 'Outside Campus' }))
     expect(payButton).toBeDisabled()
-
-    const campusInput = screen.getByLabelText(
-      'Where inside campus should the restaurant meet you?',
+    const outsideInput = screen.getByLabelText(
+      'Where outside campus should the restaurant meet you?',
     )
-    fireEvent.change(campusInput, { target: { value: '   ' } })
+    fireEvent.change(outsideInput, { target: { value: '   ' } })
     expect(payButton).toBeDisabled()
-    expect(createOrder).not.toHaveBeenCalled()
 
-    fireEvent.change(campusInput, { target: { value: '  Hostel 4 Gate  ' } })
+    await user.click(screen.getByRole('radio', { name: 'Campus' }))
+    expect(screen.getByText('Campus pickup point: Main Gate')).toBeInTheDocument()
     expect(payButton).toBeEnabled()
 
     await user.click(payButton)
@@ -272,7 +274,7 @@ describe('CartPage pickup location and checkout safety', () => {
           restaurant_slug: 'campus-cafe',
           items: [{ menu_item_id: 'item-1', quantity: 1 }],
           order_location_type: 'campus',
-          customer_location: 'Hostel 4 Gate',
+          customer_location: 'Main Gate',
         },
         'idem-key-1',
       )
@@ -506,9 +508,8 @@ describe('CartPage pickup location and checkout safety', () => {
     renderCartPage()
     expect(await screen.findByText('Veg Bowl')).toBeInTheDocument()
     expect(screen.getByRole('radio', { name: 'Campus' })).toBeEnabled()
-    expect(screen.getByLabelText('Where inside campus should the restaurant meet you?')).toHaveValue(
-      'Library Courtyard',
-    )
+    expect(screen.getByText('Campus pickup point: Main Gate')).toBeInTheDocument()
+    expect(within(screen.getByTestId('campus-location-panel')).queryByRole('textbox')).not.toBeInTheDocument()
     expect(screen.queryByText('Locked for this order')).not.toBeInTheDocument()
     expect(
       screen.queryByText('Cart items are locked while an order request or payment is in progress.'),
@@ -672,10 +673,7 @@ describe('CartPage pickup location and checkout safety', () => {
     renderCartPage(customerSession)
     await screen.findByText('Veg Bowl')
     await user.click(screen.getByRole('radio', { name: 'Campus' }))
-    fireEvent.change(
-      screen.getByLabelText('Where inside campus should the restaurant meet you?'),
-      { target: { value: 'Main Gate' } },
-    )
+    expect(screen.getByText('Campus pickup point: Main Gate')).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Continue to payment' }))
     await waitFor(() => {
