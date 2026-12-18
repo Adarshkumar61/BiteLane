@@ -65,6 +65,7 @@ class InMemoryRateLimiter:
 
 pickup_code_read_rate_limiter = InMemoryRateLimiter()
 pickup_verify_rate_limiter = InMemoryRateLimiter()
+pickup_bypass_rate_limiter = InMemoryRateLimiter()
 pickup_reissue_rate_limiter = InMemoryRateLimiter()
 push_subscribe_rate_limiter = InMemoryRateLimiter()
 push_unsubscribe_rate_limiter = InMemoryRateLimiter()
