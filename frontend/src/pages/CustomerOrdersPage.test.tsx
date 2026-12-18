@@ -338,6 +338,24 @@ describe('CustomerOrdersPage tracking and pickup code experience', () => {
     expect(fetchMyOrderPickupCode).not.toHaveBeenCalled()
   })
 
+  it('shows neutral completion banner without claiming OTP verification when completed without redemption timestamp', async () => {
+    const completedBypassOrder = makeOrder({
+      order_status: 'completed',
+      pickup_code: null,
+      pickup_code_redeemed_at: null,
+    })
+    vi.mocked(fetchMyOrders).mockResolvedValue([completedBypassOrder])
+    vi.mocked(fetchOrder).mockResolvedValue(completedBypassOrder)
+
+    renderCustomerOrdersPage('/orders/order-1')
+
+    expect(await screen.findByText('Order completed')).toBeInTheDocument()
+    expect(
+      screen.getByText('Your pickup order has been completed.'),
+    ).toBeInTheDocument()
+    expect(fetchMyOrderPickupCode).not.toHaveBeenCalled()
+  })
+
   it('shows paid confirmation deadline and automatic cancellation plus refund states accurately', async () => {
     const pendingPaidOrder = makeOrder({
       order_status: 'pending_acceptance',

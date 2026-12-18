@@ -43,7 +43,7 @@ def test_migration_chain_fresh_0001_to_0015_isolated_schema() -> None:
         pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
 
     cfg, script = _alembic_config_and_script()
-    assert script.get_heads() == ["0015_revoke_security_definer_exec"]
+    assert script.get_heads() == ["0016_pickup_completion_bypass"]
     expected = [
         *_EXPECTED_MIGRATION_CHAIN,
         "0013_admin_audit_logs",
@@ -52,7 +52,7 @@ def test_migration_chain_fresh_0001_to_0015_isolated_schema() -> None:
     ]
     ordered = [
         rev.revision
-        for rev in reversed(list(script.walk_revisions("base", "heads")))
+        for rev in reversed(list(script.walk_revisions("base", "0015_revoke_security_definer_exec")))
     ]
     assert ordered == expected
 
@@ -64,7 +64,7 @@ def test_migration_chain_fresh_0001_to_0015_isolated_schema() -> None:
                 cfg,
                 script,
                 pub_schema=pub_schema,
-                target_rev="head",
+                target_rev="0015_revoke_security_definer_exec",
             )
             assert applied == expected
             version_num = conn.execute(

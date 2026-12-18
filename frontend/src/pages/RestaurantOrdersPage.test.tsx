@@ -8,6 +8,7 @@ import { AuthContext, type AuthContextValue } from '@/auth/AuthContext'
 import { RestaurantOrdersPage } from '@/pages/RestaurantOrdersPage'
 import {
   acceptRestaurantOrder,
+  completeRestaurantOrderWithoutOtp,
   fetchMyRestaurants,
   fetchPushStatus,
   fetchRestaurant,
@@ -29,6 +30,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     acceptRestaurantOrder: vi.fn(),
+    completeRestaurantOrderWithoutOtp: vi.fn(),
     fetchMyRestaurants: vi.fn(),
     fetchPushStatus: vi.fn(),
     fetchRestaurant: vi.fn(),
@@ -462,5 +464,87 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
       screen.getByRole('button', { name: 'Unmute sound' }),
     ).toBeInTheDocument()
     expect(window.localStorage.getItem('bitelane:restaurant-alert-muted')).toBe('true')
+  })
+
+  it('supports Complete Without OTP dialog with mandatory non-blank reason across owner, manager, and staff roles', async () => {
+    const user = userEvent.setup()
+    for (const role of ['owner', 'manager', 'staff'] as const) {
+      vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership(role)])
+      vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+        makeRestaurantOrder({
+          order_status: 'ready_for_pickup',
+          pickup_expires_at: '2099-12-06T10:00:00.000Z',
+        }),
+      ])
+      vi.mocked(completeRestaurantOrderWithoutOtp).mockResolvedValueOnce(
+        makeRestaurantOrder({
+          order_status: 'completed',
+          pickup_redeemed_at: null,
+          pickup_bypassed_at: '2026-12-18T10:25:00.000Z',
+        }),
+      )
+
+      renderRestaurantOrdersPage()
+
+      expect(await screen.findByText('Verify Pickup OTP')).toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: 'Complete Without OTP' }))
+
+      const dialog = screen.getByRole('dialog')
+      expect(dialog).toBeInTheDocument()
+
+      const confirmBtn = screen.getByRole('button', { name: 'Confirm completion' })
+      expect(confirmBtn).toBeDisabled()
+
+      const reasonInput = screen.getByLabelText('Bypass reason')
+      await user.type(reasonInput, '   ')
+      expect(confirmBtn).toBeDisabled()
+
+      await user.clear(reasonInput)
+      await user.type(reasonInput, 'Customer phone battery died at counter')
+      expect(confirmBtn).toBeEnabled()
+
+      await user.click(confirmBtn)
+      await waitFor(() => {
+        expect(completeRestaurantOrderWithoutOtp).toHaveBeenCalledWith(
+          'rest-1',
+          'order-1',
+          'Customer phone battery died at counter',
+        )
+      })
+      expect(await screen.findByText('Completed')).toBeInTheDocument()
+      expect(
+        screen.getByText(/Completed without OTP \(audit logged\) on/),
+      ).toBeInTheDocument()
+      expect(
+        screen.getByText(/completed without OTP \(audit recorded\)/i),
+      ).toBeInTheDocument()
+
+      cleanup()
+    }
+  })
+
+  it('displays error and preserves dialog when Complete Without OTP backend request fails', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('staff')])
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+      makeRestaurantOrder({ order_status: 'ready_for_pickup' }),
+    ])
+    vi.mocked(completeRestaurantOrderWithoutOtp).mockRejectedValueOnce(
+      new Error('Order is not ready for pickup completion.'),
+    )
+
+    renderRestaurantOrdersPage()
+    await user.click(await screen.findByRole('button', { name: 'Complete Without OTP' }))
+    await user.type(
+      screen.getByLabelText('Bypass reason'),
+      'Verbal confirmation at pickup window',
+    )
+    await user.click(screen.getByRole('button', { name: 'Confirm completion' }))
+
+    expect(await screen.findByRole('dialog')).toBeInTheDocument()
+    expect(screen.getAllByRole('alert').some((el) => el.textContent?.includes('Order is not ready for pickup completion.'))).toBe(true)
+
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 })

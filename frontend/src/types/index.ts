@@ -318,6 +318,7 @@ export type RestaurantOrder = {
   pickup_failed_attempts?: number
   pickup_reissued_at?: string | null
   pickup_reissue_count?: number
+  pickup_bypassed_at?: string | null
   items: RestaurantOrderItem[]
 }
 
@@ -349,7 +350,7 @@ export type PushSubscriptionSummary = {
 
 export type OrderRealtimeEventPayload = {
   event_id: string
-  event_type: 'order.paid' | 'order.ready_for_pickup'
+  event_type: 'order.paid' | 'order.ready_for_pickup' | 'order.completed'
   order_id: string
   order_number: string
   restaurant_id: string

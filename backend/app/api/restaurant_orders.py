@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import logging
 from typing import NoReturn, Optional
 from uuid import UUID
 
@@ -23,14 +24,20 @@ from app.models import (
     OrderStatusHistory,
     Payment,
     PaymentStatus,
+    PickupBypassAuditLog,
     PickupVerification,
     PickupVerificationEvent,
+    Refund,
     Restaurant,
     RestaurantMember,
+    RestaurantMemberRole,
     RestaurantStatus,
 )
 from app.services.db_concurrency import run_with_concurrency_retry
-from app.services.notifications import enqueue_order_ready_event
+from app.services.notifications import (
+    enqueue_order_completed_event,
+    enqueue_order_ready_event,
+)
 from app.services.order_deadlines import acceptance_deadline
 from app.services.pickup_verification import (
     PickupCodeCryptoError,
@@ -52,6 +59,12 @@ router = APIRouter(
     prefix="/restaurants/{restaurant_id}/orders",
     tags=["restaurant orders"],
 )
+logger = logging.getLogger("bitelane.restaurant_orders")
+_BYPASS_ALLOWED_ROLES = {
+    RestaurantMemberRole.OWNER.value,
+    RestaurantMemberRole.MANAGER.value,
+    RestaurantMemberRole.STAFF.value,
+}
 
 
 class RestaurantOrderItemResponse(BaseModel):
@@ -83,7 +96,18 @@ class RestaurantOrderResponse(BaseModel):
     pickup_failed_attempts: int = 0
     pickup_reissued_at: Optional[datetime] = None
     pickup_reissue_count: int = 0
+    pickup_bypassed_at: Optional[datetime] = None
     items: list[RestaurantOrderItemResponse]
+
+
+class RestaurantOrderPickupBypassRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    reason: str = Field(
+        min_length=1,
+        max_length=500,
+        description="Mandatory operational reason for bypassing pickup OTP verification.",
+    )
 
 
 class RestaurantOrderRejectRequest(BaseModel):
@@ -114,6 +138,7 @@ def _paid_order_statement(restaurant_id: UUID):
         .options(
             selectinload(Order.items),
             selectinload(Order.pickup_verification),
+            selectinload(Order.pickup_bypass_audit_log),
         )
         .where(
             Order.restaurant_id == restaurant_id,
@@ -170,6 +195,11 @@ def _order_response(
         pickup_reissue_count=(
             verification.reissue_count if verification is not None else 0
         ),
+        pickup_bypassed_at=(
+            order.pickup_bypass_audit_log.created_at
+            if order.pickup_bypass_audit_log is not None
+            else None
+        ),
         items=[
             RestaurantOrderItemResponse(
                 item_name=item.item_name,
@@ -186,6 +216,70 @@ def _order_response(
             )
         ],
     )
+
+
+def _reload_restaurant_order(
+    db: Session,
+    *,
+    order_id: UUID,
+    restaurant_id: UUID,
+) -> Order:
+    order = db.scalar(
+        select(Order)
+        .options(
+            selectinload(Order.items),
+            selectinload(Order.pickup_verification),
+            selectinload(Order.pickup_bypass_audit_log),
+        )
+        .where(
+            Order.id == order_id,
+            Order.restaurant_id == restaurant_id,
+        )
+    )
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The order status is temporarily unavailable.",
+        )
+    return order
+
+
+def _has_refund_record(db: Session, order_id: UUID) -> bool:
+    return (
+        db.scalar(select(Refund.id).where(Refund.order_id == order_id).limit(1))
+        is not None
+    )
+
+
+def _assert_completion_eligible(db: Session, order: Order, *, action_label: str) -> None:
+    if (
+        order.payment_status != PaymentStatus.SUCCESS.value
+        or not _has_verified_successful_payment(db, order.id)
+        or _has_refund_record(db, order.id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This order is not eligible for {action_label}.",
+        )
+    if order.order_status == OrderStatus.COMPLETED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This order has already been completed.",
+        )
+    if order.order_status in {
+        OrderStatus.CANCELLED.value,
+        OrderStatus.REJECTED.value,
+        OrderStatus.EXPIRED.value,
+    }:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cancelled, rejected, or expired orders cannot be completed.",
+        )
+    if order.order_status != OrderStatus.READY_FOR_PICKUP.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Order is not ready for {action_label}.",
+        )
 
 
 def _has_verified_successful_payment(db: Session, order_id: UUID) -> bool:
@@ -353,6 +447,7 @@ def _transition_order(
         .options(
             selectinload(Order.items),
             selectinload(Order.pickup_verification),
+            selectinload(Order.pickup_bypass_audit_log),
         )
         .where(Order.id == committed_order.id)
     )
@@ -506,24 +601,7 @@ def verify_restaurant_order_pickup(
 
     def _attempt() -> Order:
         order = _locked_order_for_restaurant(db, restaurant_id, order_id)
-        if (
-            order.payment_status != PaymentStatus.SUCCESS.value
-            or not _has_verified_successful_payment(db, order.id)
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="This order is not eligible for pickup verification.",
-            )
-        if order.order_status == OrderStatus.COMPLETED.value:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="This order has already been completed.",
-            )
-        if order.order_status != OrderStatus.READY_FOR_PICKUP.value:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Order is not ready for pickup verification.",
-            )
+        _assert_completion_eligible(db, order, action_label="pickup verification")
 
         verification = db.scalar(
             select(PickupVerification)
@@ -620,6 +698,7 @@ def verify_restaurant_order_pickup(
                 changed_by=membership.user_id,
             )
         )
+        enqueue_order_completed_event(db, order, now=now)
         db.commit()
         return order
 
@@ -632,19 +711,93 @@ def verify_restaurant_order_pickup(
             detail="The order pickup could not be verified.",
         ) from None
 
-    order = db.scalar(
-        select(Order)
-        .options(
-            selectinload(Order.items),
-            selectinload(Order.pickup_verification),
-        )
-        .where(Order.id == committed_order.id)
+    order = _reload_restaurant_order(
+        db,
+        order_id=committed_order.id,
+        restaurant_id=restaurant_id,
     )
-    if order is None:
+    return _order_response(order)
+
+
+@router.post(
+    "/{order_id}/complete-without-otp",
+    response_model=RestaurantOrderResponse,
+)
+def complete_restaurant_order_without_otp(
+    restaurant_id: UUID,
+    order_id: UUID,
+    payload: RestaurantOrderPickupBypassRequest,
+    response: Response,
+    membership: RestaurantMember = Depends(get_approved_restaurant_member),
+    db: Session = Depends(get_db),
+) -> RestaurantOrderResponse:
+    _set_no_store_headers(response)
+    if membership.role not in _BYPASS_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Restaurant owner, manager, or staff access required.",
+        )
+
+    reason = payload.reason.strip()
+    if not reason:
+        raise HTTPException(
+            status_code=422,
+            detail="A non-empty reason is required to complete pickup without OTP.",
+        )
+
+    def _attempt() -> Order:
+        order = _locked_order_for_restaurant(db, restaurant_id, order_id)
+        _assert_completion_eligible(db, order, action_label="pickup completion")
+
+        now = datetime.now(timezone.utc)
+        order.order_status = OrderStatus.COMPLETED.value
+        db.add(
+            OrderStatusHistory(
+                order_id=order.id,
+                old_status=OrderStatus.READY_FOR_PICKUP.value,
+                new_status=OrderStatus.COMPLETED.value,
+                changed_by=membership.user_id,
+            )
+        )
+        db.add(
+            PickupBypassAuditLog(
+                order_id=order.id,
+                restaurant_id=restaurant_id,
+                actor_id=membership.user_id,
+                actor_role=membership.role,
+                action_type="OTP_BYPASS",
+                reason=reason,
+            )
+        )
+        db.flush()
+        enqueue_order_completed_event(db, order, now=now)
+        db.commit()
+        return order
+
+    try:
+        committed_order = run_with_concurrency_retry(db, _attempt)
+    except SQLAlchemyError:
+        db.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="The order status is temporarily unavailable.",
-        )
+            detail="The order could not be completed without OTP.",
+        ) from None
+
+    logger.info(
+        "Order completed without OTP via authorized bypass",
+        extra={
+            "order_id": str(committed_order.id),
+            "restaurant_id": str(restaurant_id),
+            "actor_id": str(membership.user_id),
+            "actor_role": membership.role,
+            "action_type": "OTP_BYPASS",
+        },
+    )
+    order = _reload_restaurant_order(
+        db,
+        order_id=committed_order.id,
+        restaurant_id=restaurant_id,
+    )
     return _order_response(order)
 
 
@@ -756,6 +909,7 @@ def reissue_restaurant_order_pickup_code(
         .options(
             selectinload(Order.items),
             selectinload(Order.pickup_verification),
+            selectinload(Order.pickup_bypass_audit_log),
         )
         .where(Order.id == committed_order.id)
     )
@@ -801,6 +955,7 @@ def reject_restaurant_order(
         .options(
             selectinload(Order.items),
             selectinload(Order.pickup_verification),
+            selectinload(Order.pickup_bypass_audit_log),
         )
         .where(
             Order.id == result.refund.order_id,

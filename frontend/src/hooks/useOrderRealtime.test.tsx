@@ -188,4 +188,45 @@ describe('useOrderRealtime', () => {
       vi.useRealTimers()
     }
   })
+
+  it('subscribes to multiple customer events on one private channel and deduplicates across events', () => {
+    const onEvent = vi.fn()
+    const { unmount } = renderHook(() =>
+      useOrderRealtime({
+        topic: 'customer:u-1',
+        eventName: ['order.ready_for_pickup', 'order.completed'],
+        accessToken: 'jwt-1',
+        enabled: true,
+        onEvent,
+      }),
+    )
+
+    const ch = mockState.channels[0]
+    expect(Object.keys(ch.broadcastHandlers)).toEqual([
+      'order.ready_for_pickup',
+      'order.completed',
+    ])
+
+    act(() => {
+      ch.statusHandler?.('SUBSCRIBED')
+      ch.broadcastHandlers['order.ready_for_pickup']({
+        payload: { event_id: 'evt-ready', order_id: 'ord-1' },
+      })
+      ch.broadcastHandlers['order.completed']({
+        payload: { event_id: 'evt-done', order_id: 'ord-1', order_status: 'completed' },
+      })
+      ch.broadcastHandlers['order.completed']({
+        payload: { event_id: 'evt-done', order_id: 'ord-1', order_status: 'completed' },
+      })
+    })
+
+    expect(onEvent).toHaveBeenCalledTimes(2)
+    expect(onEvent).toHaveBeenNthCalledWith(2, {
+      event_id: 'evt-done',
+      order_id: 'ord-1',
+      order_status: 'completed',
+    })
+
+    unmount()
+  })
 })

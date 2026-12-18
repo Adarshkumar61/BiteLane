@@ -5799,6 +5799,7 @@ def test_restaurant_members_can_view_paid_order_safely(
         "pickup_failed_attempts",
         "pickup_reissued_at",
         "pickup_reissue_count",
+        "pickup_bypassed_at",
         "items",
     }
     assert "+919876543210" not in response.text
@@ -6076,6 +6077,7 @@ def test_restaurant_members_can_mark_eligible_orders_ready(
         "pickup_failed_attempts",
         "pickup_reissued_at",
         "pickup_reissue_count",
+        "pickup_bypassed_at",
         "items",
     }
     assert order.order_status == OrderStatus.READY_FOR_PICKUP.value

@@ -11,6 +11,7 @@ import { useOrderRealtime } from '@/hooks/useOrderRealtime'
 import { useRepeatingOrderAlert } from '@/hooks/useRepeatingOrderAlert'
 import {
   acceptRestaurantOrder,
+  completeRestaurantOrderWithoutOtp,
   fetchMyRestaurants,
   fetchRestaurant,
   fetchRestaurantOrders,
@@ -30,6 +31,7 @@ type OrderAction =
   | { kind: 'reissue'; orderId: string }
   | { kind: 'reject'; orderId: string; reason: string }
   | { kind: 'verify-pickup'; orderId: string; pickupCode: string }
+  | { kind: 'complete-without-otp'; orderId: string; reason: string }
 
 function formatStatusLabel(status: OrderStatus): string {
   return status.replaceAll('_', ' ')
@@ -65,6 +67,8 @@ export function RestaurantOrdersPage() {
   const [statusFilter, setStatusFilter] = useState<'all' | OrderStatus>('all')
   const [visibleLimit, setVisibleLimit] = useState(50)
   const [pickupCodeInput, setPickupCodeInput] = useState('')
+  const [bypassingOrderId, setBypassingOrderId] = useState<string | null>(null)
+  const [bypassReason, setBypassReason] = useState('')
   const [rejectingOrderId, setRejectingOrderId] = useState<string | null>(null)
   const [rejectReason, setRejectReason] = useState('')
   const [actionMessage, setActionMessage] = useState<string | null>(null)
@@ -159,6 +163,12 @@ export function RestaurantOrdersPage() {
             action.orderId,
             action.pickupCode,
           )
+        case 'complete-without-otp':
+          return completeRestaurantOrderWithoutOtp(
+            restaurantId,
+            action.orderId,
+            action.reason,
+          )
       }
     },
     onMutate: async (action) => {
@@ -201,8 +211,17 @@ export function RestaurantOrdersPage() {
       )
       if (action.kind === 'verify-pickup') {
         setPickupCodeInput('')
+        setBypassingOrderId(null)
+        setBypassReason('')
         setActionMessage(
           `Order ${updatedOrder.order_number} pickup verified and marked completed.`,
+        )
+      } else if (action.kind === 'complete-without-otp') {
+        setPickupCodeInput('')
+        setBypassingOrderId(null)
+        setBypassReason('')
+        setActionMessage(
+          `Order ${updatedOrder.order_number} completed without OTP (audit recorded).`,
         )
       } else if (action.kind === 'reject') {
         setRejectingOrderId(null)
@@ -231,7 +250,11 @@ export function RestaurantOrdersPage() {
           queryClient.setQueryData(queryKey, data)
         }
       }
-      if (action.kind === 'verify-pickup' || action.kind === 'reissue') {
+      if (
+        action.kind === 'verify-pickup' ||
+        action.kind === 'complete-without-otp' ||
+        action.kind === 'reissue'
+      ) {
         void queryClient.invalidateQueries({
           queryKey: ['restaurant', userId, restaurantId, 'orders'],
         })
@@ -254,6 +277,15 @@ export function RestaurantOrdersPage() {
       return
     }
     runAction({ kind: 'verify-pickup', orderId, pickupCode: normalized })
+  }
+
+  function submitBypassCompletion(event: FormEvent<HTMLFormElement>, orderId: string) {
+    event.preventDefault()
+    const trimmed = bypassReason.trim()
+    if (!trimmed || mutation.isPending) {
+      return
+    }
+    runAction({ kind: 'complete-without-otp', orderId, reason: trimmed })
   }
 
   function submitReject(event: FormEvent<HTMLFormElement>, orderId: string) {
@@ -492,6 +524,8 @@ export function RestaurantOrdersPage() {
                             onClick={() => {
                               setSelectedOrderId(order.id)
                               setPickupCodeInput('')
+                              setBypassingOrderId(null)
+                              setBypassReason('')
                               setRejectingOrderId(null)
                               setActionMessage(null)
                               mutation.reset()
@@ -712,103 +746,219 @@ export function RestaurantOrdersPage() {
                           {mutation.isPending ? 'Updating…' : 'Mark ready for pickup'}
                         </Button>
                       ) : activeOrder.order_status === 'ready_for_pickup' ? (
-                        <form
-                          className="space-y-4 rounded-xl border border-sage/40 bg-sage/10 p-4"
-                          onSubmit={(event) => submitPickupCode(event, activeOrder.id)}
-                        >
-                          <div>
-                            <h3 className="font-semibold text-ink">
-                              Verify customer pickup code
-                            </h3>
-                            <p className="mt-1 text-sm text-ink-muted">
-                              Enter the customer&apos;s four-digit code to complete pickup.
-                            </p>
-                          </div>
-
-                          {isPickupDisabled ? (
-                            <p className="text-sm text-red-700" role="alert">
-                              This pickup code has been disabled after too many
-                              incorrect attempts. Ask a restaurant owner or
-                              manager to reissue a new code.
-                            </p>
-                          ) : isPickupExpired && activeOrder.pickup_expires_at ? (
-                            <p className="text-sm text-red-700" role="alert">
-                              This pickup code expired on{' '}
-                              {formatTimestamp(activeOrder.pickup_expires_at)}.
-                            </p>
-                          ) : null}
-
-                          <label
-                            className="block text-sm font-medium text-ink"
-                            htmlFor="pickup-code-input"
+                        <div className="space-y-4">
+                          <form
+                            className="space-y-4 rounded-xl border border-sage/40 bg-sage/10 p-4"
+                            onSubmit={(event) => submitPickupCode(event, activeOrder.id)}
                           >
-                            Four-digit pickup code
-                            <input
-                              id="pickup-code-input"
-                              className="mt-2 w-40 rounded-xl border border-line bg-paper px-4 py-3 text-center font-display text-2xl tracking-[0.25em]"
-                              type="text"
-                              inputMode="numeric"
-                              autoComplete="off"
-                              pattern="\d{4}"
-                              maxLength={4}
-                              placeholder="0000"
-                              required
-                              disabled={
-                                mutation.isPending ||
-                                isPickupDisabled ||
-                                isPickupExpired
-                              }
-                              value={pickupCodeInput}
-                              onChange={(event) => {
-                                setPickupCodeInput(
-                                  event.target.value.replace(/\D/g, '').slice(0, 4),
-                                )
-                                if (mutation.isError) {
-                                  mutation.reset()
-                                }
-                              }}
-                            />
-                          </label>
-                          <div className="flex flex-wrap gap-3">
-                            <Button
-                              type="submit"
-                              disabled={
-                                mutation.isPending ||
-                                isPickupDisabled ||
-                                isPickupExpired ||
-                                pickupCodeInput.length !== 4
-                              }
+                            <div>
+                              <h3 className="font-semibold text-ink">
+                                Verify Pickup OTP
+                              </h3>
+                              <p className="mt-1 text-sm text-ink-muted">
+                                Enter the customer&apos;s four-digit code to complete pickup.
+                              </p>
+                            </div>
+
+                            {isPickupDisabled ? (
+                              <p className="text-sm text-red-700" role="alert">
+                                This pickup code has been disabled after too many
+                                incorrect attempts. Ask a restaurant owner or
+                                manager to reissue a new code.
+                              </p>
+                            ) : isPickupExpired && activeOrder.pickup_expires_at ? (
+                              <p className="text-sm text-red-700" role="alert">
+                                This pickup code expired on{' '}
+                                {formatTimestamp(activeOrder.pickup_expires_at)}.
+                              </p>
+                            ) : null}
+
+                            <label
+                              className="block text-sm font-medium text-ink"
+                              htmlFor="pickup-code-input"
                             >
-                              {mutation.isPending
-                                ? 'Verifying…'
-                                : 'Verify & complete pickup'}
-                            </Button>
-                            {canReissuePickupCode ? (
+                              Four-digit pickup code
+                              <input
+                                id="pickup-code-input"
+                                className="mt-2 w-40 rounded-xl border border-line bg-paper px-4 py-3 text-center font-display text-2xl tracking-[0.25em]"
+                                type="text"
+                                inputMode="numeric"
+                                autoComplete="off"
+                                pattern="\d{4}"
+                                maxLength={4}
+                                placeholder="0000"
+                                required
+                                disabled={
+                                  mutation.isPending ||
+                                  isPickupDisabled ||
+                                  isPickupExpired
+                                }
+                                value={pickupCodeInput}
+                                onChange={(event) => {
+                                  setPickupCodeInput(
+                                    event.target.value.replace(/\D/g, '').slice(0, 4),
+                                  )
+                                  if (mutation.isError) {
+                                    mutation.reset()
+                                  }
+                                }}
+                              />
+                            </label>
+                            <div className="flex flex-wrap gap-3">
+                              <Button
+                                type="submit"
+                                disabled={
+                                  mutation.isPending ||
+                                  isPickupDisabled ||
+                                  isPickupExpired ||
+                                  pickupCodeInput.length !== 4
+                                }
+                              >
+                                {mutation.isPending &&
+                                mutation.variables?.kind === 'verify-pickup'
+                                  ? 'Verifying…'
+                                  : 'Verify & complete pickup'}
+                              </Button>
+                              {canReissuePickupCode ? (
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  disabled={mutation.isPending}
+                                  onClick={() =>
+                                    runAction({
+                                      kind: 'reissue',
+                                      orderId: activeOrder.id,
+                                    })
+                                  }
+                                >
+                                  {mutation.isPending &&
+                                  mutation.variables?.kind === 'reissue'
+                                    ? 'Updating…'
+                                    : 'Reissue pickup code'}
+                                </Button>
+                              ) : null}
+                            </div>
+                            {!canReissuePickupCode &&
+                            (isPickupDisabled || isPickupExpired) ? (
+                              <p className="text-xs text-ink-muted">
+                                Only a restaurant owner or manager can reissue a
+                                replacement pickup code.
+                              </p>
+                            ) : null}
+                          </form>
+
+                          <div className="rounded-xl border border-line bg-paper p-4">
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                              <div>
+                                <p className="text-sm font-semibold text-ink">
+                                  Customer unavailable to share OTP?
+                                </p>
+                                <p className="mt-1 text-xs text-ink-muted">
+                                  Authorized staff can complete pickup without OTP by recording an audit reason.
+                                </p>
+                              </div>
                               <Button
                                 type="button"
                                 variant="secondary"
                                 disabled={mutation.isPending}
-                                onClick={() =>
-                                  runAction({
-                                    kind: 'reissue',
-                                    orderId: activeOrder.id,
-                                  })
+                                onClick={() => {
+                                  setBypassingOrderId(activeOrder.id)
+                                  setBypassReason('')
+                                  setActionMessage(null)
+                                  mutation.reset()
+                                }}
+                              >
+                                Complete Without OTP
+                              </Button>
+                            </div>
+                          </div>
+
+                          {bypassingOrderId === activeOrder.id ? (
+                            <div
+                              className="fixed inset-0 z-50 flex items-center justify-center bg-ink/50 p-4"
+                              role="dialog"
+                              aria-modal="true"
+                              aria-labelledby="bypass-otp-dialog-title"
+                            >
+                              <form
+                                className="w-full max-w-md space-y-4 rounded-2xl border border-line bg-card p-6 shadow-lg"
+                                onSubmit={(event) =>
+                                  submitBypassCompletion(event, activeOrder.id)
                                 }
                               >
-                                {mutation.isPending
-                                  ? 'Updating…'
-                                  : 'Reissue pickup code'}
-                              </Button>
-                            ) : null}
-                          </div>
-                          {!canReissuePickupCode &&
-                          (isPickupDisabled || isPickupExpired) ? (
-                            <p className="text-xs text-ink-muted">
-                              Only a restaurant owner or manager can reissue a
-                              replacement pickup code.
-                            </p>
+                                <div>
+                                  <h4
+                                    id="bypass-otp-dialog-title"
+                                    className="font-display text-xl font-semibold text-ink"
+                                  >
+                                    Confirm completion without OTP
+                                  </h4>
+                                  <p className="mt-1 text-sm text-ink-muted">
+                                    Order {activeOrder.order_number} will be marked completed without verifying a customer OTP. Your user ID, role, reason, and timestamp are logged in the permanent audit trail.
+                                  </p>
+                                </div>
+
+                                <label
+                                  className="block text-sm font-medium text-ink"
+                                  htmlFor="otp-bypass-reason"
+                                >
+                                  Bypass reason
+                                  <textarea
+                                    id="otp-bypass-reason"
+                                    className="mt-2 w-full rounded-xl border border-line bg-paper px-3 py-2 text-sm text-ink"
+                                    rows={3}
+                                    minLength={1}
+                                    maxLength={500}
+                                    required
+                                    disabled={mutation.isPending}
+                                    placeholder="Explain why OTP could not be verified (e.g. customer handed order in person, phone battery dead)"
+                                    value={bypassReason}
+                                    onChange={(event) => {
+                                      setBypassReason(event.target.value)
+                                      if (mutation.isError) {
+                                        mutation.reset()
+                                      }
+                                    }}
+                                  />
+                                </label>
+
+                                {mutation.isError ? (
+                                  <p className="text-sm text-red-700" role="alert">
+                                    {mutation.error.message}
+                                  </p>
+                                ) : null}
+
+                                <div className="flex flex-wrap justify-end gap-2">
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    disabled={mutation.isPending}
+                                    onClick={() => {
+                                      setBypassingOrderId(null)
+                                      setBypassReason('')
+                                      mutation.reset()
+                                    }}
+                                  >
+                                    Cancel
+                                  </Button>
+                                  <Button
+                                    type="submit"
+                                    disabled={
+                                      mutation.isPending ||
+                                      !bypassReason.trim()
+                                    }
+                                  >
+                                    {mutation.isPending &&
+                                    mutation.variables?.kind ===
+                                      'complete-without-otp'
+                                      ? 'Completing…'
+                                      : 'Confirm completion'}
+                                  </Button>
+                                </div>
+                              </form>
+                            </div>
                           ) : null}
-                        </form>
+                        </div>
                       ) : activeOrder.order_status === 'rejected' ? (
                         <div
                           className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-950"
@@ -842,7 +992,9 @@ export function RestaurantOrdersPage() {
                           <p className="mt-1">
                             {activeOrder.pickup_redeemed_at
                               ? `Pickup verified on ${formatTimestamp(activeOrder.pickup_redeemed_at)}.`
-                              : 'Pickup verified via customer code.'}
+                              : activeOrder.pickup_bypassed_at
+                                ? `Completed without OTP (audit logged) on ${formatTimestamp(activeOrder.pickup_bypassed_at)}.`
+                                : 'Order completed without OTP.'}
                           </p>
                         </div>
                       ) : null}

@@ -62,6 +62,7 @@ EXPECTED_TABLES = {
     "notification_outbox",
     "notification_deliveries",
     "admin_audit_logs",
+    "pickup_bypass_audit_logs",
 }
 
 

@@ -9,9 +9,14 @@ export type RealtimeConnectionState =
   | 'disconnected'
   | 'unavailable'
 
+export type OrderRealtimeEventName =
+  | 'order.paid'
+  | 'order.ready_for_pickup'
+  | 'order.completed'
+
 type UseOrderRealtimeOptions = {
   topic: string | null
-  eventName: 'order.paid' | 'order.ready_for_pickup'
+  eventName: OrderRealtimeEventName | readonly OrderRealtimeEventName[]
   accessToken: string | null | undefined
   enabled?: boolean
   onEvent: (payload?: OrderRealtimeEventPayload) => void
@@ -26,6 +31,8 @@ export function useOrderRealtime({
   enabled = true,
   onEvent,
 }: UseOrderRealtimeOptions): RealtimeConnectionState {
+  const eventNamesKey: string =
+    typeof eventName === 'string' ? eventName : eventName.join(',')
   const client = supabase
   const hasAccessToken = Boolean(accessToken)
   const activeTopic = client && enabled && hasAccessToken && topic ? topic : null
@@ -68,28 +75,33 @@ export function useOrderRealtime({
       config: { private: true },
     })
 
-    channel
-      .on('broadcast', { event: eventName }, (message) => {
-        if (cancelled) {
+    const handleBroadcast = (message: unknown) => {
+      if (cancelled) {
+        return
+      }
+      const payload = (message as { payload?: OrderRealtimeEventPayload })?.payload
+      const eventId = payload?.event_id
+      if (eventId) {
+        const seen = seenEventIdsRef.current
+        if (seen.has(eventId)) {
           return
         }
-        const payload = (message as { payload?: OrderRealtimeEventPayload })?.payload
-        const eventId = payload?.event_id
-        if (eventId) {
-          const seen = seenEventIdsRef.current
-          if (seen.has(eventId)) {
-            return
-          }
-          seen.add(eventId)
-          if (seen.size > MAX_SEEN_EVENT_IDS) {
-            const oldest = seen.values().next().value
-            if (typeof oldest === 'string') {
-              seen.delete(oldest)
-            }
+        seen.add(eventId)
+        if (seen.size > MAX_SEEN_EVENT_IDS) {
+          const oldest = seen.values().next().value
+          if (typeof oldest === 'string') {
+            seen.delete(oldest)
           }
         }
-        onEventRef.current(payload)
-      })
+      }
+      onEventRef.current(payload)
+    }
+
+    for (const subscribedEvent of eventNamesKey.split(',').filter(Boolean)) {
+      channel.on('broadcast', { event: subscribedEvent }, handleBroadcast)
+    }
+
+    channel
       .subscribe((status) => {
         if (cancelled) {
           return
@@ -117,7 +129,7 @@ export function useOrderRealtime({
       hasSubscribedOnceRef.current = false
       void client.removeChannel(channel)
     }
-  }, [client, activeTopic, eventName])
+  }, [client, activeTopic, eventNamesKey])
 
   useEffect(() => {
     if (

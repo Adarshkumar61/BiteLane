@@ -109,7 +109,7 @@ export function CustomerOrdersPage() {
 
   const realtimeState = useOrderRealtime({
     topic: session?.user.id ? `customer:${session.user.id}` : null,
-    eventName: 'order.ready_for_pickup',
+    eventName: ['order.ready_for_pickup', 'order.completed'],
     accessToken: session?.access_token,
     enabled: Boolean(session?.user.id && session?.access_token),
     onEvent: handleRealtimeEvent,
@@ -515,7 +515,7 @@ export function CustomerOrdersPage() {
                     <p className="mt-1 text-sm">
                       {displayedRedeemedAt
                         ? `Pickup verified on ${formatTimestamp(displayedRedeemedAt)}.`
-                        : 'Your pickup has been verified and completed.'}
+                        : 'Your pickup order has been completed.'}
                     </p>
                   </div>
                 ) : activeOrder.order_status === 'cancelled' ||

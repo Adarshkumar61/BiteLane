@@ -20,6 +20,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Table,
+    event,
     text,
     Uuid,
     UniqueConstraint,
@@ -117,6 +118,7 @@ class RazorpayWebhookOutcome(str, Enum):
 class NotificationEventType(str, Enum):
     ORDER_PAID = "order.paid"
     ORDER_READY_FOR_PICKUP = "order.ready_for_pickup"
+    ORDER_COMPLETED = "order.completed"
 
 
 class NotificationChannel(str, Enum):
@@ -480,6 +482,10 @@ class Order(TimestampMixin, Base):
     )
     refunds: Mapped[list[Refund]] = relationship(back_populates="order")
     pickup_verification: Mapped[Optional[PickupVerification]] = relationship(
+        back_populates="order",
+        uselist=False,
+    )
+    pickup_bypass_audit_log: Mapped[Optional["PickupBypassAuditLog"]] = relationship(
         back_populates="order",
         uselist=False,
     )
@@ -1108,7 +1114,7 @@ class NotificationOutbox(TimestampMixin, Base):
     __table_args__ = (
         UniqueConstraint("dedup_key", name="uq_notification_outbox_dedup_key"),
         CheckConstraint(
-            "event_type IN ('order.paid', 'order.ready_for_pickup')",
+            "event_type IN ('order.paid', 'order.ready_for_pickup', 'order.completed')",
             name="ck_notification_outbox_event_type",
         ),
         CheckConstraint(
@@ -1273,3 +1279,90 @@ class AdminAuditLog(Base):
     )
 
     actor: Mapped[Profile] = relationship()
+
+
+class PickupBypassAuditLog(Base):
+    """Immutable audit log recorded atomically whenever pickup OTP is bypassed."""
+
+    __tablename__ = "pickup_bypass_audit_logs"
+    __table_args__ = (
+        UniqueConstraint("order_id", name="uq_pickup_bypass_audit_logs_order_id"),
+        CheckConstraint(
+            "actor_role IN ('owner', 'manager', 'staff')",
+            name="ck_pickup_bypass_audit_logs_actor_role",
+        ),
+        CheckConstraint(
+            "action_type = 'OTP_BYPASS'",
+            name="ck_pickup_bypass_audit_logs_action_type",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) > 0 AND length(reason) <= 500",
+            name="ck_pickup_bypass_audit_logs_reason_nonblank",
+        ),
+        Index(
+            "ix_pickup_bypass_audit_logs_restaurant_created_at",
+            "restaurant_id",
+            "created_at",
+        ),
+        Index(
+            "ix_pickup_bypass_audit_logs_actor_created_at",
+            "actor_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    order_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "orders.id",
+            name="fk_pickup_bypass_audit_logs_order_id_orders",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "restaurants.id",
+            name="fk_pickup_bypass_audit_logs_restaurant_id_restaurants",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    actor_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "profiles.id",
+            name="fk_pickup_bypass_audit_logs_actor_id_profiles",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    actor_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    action_type: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="OTP_BYPASS",
+        server_default="OTP_BYPASS",
+    )
+    reason: Mapped[str] = mapped_column(String(500), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    order: Mapped[Order] = relationship(back_populates="pickup_bypass_audit_log")
+    restaurant: Mapped[Restaurant] = relationship()
+    actor: Mapped[Profile] = relationship()
+
+
+@event.listens_for(PickupBypassAuditLog, "before_update")
+def _prevent_pickup_bypass_audit_update(_mapper, _connection, _target) -> None:
+    raise ValueError("Pickup bypass audit records are immutable and cannot be updated.")
+
+
+@event.listens_for(PickupBypassAuditLog, "before_delete")
+def _prevent_pickup_bypass_audit_delete(_mapper, _connection, _target) -> None:
+    raise ValueError("Pickup bypass audit records are immutable and cannot be deleted.")

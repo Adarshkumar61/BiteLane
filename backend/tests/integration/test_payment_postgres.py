@@ -39,10 +39,13 @@ from app.db.base import Base
 from app.db.session import get_db
 from app.models import (
     CommissionLedger,
+    NotificationEventType,
+    NotificationOutbox,
     Order,
     OrderStatus,
     Payment,
     PaymentStatus,
+    PickupBypassAuditLog,
     PickupVerification,
     PickupVerificationEvent,
     Profile,
@@ -1854,3 +1857,142 @@ def test_postgres_explain_uses_auto_cancel_and_due_refund_indexes(
             )
         ).scalar_one()
         assert "ix_refunds_pending_due" in json.dumps(refunds_plan)
+
+
+def test_concurrent_pickup_otp_and_bypass_complete_order_once(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    pickup_verify_rate_limiter.reset()
+    seeded = _seed_refund_order(postgres_database)
+    settings = Settings(
+        _env_file=None,
+        razorpay_key_id=_TEST_KEY_ID,
+        razorpay_key_secret=_TEST_KEY_SECRET,
+        razorpay_webhook_secret=_TEST_WEBHOOK_SECRET,
+        pickup_code_secret="integration-test-pickup-secret",
+    )
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        assert order is not None
+        order.order_status = OrderStatus.READY_FOR_PICKUP.value
+        verification = create_pickup_verification(
+            session,
+            order_id=order.id,
+            settings=settings,
+            now=datetime.now(timezone.utc),
+        )
+        session.commit()
+        plain_code = decrypt_pickup_code(
+            order.id, verification.code_ciphertext, settings
+        )
+
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        lambda _request: httpx.Response(502),
+        settings=settings,
+    )
+
+    def verify(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/verify-pickup",
+            json={"pickup_code": plain_code},
+        )
+
+    def bypass(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/complete-without-otp",
+            json={"reason": "Simultaneous counter completion"},
+        )
+
+    responses = _run_concurrently(app, [verify, bypass])
+    assert sorted(response.status_code for response in responses) == [200, 409]
+
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        verification = session.scalar(
+            select(PickupVerification).where(
+                PickupVerification.order_id == seeded.order_id
+            )
+        )
+        audits = session.scalars(
+            select(PickupBypassAuditLog).where(
+                PickupBypassAuditLog.order_id == seeded.order_id
+            )
+        ).all()
+        history = session.scalars(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == seeded.order_id
+            )
+        ).all()
+        outbox_rows = session.scalars(
+            select(NotificationOutbox).where(
+                NotificationOutbox.order_id == seeded.order_id,
+                NotificationOutbox.event_type == NotificationEventType.ORDER_COMPLETED.value,
+            )
+        ).all()
+
+        assert order is not None and verification is not None
+        assert order.order_status == OrderStatus.COMPLETED.value
+        assert len(history) == 1
+        assert len(outbox_rows) == 1
+        if len(audits) == 1:
+            assert audits[0].action_type == "OTP_BYPASS"
+            assert verification.redeemed_at is None
+        else:
+            assert len(audits) == 0
+            assert verification.redeemed_at is not None
+
+
+def test_concurrent_pickup_bypass_requests_complete_order_once(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_refund_order(postgres_database)
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        assert order is not None
+        order.order_status = OrderStatus.READY_FOR_PICKUP.value
+        session.commit()
+
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        lambda _request: httpx.Response(502),
+    )
+
+    def bypass(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/complete-without-otp",
+            json={"reason": "Customer phone unavailable"},
+        )
+
+    responses = _run_concurrently(app, [bypass, bypass])
+    assert sorted(response.status_code for response in responses) == [200, 409]
+
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        audits = session.scalars(
+            select(PickupBypassAuditLog).where(
+                PickupBypassAuditLog.order_id == seeded.order_id
+            )
+        ).all()
+        history = session.scalars(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == seeded.order_id
+            )
+        ).all()
+        outbox_rows = session.scalars(
+            select(NotificationOutbox).where(
+                NotificationOutbox.order_id == seeded.order_id,
+                NotificationOutbox.event_type == NotificationEventType.ORDER_COMPLETED.value,
+            )
+        ).all()
+        assert order is not None
+        assert order.order_status == OrderStatus.COMPLETED.value
+        assert len(audits) == 1
+        assert audits[0].actor_id == seeded.member_id
+        assert len(history) == 1
+        assert len(outbox_rows) == 1

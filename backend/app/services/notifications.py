@@ -260,6 +260,17 @@ def _build_order_ready_payload(order: Order, event_id: UUID) -> dict[str, Any]:
     }
 
 
+def _build_order_completed_payload(order: Order, event_id: UUID) -> dict[str, Any]:
+    return {
+        "event_id": str(event_id),
+        "event_type": NotificationEventType.ORDER_COMPLETED.value,
+        "order_id": str(order.id),
+        "order_number": order.order_number,
+        "restaurant_id": str(order.restaurant_id),
+        "order_status": OrderStatus.COMPLETED.value,
+    }
+
+
 def _build_push_notification_body(job: ClaimedNotificationJob) -> tuple[str, int]:
     order_number = str(job.payload.get("order_number") or "Order")
     if job.event_type == NotificationEventType.ORDER_PAID.value:
@@ -274,6 +285,19 @@ def _build_push_notification_body(job: ClaimedNotificationJob) -> tuple[str, int
             "tag": f"order-paid-{job.order_id}",
         }
         return json.dumps(body, separators=(",", ":")), 300
+
+    if job.event_type == NotificationEventType.ORDER_COMPLETED.value:
+        body = {
+            "event_id": str(job.outbox_id),
+            "event_type": job.event_type,
+            "order_id": str(job.order_id),
+            "order_number": order_number,
+            "title": f"Order {order_number} completed",
+            "body": "Your pickup order is now marked completed. Thank you for ordering with BiteLane.",
+            "url": f"/orders/{job.order_id}",
+            "tag": f"order-completed-{job.order_id}",
+        }
+        return json.dumps(body, separators=(",", ":")), 3600
 
     body = {
         "event_id": str(job.outbox_id),
@@ -458,6 +482,54 @@ def enqueue_order_ready_event(
     )
 
 
+def _active_customer_push_subscription_ids(db: Session, customer_id: UUID) -> list[UUID]:
+    return list(
+        db.scalars(
+            select(PushSubscription.id)
+            .join(
+                Profile,
+                Profile.id == PushSubscription.user_id,
+            )
+            .where(
+                PushSubscription.user_id == customer_id,
+                Profile.disabled_at.is_(None),
+                PushSubscription.is_active.is_(True),
+            )
+            .order_by(PushSubscription.id)
+        ).all()
+    )
+
+
+def enqueue_order_completed_event(
+    db: Session,
+    order: Order,
+    *,
+    now: datetime | None = None,
+) -> NotificationOutbox | None:
+    """Atomically record `order.completed` outbox event and deliveries."""
+    if order.order_status != OrderStatus.COMPLETED.value:
+        return None
+
+    dedup_key = f"{NotificationEventType.ORDER_COMPLETED.value}:{order.id}"
+    existing = db.scalar(
+        select(NotificationOutbox).where(NotificationOutbox.dedup_key == dedup_key)
+    )
+    if existing is not None:
+        return existing
+
+    push_sub_ids = _active_customer_push_subscription_ids(db, order.customer_id)
+    return _enqueue_event_with_deliveries(
+        db,
+        event_type=NotificationEventType.ORDER_COMPLETED,
+        dedup_key=dedup_key,
+        order=order,
+        topic=f"customer:{order.customer_id}",
+        payload_builder=_build_order_completed_payload,
+        push_subscription_ids=push_sub_ids,
+        now=now or datetime.now(timezone.utc),
+    )
+
+
 def _check_delivery_relevance(
     db: Session,
     outbox: NotificationOutbox,
@@ -477,6 +549,9 @@ def _check_delivery_relevance(
     elif outbox.event_type == NotificationEventType.ORDER_READY_FOR_PICKUP.value:
         if order.order_status != OrderStatus.READY_FOR_PICKUP.value:
             return "order_no_longer_ready"
+    elif outbox.event_type == NotificationEventType.ORDER_COMPLETED.value:
+        if order.order_status != OrderStatus.COMPLETED.value:
+            return "order_no_longer_completed"
 
     if delivery.channel == NotificationChannel.PUSH.value:
         if sub is None or not sub.is_active:
@@ -511,7 +586,10 @@ def _check_delivery_relevance(
             )
             if membership_id is None:
                 return "membership_revoked"
-        elif outbox.event_type == NotificationEventType.ORDER_READY_FOR_PICKUP.value:
+        elif outbox.event_type in {
+            NotificationEventType.ORDER_READY_FOR_PICKUP.value,
+            NotificationEventType.ORDER_COMPLETED.value,
+        }:
             if sub.user_id != outbox.customer_id:
                 return "recipient_mismatch"
 
