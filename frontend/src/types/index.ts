@@ -81,6 +81,13 @@ export type RestaurantProfile = {
   phone: string | null
   logo_url: string | null
   status: RestaurantStatus
+  is_closed?: boolean
+  opening_time?: string | null
+  closing_time?: string | null
+  closed_days?: string[]
+  timezone?: string
+  is_open_now?: boolean
+  next_open_at?: string | null
   created_at: string
   updated_at: string
 }
@@ -90,6 +97,11 @@ export type RestaurantProfileUpdate = {
   description?: string | null
   address?: string | null
   phone?: string | null
+  is_closed?: boolean
+  opening_time?: string | null
+  closing_time?: string | null
+  closed_days?: string[]
+  timezone?: string
 }
 
 export type MenuCategory = {
@@ -139,6 +151,23 @@ export type PublicRestaurant = {
   description: string | null
   address: string | null
   logo_url: string | null
+  is_closed?: boolean
+  opening_time?: string | null
+  closing_time?: string | null
+  closed_days?: string[]
+  timezone?: string
+  is_open_now?: boolean
+  next_open_at?: string | null
+}
+
+export type MenuRealtimeEventPayload = {
+  event_id?: string
+  restaurant_slug?: string
+  item_id?: string | null
+  is_available?: boolean | null
+  is_open_now?: boolean | null
+  next_open_at?: string | null
+  updated_at?: string
 }
 
 export type PublicMenuItem = {

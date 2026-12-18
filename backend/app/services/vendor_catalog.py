@@ -9,34 +9,20 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import MenuCategory, MenuItem, VendorType
+from app.services.default_menu_images import match_default_menu_image
 
-_IMG_MAGGI = "https://commons.wikimedia.org/wiki/Special:FilePath/Maggi_Bowl.jpg?width=240"
-_IMG_CHAI = "https://commons.wikimedia.org/wiki/Special:FilePath/Masala_Chai.jpg?width=240"
-_IMG_COFFEE = (
-    "https://commons.wikimedia.org/wiki/Special:FilePath/A_small_cup_of_coffee.JPG?width=240"
-)
-_IMG_COLA = (
-    "https://commons.wikimedia.org/wiki/Special:FilePath/Coca-Cola_Bottle.jpeg?width=240"
-)
-_IMG_DIET_COKE = (
-    "https://commons.wikimedia.org/wiki/Special:FilePath/Diet-Coke-Can.jpg?width=240"
-)
-_IMG_MILK = "https://commons.wikimedia.org/wiki/Special:FilePath/Milk_glass.jpg?width=240"
-_IMG_LAYS_KURKURE = (
-    "https://commons.wikimedia.org/wiki/Special:FilePath/"
-    "Potato_Chips,_Lays_and_Kurkure.jpg?width=240"
-)
-_IMG_CHIPS = "https://commons.wikimedia.org/wiki/Special:FilePath/Potato-Chips.jpg?width=240"
-_IMG_BISCUITS = (
-    "https://commons.wikimedia.org/wiki/Special:FilePath/Digestive_biscuits.jpg?width=240"
-)
-_IMG_CHOCOLATE = (
-    "https://commons.wikimedia.org/wiki/Special:FilePath/Cadbury_Dairy_Milk.jpg?width=240"
-)
-_IMG_DETTOL = (
-    "https://commons.wikimedia.org/wiki/Special:FilePath/Dettol_products_to_review.jpg?width=240"
-)
-_IMG_SOAP = "https://commons.wikimedia.org/wiki/Special:FilePath/Sabonete_Dove.jpg?width=240"
+_IMG_MAGGI = "/images/defaults/maggi-noodles.svg"
+_IMG_CHAI = "/images/defaults/chai-coffee.svg"
+_IMG_COFFEE = "/images/defaults/chai-coffee.svg"
+_IMG_COLA = "/images/defaults/beverages.svg"
+_IMG_DIET_COKE = "/images/defaults/beverages.svg"
+_IMG_MILK = "/images/defaults/beverages.svg"
+_IMG_LAYS_KURKURE = "/images/defaults/chips-snacks.svg"
+_IMG_CHIPS = "/images/defaults/chips-snacks.svg"
+_IMG_BISCUITS = "/images/defaults/biscuits-chocolates.svg"
+_IMG_CHOCOLATE = "/images/defaults/biscuits-chocolates.svg"
+_IMG_DETTOL = "/images/defaults/essentials.svg"
+_IMG_SOAP = "/images/defaults/essentials.svg"
 
 
 @dataclass(frozen=True)
@@ -416,6 +402,11 @@ def seed_vendor_catalog(
             normalized_name = item_spec.name.strip().lower()
             if normalized_name in existing_names:
                 continue
+            resolved_image = item_spec.image_url or match_default_menu_image(
+                item_spec.name,
+                category_name=cat_spec.name,
+                vendor_type=vendor_type,
+            )
             db.add(
                 MenuItem(
                     restaurant_id=restaurant_id,
@@ -423,7 +414,7 @@ def seed_vendor_catalog(
                     name=item_spec.name,
                     description=item_spec.description,
                     price=item_spec.price,
-                    image_url=item_spec.image_url,
+                    image_url=resolved_image,
                     is_available=False,
                 )
             )

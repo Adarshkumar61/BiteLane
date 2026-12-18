@@ -10,6 +10,7 @@ import {
   UtensilsCrossed,
 } from 'lucide-react'
 import { cn } from '@/lib/cn'
+import { matchDefaultMenuImage } from '@/lib/default-menu-images'
 
 type ItemThumbnailProps = {
   imageUrl?: string | null
@@ -114,7 +115,6 @@ function selectCategoryVisualKind(
   categoryName?: string | null,
   itemName?: string | null,
 ): CategoryVisualKind {
-  // Check item name first so items inside mixed categories (e.g. "Maggi, Chai & Hot Snacks") get exact icons.
   return (
     matchVisualKindText((itemName ?? '').toLowerCase()) ??
     matchVisualKindText((categoryName ?? '').toLowerCase()) ??
@@ -160,11 +160,32 @@ export function ItemThumbnail({
   itemName,
   sizeClass = 'h-20 w-20',
 }: ItemThumbnailProps) {
-  const [loaded, setLoaded] = useState(false)
-  const [failed, setFailed] = useState(false)
-  const visualKind = selectCategoryVisualKind(categoryName, itemName)
+  const defaultSrc = matchDefaultMenuImage(itemName, categoryName)
+  const trimmedCustomUrl = imageUrl?.trim() || null
+  const scopeKey = `${trimmedCustomUrl ?? ''}|${defaultSrc}`
+  const [imageState, setImageState] = useState<{
+    scopeKey: string
+    failedSrcs: string[]
+    loadedSrc: string | null
+  }>({
+    scopeKey,
+    failedSrcs: [],
+    loadedSrc: null,
+  })
 
-  if (imageUrl && !failed) {
+  const failedSrcs = imageState.scopeKey === scopeKey ? imageState.failedSrcs : []
+  const loadedSrc = imageState.scopeKey === scopeKey ? imageState.loadedSrc : null
+
+  const visualKind = selectCategoryVisualKind(categoryName, itemName)
+  const activeSrc =
+    trimmedCustomUrl && !failedSrcs.includes(trimmedCustomUrl)
+      ? trimmedCustomUrl
+      : !failedSrcs.includes(defaultSrc)
+        ? defaultSrc
+        : null
+  const isLoaded = activeSrc !== null && (loadedSrc === activeSrc || activeSrc === defaultSrc)
+
+  if (activeSrc) {
     return (
       <div
         className={cn(
@@ -172,24 +193,41 @@ export function ItemThumbnail({
           'relative aspect-square shrink-0 overflow-hidden rounded-xl border border-line bg-paper',
         )}
       >
-        {!loaded ? (
+        {!isLoaded ? (
           <span
             aria-hidden="true"
             className="absolute inset-0 animate-pulse bg-ink/10 motion-reduce:animate-none"
           />
         ) : null}
         <img
-          src={imageUrl}
+          src={activeSrc}
           alt=""
           width={80}
           height={80}
           loading="lazy"
           decoding="async"
-          onLoad={() => setLoaded(true)}
-          onError={() => setFailed(true)}
+          onLoad={() =>
+            setImageState((prev) => ({
+              scopeKey,
+              failedSrcs: prev.scopeKey === scopeKey ? prev.failedSrcs : [],
+              loadedSrc: activeSrc,
+            }))
+          }
+          onError={() =>
+            setImageState((prev) => {
+              const currentFailed = prev.scopeKey === scopeKey ? prev.failedSrcs : []
+              return {
+                scopeKey,
+                failedSrcs: currentFailed.includes(activeSrc)
+                  ? currentFailed
+                  : [...currentFailed, activeSrc],
+                loadedSrc: prev.scopeKey === scopeKey ? prev.loadedSrc : null,
+              }
+            })
+          }
           className={cn(
             'h-full w-full object-cover transition-opacity duration-150',
-            loaded ? 'opacity-100' : 'opacity-0',
+            isLoaded ? 'opacity-100' : 'opacity-0',
           )}
         />
       </div>

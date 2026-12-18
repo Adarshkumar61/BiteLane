@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useOptionalAuth } from '@/auth/AuthContext'
@@ -15,6 +15,7 @@ import {
   createRestaurantMenuItem,
   deleteRestaurantCategory,
   deleteRestaurantMenuItem,
+  deleteUnusedRestaurantMenuImage,
   fetchMyRestaurants,
   fetchRestaurant,
   fetchRestaurantCategories,
@@ -23,7 +24,12 @@ import {
   updateRestaurantCategory,
   updateRestaurantMenuItem,
   updateRestaurantMenuItemAvailability,
+  uploadRestaurantMenuImage,
 } from '@/lib/api'
+import {
+  ALLOWED_MENU_IMAGE_MIME_TYPES,
+  MAX_MENU_IMAGE_UPLOAD_BYTES,
+} from '@/lib/default-menu-images'
 import type {
   MenuCategory,
   MenuCategoryCreate,
@@ -44,6 +50,16 @@ type Operation =
   | { kind: 'item-delete'; itemId: string }
   | { kind: 'availability'; itemId: string; isAvailable: boolean }
 
+const WEEKDAY_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: 'mon', label: 'Mon' },
+  { value: 'tue', label: 'Tue' },
+  { value: 'wed', label: 'Wed' },
+  { value: 'thu', label: 'Thu' },
+  { value: 'fri', label: 'Fri' },
+  { value: 'sat', label: 'Sat' },
+  { value: 'sun', label: 'Sun' },
+]
+
 function RestaurantProfileForm({
   restaurant,
   canEditName,
@@ -59,13 +75,40 @@ function RestaurantProfileForm({
   const [description, setDescription] = useState(restaurant.description ?? '')
   const [address, setAddress] = useState(restaurant.address ?? '')
   const [phone, setPhone] = useState(restaurant.phone ?? '')
+  const [isClosed, setIsClosed] = useState(Boolean(restaurant.is_closed))
+  const [openingTime, setOpeningTime] = useState(restaurant.opening_time ?? '')
+  const [closingTime, setClosingTime] = useState(restaurant.closing_time ?? '')
+  const [closedDays, setClosedDays] = useState<string[]>(restaurant.closed_days ?? [])
+  const [scheduleError, setScheduleError] = useState<string | null>(null)
+
+  function toggleClosedDay(day: string) {
+    setClosedDays((current) =>
+      current.includes(day) ? current.filter((d) => d !== day) : [...current, day],
+    )
+  }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    setScheduleError(null)
+    const trimmedOpen = openingTime.trim()
+    const trimmedClose = closingTime.trim()
+    if ((trimmedOpen === '') !== (trimmedClose === '')) {
+      setScheduleError('Enter both opening and closing times, or clear both for open 24-hour scheduling.')
+      return
+    }
+    if (trimmedOpen && trimmedOpen === trimmedClose) {
+      setScheduleError('Opening time and closing time must be different.')
+      return
+    }
     const changes: RestaurantProfileUpdate = {
       description: description.trim() || null,
       address: address.trim() || null,
       phone: phone.trim() || null,
+      is_closed: isClosed,
+      opening_time: trimmedOpen || null,
+      closing_time: trimmedClose || null,
+      closed_days: closedDays,
+      timezone: restaurant.timezone || 'Asia/Kolkata',
     }
     if (canEditName) {
       changes.name = name.trim()
@@ -75,7 +118,7 @@ function RestaurantProfileForm({
 
   return (
     <section className="mt-8 rounded-2xl border border-line bg-card p-6">
-      <h2 className="font-display text-2xl font-semibold">Restaurant profile</h2>
+      <h2 className="font-display text-2xl font-semibold">Restaurant profile &amp; hours</h2>
       <form className="mt-5 space-y-4" onSubmit={submit}>
         <label className="block text-sm font-medium">
           Restaurant name
@@ -119,6 +162,76 @@ function RestaurantProfileForm({
             disabled={disabled}
           />
         </label>
+
+        <fieldset className="space-y-4 rounded-xl border border-line bg-paper p-4">
+          <legend className="px-1 text-sm font-semibold text-ink">
+            Daily schedule ({restaurant.timezone || 'Asia/Kolkata'})
+          </legend>
+          <label className="flex items-center gap-2.5 text-sm font-medium text-ink">
+            <input
+              type="checkbox"
+              checked={isClosed}
+              onChange={(event) => setIsClosed(event.target.checked)}
+              disabled={disabled}
+            />
+            Temporarily closed (pause incoming orders)
+          </label>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="block text-sm font-medium">
+              Opening time
+              <input
+                className="mt-1 w-full rounded-lg border border-line bg-card px-3 py-2"
+                type="time"
+                value={openingTime}
+                onChange={(event) => setOpeningTime(event.target.value)}
+                disabled={disabled}
+              />
+            </label>
+            <label className="block text-sm font-medium">
+              Closing time
+              <input
+                className="mt-1 w-full rounded-lg border border-line bg-card px-3 py-2"
+                type="time"
+                value={closingTime}
+                onChange={(event) => setClosingTime(event.target.value)}
+                disabled={disabled}
+              />
+            </label>
+          </div>
+          <p className="text-xs text-ink-muted">
+            Supports overnight closing past midnight (e.g. 20:00 to 02:00). Clear both times to stay open all hours.
+          </p>
+          <div>
+            <p className="text-xs font-semibold text-ink">Weekly closed days</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {WEEKDAY_OPTIONS.map((day) => {
+                const selected = closedDays.includes(day.value)
+                return (
+                  <button
+                    key={day.value}
+                    type="button"
+                    aria-pressed={selected}
+                    disabled={disabled}
+                    onClick={() => toggleClosedDay(day.value)}
+                    className={`rounded-full border px-3 py-1 text-xs font-semibold transition ${
+                      selected
+                        ? 'border-red-300 bg-red-50 text-red-700'
+                        : 'border-line bg-card text-ink hover:border-ink/40'
+                    }`}
+                  >
+                    {day.label}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+          {scheduleError ? (
+            <p className="text-sm text-red-700" role="alert">
+              {scheduleError}
+            </p>
+          ) : null}
+        </fieldset>
+
         <p className="text-sm text-ink-muted">Restaurant URL slug: {restaurant.slug}</p>
         <Button type="submit" disabled={disabled}>
           Save profile
@@ -294,16 +407,18 @@ function CategoryManager({
 }
 
 function MenuItemForm({
+  restaurantId,
   item,
   categories,
   disabled,
   onSave,
   onCancel,
 }: {
+  restaurantId: string
   item?: RestaurantMenuItem
   categories: MenuCategory[]
   disabled: boolean
-  onSave: (changes: RestaurantMenuItemCreate, onSuccess: () => void) => void
+  onSave: (changes: RestaurantMenuItemCreate, onSuccess: () => void) => Promise<void>
   onCancel?: () => void
 }) {
   const [name, setName] = useState(item?.name ?? '')
@@ -311,31 +426,108 @@ function MenuItemForm({
   const [price, setPrice] = useState(item?.price ?? '')
   const [imageUrl, setImageUrl] = useState(item?.image_url ?? '')
   const [categoryId, setCategoryId] = useState(item?.category_id ?? '')
+  const [selectedFile, setSelectedFile] = useState<File | null>(null)
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
+  const [imageError, setImageError] = useState<string | null>(null)
+  const [uploadingImage, setUploadingImage] = useState(false)
 
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    onSave(
-      {
-        name: name.trim(),
-        description: description.trim() || null,
-        price: price.trim(),
-        image_url: imageUrl.trim() || null,
-        category_id: categoryId || null,
-      },
-      () => {
-        if (!item) {
-          setName('')
-          setDescription('')
-          setPrice('')
-          setImageUrl('')
-          setCategoryId('')
-        }
-      },
-    )
+  useEffect(() => {
+    return () => {
+      if (previewUrl) {
+        URL.revokeObjectURL(previewUrl)
+      }
+    }
+  }, [previewUrl])
+
+  const selectedCategoryName =
+    categories.find((category) => category.id === categoryId)?.name ?? null
+
+  function clearSelectedFile() {
+    if (previewUrl) {
+      URL.revokeObjectURL(previewUrl)
+    }
+    setPreviewUrl(null)
+    setSelectedFile(null)
   }
 
+  function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
+    setImageError(null)
+    const file = event.target.files?.[0] ?? null
+    event.target.value = ''
+    if (!file) {
+      return
+    }
+    if (!ALLOWED_MENU_IMAGE_MIME_TYPES.includes(file.type as (typeof ALLOWED_MENU_IMAGE_MIME_TYPES)[number])) {
+      setImageError('Please select a JPEG, PNG, or WebP image.')
+      return
+    }
+    if (file.size <= 0 || file.size > MAX_MENU_IMAGE_UPLOAD_BYTES) {
+      setImageError('Image file must be between 1 byte and 2 MB.')
+      return
+    }
+    if (previewUrl) {
+      URL.revokeObjectURL(previewUrl)
+    }
+    setSelectedFile(file)
+    setPreviewUrl(URL.createObjectURL(file))
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setImageError(null)
+    let resolvedImageUrl: string | null = imageUrl.trim() || null
+    let uploadedObjectPath: string | null = null
+
+    if (selectedFile) {
+      setUploadingImage(true)
+      try {
+        const uploaded = await uploadRestaurantMenuImage(restaurantId, selectedFile)
+        resolvedImageUrl = uploaded.image_url
+        uploadedObjectPath = uploaded.object_path
+      } catch (error) {
+        setUploadingImage(false)
+        setImageError(
+          error instanceof Error ? error.message : 'Image upload failed. Please try again.',
+        )
+        return
+      }
+      setUploadingImage(false)
+    }
+
+    try {
+      await onSave(
+        {
+          name: name.trim(),
+          description: description.trim() || null,
+          price: price.trim(),
+          image_url: resolvedImageUrl,
+          category_id: categoryId || null,
+        },
+        () => {
+          clearSelectedFile()
+          if (!item) {
+            setName('')
+            setDescription('')
+            setPrice('')
+            setImageUrl('')
+            setCategoryId('')
+          }
+        },
+      )
+    } catch {
+      if (uploadedObjectPath) {
+        void deleteUnusedRestaurantMenuImage(restaurantId, uploadedObjectPath).catch(() => {})
+      }
+    }
+  }
+
+  const busy = disabled || uploadingImage
+  const hasCustomOrPendingImage = Boolean(
+    previewUrl || (imageUrl.trim() && !imageUrl.trim().startsWith('/images/defaults/')),
+  )
+
   return (
-    <form className="grid gap-3 sm:grid-cols-2" onSubmit={submit}>
+    <form className="grid gap-3 sm:grid-cols-2" onSubmit={(event) => void submit(event)}>
       <label className="text-sm font-medium">
         Item name
         <input
@@ -344,7 +536,7 @@ function MenuItemForm({
           onChange={(event) => setName(event.target.value)}
           maxLength={200}
           required
-          disabled={disabled}
+          disabled={busy}
         />
       </label>
       <label className="text-sm font-medium">
@@ -358,7 +550,7 @@ function MenuItemForm({
           value={price}
           onChange={(event) => setPrice(event.target.value)}
           required
-          disabled={disabled}
+          disabled={busy}
         />
       </label>
       <label className="text-sm font-medium sm:col-span-2">
@@ -368,7 +560,7 @@ function MenuItemForm({
           value={description}
           onChange={(event) => setDescription(event.target.value)}
           rows={2}
-          disabled={disabled}
+          disabled={busy}
         />
       </label>
       <label className="text-sm font-medium">
@@ -377,7 +569,7 @@ function MenuItemForm({
           className="mt-1 w-full rounded-lg border border-line bg-paper px-3 py-2"
           value={categoryId}
           onChange={(event) => setCategoryId(event.target.value)}
-          disabled={disabled}
+          disabled={busy}
         >
           <option value="">Uncategorized</option>
           {categories.map((category) => (
@@ -387,20 +579,72 @@ function MenuItemForm({
           ))}
         </select>
       </label>
-      <label className="text-sm font-medium">
-        Image URL
-        <input
-          className="mt-1 w-full rounded-lg border border-line bg-paper px-3 py-2"
-          type="url"
-          value={imageUrl}
-          onChange={(event) => setImageUrl(event.target.value)}
-          disabled={disabled}
-        />
-      </label>
+      <div className="space-y-2 sm:col-span-2">
+        <div className="flex flex-wrap items-center gap-4 rounded-xl border border-line bg-paper p-3">
+          <ItemThumbnail
+            imageUrl={previewUrl ?? (imageUrl.trim() || null)}
+            categoryName={selectedCategoryName}
+            itemName={name}
+          />
+          <div className="min-w-0 flex-1 space-y-2">
+            <label className="block text-sm font-medium">
+              Item photo (optional, JPEG/PNG/WebP max 2 MB)
+              <input
+                className="mt-1 block w-full text-xs text-ink-muted file:mr-3 file:rounded-full file:border file:border-line file:bg-card file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-ink hover:file:border-ink/40"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={handleFileChange}
+                disabled={busy}
+              />
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              {hasCustomOrPendingImage ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  className="px-3 py-1.5 text-xs"
+                  disabled={busy}
+                  onClick={() => {
+                    clearSelectedFile()
+                    setImageUrl('')
+                  }}
+                >
+                  Remove photo (use default)
+                </Button>
+              ) : (
+                <span className="text-xs text-ink-muted">
+                  A matching default image is automatically assigned if no photo is uploaded.
+                </span>
+              )}
+            </div>
+            {imageError ? (
+              <p className="text-xs text-red-700" role="alert">
+                {imageError}
+              </p>
+            ) : null}
+          </div>
+        </div>
+        <label className="block text-xs font-medium text-ink-muted">
+          Or paste image URL (optional)
+          <input
+            className="mt-1 w-full rounded-lg border border-line bg-paper px-3 py-2 text-sm text-ink"
+            type="text"
+            placeholder="https://… or leave blank for automatic default"
+            value={imageUrl}
+            onChange={(event) => {
+              clearSelectedFile()
+              setImageUrl(event.target.value)
+            }}
+            disabled={busy}
+          />
+        </label>
+      </div>
       <div className="flex gap-2 sm:col-span-2">
-        <Button type="submit" disabled={disabled}>Save item</Button>
+        <Button type="submit" disabled={busy}>
+          {uploadingImage ? 'Uploading photo…' : 'Save item'}
+        </Button>
         {onCancel ? (
-          <Button variant="ghost" disabled={disabled} onClick={onCancel}>Cancel</Button>
+          <Button variant="ghost" disabled={busy} onClick={onCancel}>Cancel</Button>
         ) : null}
       </div>
     </form>
@@ -408,6 +652,7 @@ function MenuItemForm({
 }
 
 function MenuItemManager({
+  restaurantId,
   items,
   categories,
   canManage,
@@ -417,6 +662,7 @@ function MenuItemManager({
   onDelete,
   onAvailability,
 }: {
+  restaurantId: string
   items: RestaurantMenuItem[]
   categories: MenuCategory[]
   canManage: boolean
@@ -424,12 +670,12 @@ function MenuItemManager({
   onCreate: (
     item: RestaurantMenuItemCreate,
     onSuccess: () => void,
-  ) => void
+  ) => Promise<void>
   onUpdate: (
     itemId: string,
     changes: RestaurantMenuItemUpdate,
     onSuccess: () => void,
-  ) => void
+  ) => Promise<void>
   onDelete: (itemId: string) => void
   onAvailability: (itemId: string, isAvailable: boolean) => void
 }) {
@@ -452,6 +698,7 @@ function MenuItemManager({
         <div className="mt-5 border-b border-line pb-6">
           <h3 className="mb-4 font-semibold">Add an item</h3>
           <MenuItemForm
+            restaurantId={restaurantId}
             categories={categories}
             disabled={disabled}
             onSave={onCreate}
@@ -485,6 +732,7 @@ function MenuItemManager({
                         item.image_url,
                         item.category_id,
                       ])}
+                      restaurantId={restaurantId}
                       item={item}
                       categories={categories}
                       disabled={disabled}
@@ -701,6 +949,20 @@ export function RestaurantManagementPage() {
     },
   })
 
+  async function runAsync(
+    operation: Operation,
+    message: string,
+    onSuccess?: () => void,
+  ): Promise<void> {
+    if (mutation.isPending) {
+      return
+    }
+    setSuccess(null)
+    await mutation.mutateAsync(operation)
+    setSuccess(message)
+    onSuccess?.()
+  }
+
   function run(
     operation: Operation,
     message: string,
@@ -786,6 +1048,10 @@ export function RestaurantManagementPage() {
                   restaurantQuery.data.description,
                   restaurantQuery.data.address,
                   restaurantQuery.data.phone,
+                  restaurantQuery.data.is_closed,
+                  restaurantQuery.data.opening_time,
+                  restaurantQuery.data.closing_time,
+                  restaurantQuery.data.closed_days,
                 ])}
                 restaurant={restaurantQuery.data}
                 canEditName={membership.role === 'owner'}
@@ -828,19 +1094,20 @@ export function RestaurantManagementPage() {
                   }
                 />
                 <MenuItemManager
+                  restaurantId={restaurantId}
                   items={itemsQuery.data}
                   categories={categoriesQuery.data}
                   canManage={membership.role !== 'staff'}
                   disabled={mutation.isPending}
                   onCreate={(item, onSuccess) =>
-                    run(
+                    runAsync(
                       { kind: 'item-create', item },
                       'Menu item created.',
                       onSuccess,
                     )
                   }
                   onUpdate={(itemId, changes, onSuccess) =>
-                    run(
+                    runAsync(
                       { kind: 'item-update', itemId, changes },
                       'Menu item updated.',
                       onSuccess,

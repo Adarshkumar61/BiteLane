@@ -18,6 +18,7 @@ import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { RestaurantCardGridSkeleton } from '@/components/ui/Skeleton'
 import { fetchPublicRestaurants } from '@/lib/api'
+import { getVendorAvailabilityLabel } from '@/lib/restaurant-schedule'
 import { getVendorTypeLabel } from '@/lib/vendor-types'
 import type { VendorType } from '@/types'
 
@@ -116,6 +117,9 @@ export function LandingPage() {
               </a>
               <Link to="/orders" className={buttonClassName('ghost')}>
                 My orders
+              </Link>
+              <Link to="/partner/apply" className={buttonClassName('ghost')}>
+                Register your Shop / Restaurant
               </Link>
             </div>
           </div>
@@ -242,7 +246,9 @@ export function LandingPage() {
             </div>
           ) : (
             <ul className="mt-8 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-              {visibleRestaurants.map((restaurant) => (
+              {visibleRestaurants.map((restaurant) => {
+                const availability = getVendorAvailabilityLabel(restaurant)
+                return (
                 <li
                   className="flex flex-col rounded-2xl border border-line bg-card p-6 transition duration-150 hover:border-ink/25 hover:shadow-xs"
                   key={restaurant.slug}
@@ -271,11 +277,20 @@ export function LandingPage() {
                         <span className="inline-block rounded-full border border-line bg-paper px-2.5 py-0.5 text-[11px] font-semibold text-ink">
                           {getVendorTypeLabel(restaurant.vendor_type)}
                         </span>
-                        <span className="inline-block rounded-full border border-sage/30 bg-sage/10 px-2.5 py-0.5 text-[11px] font-semibold text-sage">
-                          Accepting pickup orders
+                        <span
+                          className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                            availability.isOpen
+                              ? 'border-sage/30 bg-sage/10 text-sage'
+                              : 'border-red-200 bg-red-50 text-red-700'
+                          }`}
+                        >
+                          {availability.badgeText}
                         </span>
                       </div>
                       <h3 className="mt-1.5 font-display text-xl font-semibold">{restaurant.name}</h3>
+                      {availability.detailText ? (
+                        <p className="mt-1 text-xs text-ink-muted">{availability.detailText}</p>
+                      ) : null}
                     </div>
                   </div>
                   {restaurant.description ? (
@@ -293,7 +308,8 @@ export function LandingPage() {
                     View menu &amp; order
                   </Link>
                 </li>
-              ))}
+                )
+              })}
             </ul>
           )}
         </Container>
@@ -346,6 +362,11 @@ export function LandingPage() {
               Approved restaurant owners, managers, and staff manage menus, item availability,
               live incoming orders, and counter pickup verification from one workspace.
             </p>
+            <div className="mt-6">
+              <Link to="/partner/apply" className={buttonClassName('primary')}>
+                Register your Shop / Restaurant
+              </Link>
+            </div>
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="rounded-3xl bg-sage p-6 text-paper">

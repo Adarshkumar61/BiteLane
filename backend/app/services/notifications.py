@@ -1280,3 +1280,64 @@ def prune_stale_notification_records(
             db.commit()
 
     return deleted_outbox, deleted_subs
+
+
+def broadcast_public_menu_event(
+    settings: Settings,
+    *,
+    restaurant_slug: str,
+    event_name: str,
+    item_id: UUID | None = None,
+    is_available: bool | None = None,
+    is_open_now: bool | None = None,
+    next_open_at: datetime | None = None,
+    broadcaster: RealtimeBroadcaster | None = None,
+) -> bool:
+    """Best-effort Realtime Broadcast for public menu availability and schedule changes."""
+    owns_client = broadcaster is None
+    client = broadcaster
+    if client is None:
+        if not settings.supabase_url or not settings.supabase_service_role_key:
+            return False
+        client = HttpSupabaseRealtimeBroadcaster(
+            supabase_url=settings.supabase_url,
+            service_role_key=settings.supabase_service_role_key,
+            timeout_seconds=min(settings.realtime_http_timeout_seconds, 2.5),
+        )
+
+    payload: dict[str, Any] = {
+        "event_id": str(uuid4()),
+        "restaurant_slug": restaurant_slug,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if item_id is not None:
+        payload["item_id"] = str(item_id)
+    if is_available is not None:
+        payload["is_available"] = is_available
+    if is_open_now is not None:
+        payload["is_open_now"] = is_open_now
+    if is_open_now is not None:
+        payload["next_open_at"] = (
+            next_open_at.isoformat() if next_open_at is not None else None
+        )
+
+    try:
+        status_code = client.broadcast(
+            topic=f"menu:{restaurant_slug}",
+            event=event_name,
+            payload=payload,
+        )
+        return 200 <= status_code < 300
+    except Exception as error:
+        logger.warning(
+            "Best-effort menu Realtime broadcast failed",
+            extra={
+                "restaurant_slug": restaurant_slug,
+                "event_name": event_name,
+                "error_type": type(error).__name__,
+            },
+        )
+        return False
+    finally:
+        if owns_client:
+            client.close()

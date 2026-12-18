@@ -693,6 +693,38 @@ export function deleteRestaurantMenuItem(
   )
 }
 
+export type MenuItemImageUploadResult = {
+  image_url: string
+  object_path: string
+}
+
+export function uploadRestaurantMenuImage(
+  restaurantId: string,
+  file: File,
+): Promise<MenuItemImageUploadResult> {
+  return authenticatedRequest<MenuItemImageUploadResult>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/images`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    },
+  )
+}
+
+export function deleteUnusedRestaurantMenuImage(
+  restaurantId: string,
+  objectPath: string,
+): Promise<void> {
+  const params = new URLSearchParams({ object_path: objectPath })
+  return authenticatedRequest<void>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/images?${params.toString()}`,
+    { method: 'DELETE' },
+  )
+}
+
 export function updateRestaurantMenuItemAvailability(
   restaurantId: string,
   itemId: string,

@@ -1535,6 +1535,13 @@ def test_public_restaurant_listing_is_anonymous_approved_only_and_allowlisted(
         "description",
         "address",
         "logo_url",
+        "is_closed",
+        "opening_time",
+        "closing_time",
+        "closed_days",
+        "timezone",
+        "is_open_now",
+        "next_open_at",
     }
     assert results[1]["logo_url"] == "https://images.example/zeta.png"
     assert "phone" not in results[0]
@@ -1676,6 +1683,13 @@ def test_public_detail_returns_visible_menu_without_private_fields(
         "description",
         "address",
         "logo_url",
+        "is_closed",
+        "opening_time",
+        "closing_time",
+        "closed_days",
+        "timezone",
+        "is_open_now",
+        "next_open_at",
     }
     assert result["restaurant"]["name"] == "Campus Cafe"
     assert result["categories"] == [

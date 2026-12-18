@@ -8,6 +8,7 @@ import { ItemThumbnail } from '@/components/menu/ItemThumbnail'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { CartSkeleton } from '@/components/ui/Skeleton'
+import { useMenuRealtime } from '@/hooks/useMenuRealtime'
 import {
   ApiError,
   createOrder,
@@ -17,9 +18,11 @@ import {
   startPaymentAttempt,
   verifyPaymentAttempt,
 } from '@/lib/api'
+import { getVendorAvailabilityLabel } from '@/lib/restaurant-schedule'
 import {
   loadRazorpayCheckout,
   openRazorpayCheckout,
+  type RazorpayCheckoutOptions,
   type RazorpayCheckoutResult,
   type RazorpayPaymentFailure,
 } from '@/lib/razorpay-checkout'
@@ -105,6 +108,10 @@ export function CartPage() {
     staleTime: 0,
     gcTime: 30_000,
   })
+  useMenuRealtime({
+    restaurantSlug,
+    enabled: Boolean(restaurantSlug && items.length > 0 && menuQuery.isSuccess),
+  })
 
   const paymentAttemptQuery = useQuery({
     queryKey: [
@@ -167,6 +174,10 @@ export function CartPage() {
   const hasUnavailableItems =
     menuQuery.isSuccess &&
     cartItems.some((item) => !item.menuItem || item.menuItem.is_available === false)
+  const vendorAvailability = menuQuery.isSuccess
+    ? getVendorAvailabilityLabel(menuQuery.data.restaurant)
+    : null
+  const isVendorClosed = Boolean(vendorAvailability && !vendorAvailability.isOpen)
   const estimatedSubtotal = cartItems.reduce(
     (subtotal, item) =>
       item.menuItem
@@ -226,6 +237,28 @@ export function CartPage() {
     }
   }
 
+  async function syncPaymentAttemptState(
+    orderId: string,
+    paymentId: string,
+  ): Promise<PaymentAttempt | null> {
+    if (!session?.user.id) {
+      return null
+    }
+    try {
+      const refreshed = await queryClient.fetchQuery({
+        queryKey: ['payment-attempt', session.user.id, orderId, paymentId],
+        queryFn: ({ signal }) => fetchPaymentAttempt(orderId, paymentId, { signal }),
+        staleTime: 0,
+      })
+      if (useCartStore.getState().checkout.orderId === orderId) {
+        applyPaymentAttempt(refreshed)
+      }
+      return refreshed
+    } catch {
+      return null
+    }
+  }
+
   async function handleProviderFailure(
     orderId: string,
     paymentId: string,
@@ -236,8 +269,9 @@ export function CartPage() {
     if (!providerOrderId || !providerPaymentId) {
       setCheckoutMessage(
         failure.error?.description ??
-          'Payment was not confirmed. Check its status before trying again.',
+          'Payment was not confirmed. Checking latest payment status…',
       )
+      await syncPaymentAttemptState(orderId, paymentId)
       return
     }
     await verifyFromCheckout(orderId, paymentId, {
@@ -270,7 +304,23 @@ export function CartPage() {
     if (!isCheckoutStillCurrent(guard)) {
       return
     }
-    const options = {
+    const prefill: NonNullable<RazorpayCheckoutOptions['prefill']> = {}
+    const profileName = profileQuery.data?.full_name?.trim()
+    const profileEmail = profileQuery.data?.email?.trim()
+    const profilePhone = profileQuery.data?.phone?.trim()
+    if (profileName) {
+      prefill.name = profileName
+    }
+    if (profileEmail) {
+      prefill.email = profileEmail
+    }
+    if (profilePhone) {
+      prefill.contact = profilePhone
+    }
+
+    // Preserve native Razorpay Standard Checkout flows (Dynamic UPI QR on desktop,
+    // UPI Intent on mobile) without forcing deprecated manual UPI Collect overrides.
+    const options: RazorpayCheckoutOptions = {
       key: attempt.checkout.key,
       amount: attempt.checkout.amount,
       currency: attempt.checkout.currency,
@@ -279,6 +329,13 @@ export function CartPage() {
         ? `Campus food order ${orderNumber}`
         : 'Campus food order',
       order_id: attempt.checkout.order_id,
+      ...(Object.keys(prefill).length > 0 ? { prefill } : {}),
+      notes: {
+        bitelane_order_id: attempt.order_id,
+        ...(orderNumber ? { bitelane_order_number: orderNumber } : {}),
+      },
+      retry: { enabled: false },
+      theme: { color: '#c2410c' },
       handler: (result: RazorpayCheckoutResult) => {
         void verifyFromCheckout(
           attempt.order_id,
@@ -289,8 +346,9 @@ export function CartPage() {
       modal: {
         ondismiss: () => {
           setCheckoutMessage(
-            'Checkout closed. Payment is not confirmed; you can reopen checkout or check its status.',
+            'Checkout closed. Payment is not confirmed; checking current status…',
           )
+          void syncPaymentAttemptState(attempt.order_id, attempt.id)
         },
       },
     }
@@ -697,6 +755,7 @@ export function CartPage() {
     menuQuery.isPending ||
     menuQuery.isError ||
     hasUnavailableItems ||
+    isVendorClosed ||
     items.length === 0 ||
     (!checkout.orderId && (!hasValidLocation || profileQuery.isPending || profileQuery.isError || profileNeedsCompletion))
 
@@ -784,6 +843,11 @@ export function CartPage() {
                 <p className="mb-5 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950" role="alert">
                   Some items are no longer available. Remove them before
                   continuing.
+                </p>
+              ) : null}
+              {isVendorClosed && vendorAvailability ? (
+                <p className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700" role="alert">
+                  This vendor is currently closed{vendorAvailability.detailText ? ` (${vendorAvailability.detailText})` : ''}. Checkout is paused until the vendor reopens.
                 </p>
               ) : null}
 
@@ -1133,7 +1197,7 @@ export function CartPage() {
                   ) : null}
 
                   <p className="mt-5 text-sm leading-relaxed text-ink-muted">
-                    Secure payment is handled by Razorpay Checkout. BiteLane verifies every payment on the server; a paid order still awaits the restaurant&apos;s response.
+                    Secure payment is handled by Razorpay Checkout (UPI QR on desktop, UPI app intent on mobile, cards, and netbanking). BiteLane verifies every payment on the server; a paid order still awaits the restaurant&apos;s response.
                   </p>
                   {savedAttempt ? (
                     <p className="mt-3 text-sm text-ink-muted" role="status">

@@ -1,4 +1,5 @@
 import logging
+import re
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
@@ -15,8 +16,12 @@ from app.core.config import (
     validate_notification_settings,
 )
 from app.core.logging import configure_logging
+from app.services.menu_images import MAX_MENU_IMAGE_BYTES
 
 logger = logging.getLogger("bitelane")
+_MENU_IMAGE_UPLOAD_PATH_RE = re.compile(
+    r"^/restaurants/[0-9a-fA-F-]{36}/menu/images$"
+)
 
 
 class _PayloadTooLargeError(Exception):
@@ -35,6 +40,14 @@ class SecurityAndRequestLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        method = (scope.get("method") or "").upper()
+        path = scope.get("path") or ""
+        effective_max_bytes = (
+            max(self.max_body_bytes, MAX_MENU_IMAGE_BYTES)
+            if method == "POST" and _MENU_IMAGE_UPLOAD_PATH_RE.fullmatch(path)
+            else self.max_body_bytes
+        )
+
         headers = dict(scope.get("headers") or [])
         raw_content_length = headers.get(b"content-length")
         if raw_content_length is not None:
@@ -47,7 +60,7 @@ class SecurityAndRequestLimitMiddleware:
                 )
                 await response(scope, receive, send)
                 return
-            if content_length > self.max_body_bytes:
+            if content_length > effective_max_bytes:
                 response = JSONResponse(
                     status_code=413,
                     content={"detail": "Request payload is too large."},
@@ -64,7 +77,7 @@ class SecurityAndRequestLimitMiddleware:
             if message.get("type") == "http.request":
                 chunk = message.get("body", b"")
                 received_bytes += len(chunk)
-                if received_bytes > self.max_body_bytes:
+                if received_bytes > effective_max_bytes:
                     raise _PayloadTooLargeError()
             return message
 

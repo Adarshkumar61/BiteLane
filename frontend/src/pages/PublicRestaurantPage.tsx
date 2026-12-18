@@ -11,8 +11,10 @@ import { ItemThumbnail } from '@/components/menu/ItemThumbnail'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { PublicMenuSkeleton } from '@/components/ui/Skeleton'
+import { useMenuRealtime } from '@/hooks/useMenuRealtime'
 import { fetchPublicRestaurant } from '@/lib/api'
 import { formatRupees } from '@/lib/money'
+import { getVendorAvailabilityLabel } from '@/lib/restaurant-schedule'
 import { getVendorTypeLabel } from '@/lib/vendor-types'
 import {
   MAX_ITEM_QUANTITY,
@@ -24,6 +26,7 @@ type MenuProductRowProps = {
   item: PublicMenuItem
   restaurantSlug: string
   categoryName?: string
+  vendorClosed?: boolean
   onAdd: (item: PublicMenuItem) => void
   onDecrement: (itemId: string) => void
 }
@@ -32,10 +35,12 @@ const MenuProductRow = memo(function MenuProductRow({
   item,
   restaurantSlug,
   categoryName,
+  vendorClosed = false,
   onAdd,
   onDecrement,
 }: MenuProductRowProps) {
   const isOutOfStock = item.is_available === false
+  const addDisabled = isOutOfStock || vendorClosed
   const quantityInCart = useCartStore((state) => {
     if (state.restaurantSlug !== restaurantSlug) {
       return 0
@@ -89,6 +94,14 @@ const MenuProductRow = memo(function MenuProductRow({
             disabled
           >
             Out of Stock
+          </Button>
+        ) : addDisabled ? (
+          <Button
+            variant="ghost"
+            className="min-w-28 px-4 py-2"
+            disabled
+          >
+            Closed
           </Button>
         ) : quantityInCart > 0 ? (
           <div
@@ -153,9 +166,21 @@ export function PublicRestaurantPage() {
     staleTime: PUBLIC_DISCOVERY_STALE_TIME_MS,
     gcTime: PUBLIC_DISCOVERY_GC_TIME_MS,
   })
+  useMenuRealtime({
+    restaurantSlug: slug,
+    enabled: Boolean(slug && restaurantQuery.isSuccess),
+  })
+
+  const availabilityInfo = restaurantQuery.data
+    ? getVendorAvailabilityLabel(restaurantQuery.data.restaurant)
+    : null
+  const isVendorClosed = availabilityInfo ? !availabilityInfo.isOpen : false
 
   const handleAddMenuItem = useCallback(
     (item: PublicMenuItem) => {
+      if (item.is_available === false || isVendorClosed) {
+        return
+      }
       setCartMessage(null)
       const result = addItem(slug, item.id)
       if (result === 'different-restaurant') {
@@ -166,7 +191,7 @@ export function PublicRestaurantPage() {
         setCartMessage(`${item.name} added to your cart.`)
       }
     },
-    [addItem, slug],
+    [addItem, isVendorClosed, slug],
   )
 
   const handleDecrementMenuItem = useCallback(
@@ -267,6 +292,24 @@ export function PublicRestaurantPage() {
                 <h1 className="mt-3 font-display text-3xl font-semibold tracking-tight sm:text-4xl">
                   {restaurantQuery.data.restaurant.name}
                 </h1>
+                {availabilityInfo ? (
+                  <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+                    <span
+                      className={`inline-block rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
+                        availabilityInfo.isOpen
+                          ? 'border-sage/30 bg-sage/10 text-sage'
+                          : 'border-red-200 bg-red-50 text-red-700'
+                      }`}
+                    >
+                      {availabilityInfo.badgeText}
+                    </span>
+                    {availabilityInfo.detailText ? (
+                      <span className="text-ink-muted">
+                        {availabilityInfo.detailText}
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
                 {restaurantQuery.data.restaurant.description ? (
                   <p className="mt-4 max-w-2xl leading-relaxed text-ink-muted">
                     {restaurantQuery.data.restaurant.description}
@@ -293,6 +336,14 @@ export function PublicRestaurantPage() {
                 </p>
               ) : (
                 <div className="mt-6 space-y-8">
+                  {isVendorClosed && availabilityInfo ? (
+                <p
+                  className="mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950"
+                  role="status"
+                >
+                  This vendor is currently closed{availabilityInfo.detailText ? ` (${availabilityInfo.detailText})` : ''}. New items cannot be ordered right now.
+                </p>
+              ) : null}
                   {restaurantQuery.data.categories.length > 1 ? (
                     <div
                       className="flex flex-wrap gap-2"
@@ -338,6 +389,7 @@ export function PublicRestaurantPage() {
                               item={item}
                               restaurantSlug={slug}
                               categoryName={category.name}
+                              vendorClosed={isVendorClosed}
                               onAdd={handleAddMenuItem}
                               onDecrement={handleDecrementMenuItem}
                             />
@@ -359,6 +411,7 @@ export function PublicRestaurantPage() {
                             key={item.id}
                             item={item}
                             restaurantSlug={slug}
+                            vendorClosed={isVendorClosed}
                             onAdd={handleAddMenuItem}
                             onDecrement={handleDecrementMenuItem}
                           />

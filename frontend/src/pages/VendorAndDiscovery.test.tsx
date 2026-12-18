@@ -242,13 +242,22 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
     fireEvent.click(outOfStockBtn)
     expect(useCartStore.getState().items).toEqual([])
 
-    const img = container.querySelector('img')
-    expect(img).not.toBeNull()
-    expect(img).toHaveAttribute('loading', 'lazy')
-    expect(img).toHaveAttribute('decoding', 'async')
-    fireEvent.error(img as Element)
+    const images = container.querySelectorAll('img')
+    expect(images).toHaveLength(2)
+    expect(images[0]).toHaveAttribute('loading', 'lazy')
+    expect(images[0]).toHaveAttribute('decoding', 'async')
+    expect(images[0]).toHaveAttribute('src', 'https://broken.invalid/maggi.jpg')
+    expect(images[1]).toHaveAttribute('src', '/images/defaults/chai-coffee.svg')
+    fireEvent.error(images[0])
     await waitFor(() => {
-      expect(container.querySelector('img')).toBeNull()
+      expect(container.querySelectorAll('img')[0]).toHaveAttribute(
+        'src',
+        '/images/defaults/maggi-noodles.svg',
+      )
+    })
+    fireEvent.error(container.querySelectorAll('img')[0])
+    await waitFor(() => {
+      expect(container.querySelectorAll('img')).toHaveLength(1)
     })
   })
 

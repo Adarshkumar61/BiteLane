@@ -43,6 +43,7 @@ from app.services.pickup_verification import (
     decrypt_pickup_code,
     order_requires_pickup_otp,
 )
+from app.services.restaurant_schedule import evaluate_restaurant_schedule
 from app.services.rate_limit import (
     client_ip_from_request,
     pickup_code_read_rate_limiter,
@@ -405,6 +406,25 @@ def create_order(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Restaurant not found or not accepting orders.",
+        )
+
+    schedule_status = evaluate_restaurant_schedule(
+        is_closed=restaurant.is_closed,
+        opening_time=restaurant.opening_time,
+        closing_time=restaurant.closing_time,
+        closed_days=restaurant.closed_days,
+        timezone_name=restaurant.timezone,
+    )
+    if not schedule_status.is_open_now:
+        detail = (
+            f"This vendor is currently closed. Opens at "
+            f"{schedule_status.next_open_at.strftime('%d %b, %I:%M %p')} ({schedule_status.timezone})."
+            if schedule_status.next_open_at is not None
+            else "This vendor is currently closed and not accepting orders."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=detail,
         )
 
     requested_ids = [item.menu_item_id for item in order_request.items]

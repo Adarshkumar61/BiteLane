@@ -14,13 +14,25 @@ export type RazorpayPaymentFailure = {
   }
 }
 
-type RazorpayCheckoutOptions = {
+export type RazorpayCheckoutOptions = {
   key: string
   amount: number
   currency: string
   name: string
   description: string
   order_id: string
+  prefill?: {
+    name?: string
+    email?: string
+    contact?: string
+  }
+  notes?: Record<string, string>
+  retry?: {
+    enabled: boolean
+  }
+  theme?: {
+    color?: string
+  }
   handler: (result: RazorpayCheckoutResult) => void
   modal: {
     ondismiss: () => void

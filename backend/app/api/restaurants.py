@@ -1,9 +1,9 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -14,6 +14,7 @@ from app.auth.dependencies import (
     get_approved_restaurant_member,
     get_current_profile,
 )
+from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.models import (
     MenuItem,
@@ -23,6 +24,14 @@ from app.models import (
     Restaurant,
     RestaurantMember,
     RestaurantStatus,
+)
+from app.services.notifications import broadcast_public_menu_event
+from app.services.restaurant_schedule import (
+    DEFAULT_CAMPUS_TIMEZONE,
+    evaluate_restaurant_schedule,
+    normalize_closed_days,
+    parse_schedule_time,
+    validate_timezone_name,
 )
 
 router = APIRouter(prefix="/restaurants", tags=["restaurants"])
@@ -64,6 +73,13 @@ class RestaurantProfileResponse(BaseModel):
     phone: Optional[str]
     logo_url: Optional[str]
     status: str
+    is_closed: bool = False
+    opening_time: Optional[str] = None
+    closing_time: Optional[str] = None
+    closed_days: list[str] = Field(default_factory=list)
+    timezone: str = DEFAULT_CAMPUS_TIMEZONE
+    is_open_now: bool = True
+    next_open_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
 
@@ -75,6 +91,64 @@ class RestaurantProfileUpdate(BaseModel):
     description: Optional[str] = None
     address: Optional[str] = None
     phone: Optional[str] = Field(default=None, max_length=32)
+    is_closed: Optional[bool] = None
+    opening_time: Optional[str] = Field(default=None, max_length=16)
+    closing_time: Optional[str] = Field(default=None, max_length=16)
+    closed_days: Optional[list[str]] = Field(default=None, max_length=7)
+    timezone: Optional[str] = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("opening_time", "closing_time")
+    @classmethod
+    def _validate_schedule_time_format(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        parsed = parse_schedule_time(value)
+        return parsed.strftime("%H:%M") if parsed is not None else None
+
+    @field_validator("closed_days")
+    @classmethod
+    def _validate_closed_days(cls, value: Optional[list[str]]) -> Optional[list[str]]:
+        if value is None:
+            return None
+        return normalize_closed_days(value)
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return validate_timezone_name(value)
+
+
+def _profile_response(restaurant: Restaurant) -> RestaurantProfileResponse:
+    schedule = evaluate_restaurant_schedule(
+        is_closed=restaurant.is_closed,
+        opening_time=restaurant.opening_time,
+        closing_time=restaurant.closing_time,
+        closed_days=restaurant.closed_days,
+        timezone_name=restaurant.timezone,
+        now=datetime.now(timezone.utc),
+    )
+    return RestaurantProfileResponse(
+        id=restaurant.id,
+        name=restaurant.name,
+        slug=restaurant.slug,
+        vendor_type=restaurant.vendor_type,
+        description=restaurant.description,
+        address=restaurant.address,
+        phone=restaurant.phone,
+        logo_url=restaurant.logo_url,
+        status=restaurant.status,
+        is_closed=schedule.is_closed,
+        opening_time=schedule.opening_time,
+        closing_time=schedule.closing_time,
+        closed_days=schedule.closed_days,
+        timezone=schedule.timezone,
+        is_open_now=schedule.is_open_now,
+        next_open_at=schedule.next_open_at,
+        created_at=restaurant.created_at,
+        updated_at=restaurant.updated_at,
+    )
 
 
 @router.get("/mine", response_model=list[RestaurantMembershipResponse])
@@ -196,7 +270,7 @@ def read_restaurant_profile(
     response: Response,
     _membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
-) -> Restaurant:
+) -> RestaurantProfileResponse:
     set_no_store_headers(response)
     restaurant = db.get(Restaurant, restaurant_id)
     if restaurant is None:
@@ -204,7 +278,7 @@ def read_restaurant_profile(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Restaurant not found.",
         )
-    return restaurant
+    return _profile_response(restaurant)
 
 
 @router.patch(
@@ -216,7 +290,8 @@ def update_restaurant_profile(
     changes: RestaurantProfileUpdate,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
-) -> Restaurant:
+    settings: Settings = Depends(get_settings),
+) -> RestaurantProfileResponse:
     fields = changes.model_dump(exclude_unset=True)
     if not fields:
         raise HTTPException(
@@ -238,6 +313,12 @@ def update_restaurant_profile(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the restaurant owner can change its name.",
         )
+    for non_nullable_schedule_field in ("is_closed", "closed_days", "timezone"):
+        if non_nullable_schedule_field in fields and fields[non_nullable_schedule_field] is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"{non_nullable_schedule_field} cannot be null.",
+            )
 
     restaurant = db.get(Restaurant, restaurant_id)
     if restaurant is None:
@@ -245,8 +326,35 @@ def update_restaurant_profile(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Restaurant not found.",
         )
+
+    next_opening = (
+        parse_schedule_time(fields["opening_time"])
+        if "opening_time" in fields
+        else restaurant.opening_time
+    )
+    next_closing = (
+        parse_schedule_time(fields["closing_time"])
+        if "closing_time" in fields
+        else restaurant.closing_time
+    )
+    if (next_opening is None) != (next_closing is None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Both opening_time and closing_time must be set together, or both cleared.",
+        )
+    if next_opening is not None and next_opening == next_closing:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Opening time and closing time must be different.",
+        )
+
     for field, value in fields.items():
-        setattr(restaurant, field, value)
+        if field == "opening_time":
+            restaurant.opening_time = next_opening
+        elif field == "closing_time":
+            restaurant.closing_time = next_closing
+        else:
+            setattr(restaurant, field, value)
 
     try:
         db.commit()
@@ -260,4 +368,16 @@ def update_restaurant_profile(
     except SQLAlchemyError:
         db.rollback()
         raise
-    return restaurant
+    response_payload = _profile_response(restaurant)
+    if restaurant.status == RestaurantStatus.APPROVED.value and any(
+        key in fields
+        for key in ("is_closed", "opening_time", "closing_time", "closed_days", "timezone")
+    ):
+        broadcast_public_menu_event(
+            settings,
+            restaurant_slug=restaurant.slug,
+            event_name="menu.updated",
+            is_open_now=response_payload.is_open_now,
+            next_open_at=response_payload.next_open_at,
+        )
+    return response_payload

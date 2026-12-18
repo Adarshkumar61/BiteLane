@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, time
 from decimal import Decimal
 from enum import Enum
 from typing import Optional
@@ -20,6 +20,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Table,
+    Time,
     event,
     text,
     Uuid,
@@ -199,6 +200,19 @@ class Restaurant(TimestampMixin, Base):
             "vendor_type IN ('shop', 'restaurant', 'street_food')",
             name="ck_restaurants_vendor_type",
         ),
+        CheckConstraint(
+            "(opening_time IS NULL AND closing_time IS NULL) OR "
+            "(opening_time IS NOT NULL AND closing_time IS NOT NULL)",
+            name="ck_restaurants_schedule_times_paired",
+        ),
+        CheckConstraint(
+            "opening_time IS NULL OR opening_time <> closing_time",
+            name="ck_restaurants_schedule_times_distinct",
+        ),
+        CheckConstraint(
+            "length(trim(timezone)) > 0",
+            name="ck_restaurants_timezone_nonblank",
+        ),
         Index("ix_restaurants_status", "status"),
         Index("ix_restaurants_vendor_type", "vendor_type"),
     )
@@ -221,6 +235,26 @@ class Restaurant(TimestampMixin, Base):
         nullable=False,
         default=VendorType.RESTAURANT.value,
         server_default=VendorType.RESTAURANT.value,
+    )
+    opening_time: Mapped[Optional[time]] = mapped_column(Time, nullable=True)
+    closing_time: Mapped[Optional[time]] = mapped_column(Time, nullable=True)
+    is_closed: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="false",
+    )
+    closed_days: Mapped[list[str]] = mapped_column(
+        JSON().with_variant(JSONB(), "postgresql"),
+        nullable=False,
+        default=list,
+        server_default=text("'[]'"),
+    )
+    timezone: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="Asia/Kolkata",
+        server_default="Asia/Kolkata",
     )
 
     memberships: Mapped[list[RestaurantMember]] = relationship(

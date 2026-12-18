@@ -257,12 +257,14 @@ export function AccountPage() {
         </Button>
 
         {profile?.role === 'customer' ? (
-          <p className="mt-8 border-t border-line pt-4 text-xs text-ink-muted">
-            Own a campus shop, restaurant, or street food stall?{' '}
-            <Link className="font-medium text-ink underline hover:text-chili" to="/partner/apply">
-              Partner with us →
-            </Link>
-          </p>
+          <div className="mt-8 border-t border-line pt-4">
+            <p className="text-xs text-ink-muted">
+              Own a campus shop, restaurant, or street food stall?{' '}
+              <Link className="font-medium text-ink underline hover:text-chili" to="/partner/apply">
+                Register your Shop / Restaurant (Partner with us →)
+              </Link>
+            </p>
+          </div>
         ) : null}
       </Container>
     </AppShell>

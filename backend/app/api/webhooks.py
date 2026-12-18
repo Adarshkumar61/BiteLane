@@ -45,7 +45,9 @@ _SUPPORTED_EVENTS = {
     "payment.authorized",
     "payment.captured",
     "payment.failed",
+    "order.paid",
 }
+_CAPTURE_PAYMENT_EVENTS = {"payment.captured", "order.paid"}
 _SUPPORTED_REFUND_EVENTS = {
     "refund.created",
     "refund.processed",
@@ -294,6 +296,7 @@ def _process_payment_event(
     expected_status = {
         "payment.authorized": "authorized",
         "payment.captured": "captured",
+        "order.paid": "captured",
         "payment.failed": "failed",
     }[event.event_type]
     if details.payment_status != expected_status:
@@ -379,7 +382,7 @@ def _process_payment_event(
                 RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
                 "provider_currency_mismatch",
             )
-        if event.event_type == "payment.captured":
+        if event.event_type in _CAPTURE_PAYMENT_EVENTS:
             return RazorpayWebhookOutcome.PROCESSED, None
         return RazorpayWebhookOutcome.IGNORED, "payment_attempt_already_successful"
 
@@ -403,7 +406,7 @@ def _process_payment_event(
         and details.amount_paise == expected_amount
     )
     if not amount_matches:
-        if event.event_type == "payment.captured":
+        if event.event_type in _CAPTURE_PAYMENT_EVENTS:
             expired = _expire_order_for_capture(db, order, attempts, now)
             _mark_late_capture(order, payment, details)
             if expired:
@@ -417,7 +420,7 @@ def _process_payment_event(
             "provider_amount_mismatch",
         )
 
-    if event.event_type == "payment.captured" and details.currency != "INR":
+    if event.event_type in _CAPTURE_PAYMENT_EVENTS and details.currency != "INR":
         expired = _expire_order_for_capture(db, order, attempts, now)
         _mark_late_capture(order, payment, details)
         if expired:
@@ -431,7 +434,7 @@ def _process_payment_event(
         payment.provider_payment_id is not None
         and payment.provider_payment_id != details.payment_id
     ):
-        if event.event_type == "payment.captured":
+        if event.event_type in _CAPTURE_PAYMENT_EVENTS:
             order.payment_status = (
                 order.payment_status
                 if order.payment_status == PaymentStatus.SUCCESS.value

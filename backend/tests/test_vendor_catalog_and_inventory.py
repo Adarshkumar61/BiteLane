@@ -172,7 +172,10 @@ def test_shop_approval_seeds_expected_categories_items_and_is_idempotent(vendor_
 
         by_name = {item.name: item for item in items}
         assert by_name["Hot Prepared Masala Maggi"].price == Decimal("40.00")
-        assert by_name["Hot Prepared Masala Maggi"].image_url.startswith("https://")
+        assert (
+            by_name["Hot Prepared Masala Maggi"].image_url
+            == "/images/defaults/maggi-noodles.svg"
+        )
         assert by_name["Masala Chai"].price == Decimal("10.00")
         assert by_name["Hot Coffee"].price == Decimal("20.00")
         assert by_name["Veg Patties"].price == Decimal("20.00")
