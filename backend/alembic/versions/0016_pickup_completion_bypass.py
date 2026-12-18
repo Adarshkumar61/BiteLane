@@ -115,7 +115,7 @@ def upgrade() -> None:
 
                 EXECUTE
                     'CREATE OR REPLACE FUNCTION ' || v_fn || '() RETURNS trigger '
-                    'LANGUAGE plpgsql SECURITY INVOKER AS $fn$ '
+                    'LANGUAGE plpgsql SECURITY INVOKER SET search_path TO '''' AS $fn$ '
                     'BEGIN '
                     '  RAISE EXCEPTION ''pickup_bypass_audit_logs records are immutable'' USING ERRCODE = ''42501''; '
                     'END; $fn$';
@@ -133,6 +133,13 @@ def upgrade() -> None:
                     'CREATE TRIGGER trg_pickup_bypass_audit_logs_immutable '
                     'BEFORE UPDATE OR DELETE ON ' || v_table || ' '
                     'FOR EACH ROW EXECUTE FUNCTION ' || v_fn || '()';
+
+                EXECUTE
+                    'DROP TRIGGER IF EXISTS trg_pickup_bypass_audit_logs_immutable_truncate ON ' || v_table;
+                EXECUTE
+                    'CREATE TRIGGER trg_pickup_bypass_audit_logs_immutable_truncate '
+                    'BEFORE TRUNCATE ON ' || v_table || ' '
+                    'FOR EACH STATEMENT EXECUTE FUNCTION ' || v_fn || '()';
             END
             $block$;
             """
@@ -161,6 +168,7 @@ def downgrade() -> None:
                 v_fn text := quote_ident(v_schema) || '.prevent_pickup_bypass_audit_log_mutation';
             BEGIN
                 EXECUTE 'DROP TRIGGER IF EXISTS trg_pickup_bypass_audit_logs_immutable ON ' || v_table;
+                EXECUTE 'DROP TRIGGER IF EXISTS trg_pickup_bypass_audit_logs_immutable_truncate ON ' || v_table;
                 EXECUTE 'DROP FUNCTION IF EXISTS ' || v_fn || '()';
                 EXECUTE 'ALTER TABLE ' || v_table || ' DISABLE ROW LEVEL SECURITY';
             END
