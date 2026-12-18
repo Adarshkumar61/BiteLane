@@ -735,17 +735,17 @@ def complete_restaurant_order_without_otp(
     settings: Settings = Depends(get_settings),
 ) -> RestaurantOrderResponse:
     _set_no_store_headers(response)
+    if membership.role not in _BYPASS_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Restaurant owner, manager, or staff access required.",
+        )
     pickup_bypass_rate_limiter.check(
         f"pickup-bypass:{membership.user_id}:{restaurant_id}:{client_ip_from_request(request)}",
         max_requests=settings.pickup_bypass_rate_limit_max,
         window_seconds=settings.pickup_bypass_rate_limit_window_seconds,
         detail="Too many pickup bypass requests. Please wait before trying again.",
     )
-    if membership.role not in _BYPASS_ALLOWED_ROLES:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Restaurant owner, manager, or staff access required.",
-        )
 
     reason = payload.reason.strip()
     if not reason:
