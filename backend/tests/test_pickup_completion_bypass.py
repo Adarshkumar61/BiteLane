@@ -325,6 +325,31 @@ def test_authorized_roles_can_complete_without_otp_and_record_immutable_audit(
         },
     ],
 )
+
+def test_pickup_bypass_rate_limit_blocks_repeated_attempts(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    order, member_id, _ = _seed_ready_order(db_session)
+    url = (
+        f"/restaurants/{order.restaurant_id}/orders/"
+        f"{order.id}/complete-without-otp"
+    )
+    headers = bearer(token_factory(member_id))
+    payload = {"reason": "Customer cannot access pickup OTP"}
+
+    # The configured default permits five attempts in the rolling 60-second window.
+    responses = [
+        client.post(url, headers=headers, json=payload)
+        for _ in range(6)
+    ]
+    assert responses[0].status_code == 200
+    assert all(response.status_code == 409 for response in responses[1:5])
+    assert responses[5].status_code == 429
+    assert responses[5].headers.get("Retry-After") is not None
+
+
 def test_bypass_rejects_missing_blank_or_forged_fields(
     client: TestClient,
     db_session: Session,
