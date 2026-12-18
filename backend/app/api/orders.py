@@ -41,6 +41,7 @@ from app.services.pickup_verification import (
     PickupCodeCryptoError,
     as_utc,
     decrypt_pickup_code,
+    order_requires_pickup_otp,
 )
 from app.services.rate_limit import (
     client_ip_from_request,
@@ -140,6 +141,7 @@ class OrderResponse(BaseModel):
     pickup_code_redeemed_at: Optional[datetime] = None
     pickup_code_disabled: bool = False
     pickup_code_reissued_at: Optional[datetime] = None
+    pickup_otp_required: bool = True
 
 
 class CustomerPickupCodeResponse(BaseModel):
@@ -151,6 +153,7 @@ class CustomerPickupCodeResponse(BaseModel):
     redeemed_at: Optional[datetime]
     disabled: bool = False
     reissued_at: Optional[datetime] = None
+    pickup_otp_required: bool = True
 
 
 def _payload_hash(order_request: OrderCreate) -> str:
@@ -346,6 +349,7 @@ def _order_response(order: Order, settings: Settings) -> OrderResponse:
         pickup_code_redeemed_at=pickup_code_redeemed_at,
         pickup_code_disabled=pickup_code_disabled,
         pickup_code_reissued_at=pickup_code_reissued_at,
+        pickup_otp_required=order_requires_pickup_otp(order.total_amount),
     )
 
 
@@ -618,4 +622,5 @@ def get_my_order_pickup_code(
         redeemed_at=redeemed_at,
         disabled=disabled,
         reissued_at=reissued_at,
+        pickup_otp_required=order_requires_pickup_otp(order.total_amount),
     )

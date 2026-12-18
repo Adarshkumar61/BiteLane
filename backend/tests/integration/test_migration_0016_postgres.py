@@ -195,47 +195,63 @@ def test_migration_chain_fresh_0001_to_0016_postgres_and_audit_immutability(
                         },
                     )
 
-            conn.execute(
-                text(
-                    f'INSERT INTO "{pub_schema}".pickup_bypass_audit_logs '
-                    "(id, order_id, restaurant_id, actor_id, actor_role, action_type, reason) "
-                    "VALUES (:id, :ord, :rest, :actor, 'staff', 'OTP_BYPASS', 'Customer phone battery dead')"
-                ),
-                {
-                    "id": audit_id,
-                    "ord": order_id,
-                    "rest": restaurant_id,
-                    "actor": actor_id,
-                },
-            )
+            # Verify audit immutability, blank reason rejection, and fail-closed downgrade
+            # when pickup_bypass_audit_logs contains records (rolled back via savepoint
+            # so clean downgrade can still run afterwards without deleting audit history).
+            class _RollbackAuditProbe(Exception):
+                pass
 
-            # Direct UPDATE and DELETE must fail due to PostgreSQL BEFORE trigger.
-            with pytest.raises(DBAPIError, match="immutable"):
+            try:
                 with conn.begin_nested():
                     conn.execute(
                         text(
-                            f'UPDATE "{pub_schema}".pickup_bypass_audit_logs '
-                            "SET reason = 'Tampered' WHERE id = :id"
+                            f'INSERT INTO "{pub_schema}".pickup_bypass_audit_logs '
+                            "(id, order_id, restaurant_id, actor_id, actor_role, action_type, reason) "
+                            "VALUES (:id, :ord, :rest, :actor, 'staff', 'OTP_BYPASS', 'Customer phone battery dead')"
                         ),
-                        {"id": audit_id},
+                        {
+                            "id": audit_id,
+                            "ord": order_id,
+                            "rest": restaurant_id,
+                            "actor": actor_id,
+                        },
                     )
 
-            with pytest.raises(DBAPIError, match="immutable"):
-                with conn.begin_nested():
-                    conn.execute(
-                        text(
-                            f'DELETE FROM "{pub_schema}".pickup_bypass_audit_logs '
-                            "WHERE id = :id"
-                        ),
-                        {"id": audit_id},
-                    )
+                    # Direct UPDATE and DELETE must fail due to PostgreSQL BEFORE trigger.
+                    with pytest.raises(DBAPIError, match="immutable"):
+                        with conn.begin_nested():
+                            conn.execute(
+                                text(
+                                    f'UPDATE "{pub_schema}".pickup_bypass_audit_logs '
+                                    "SET reason = 'Tampered' WHERE id = :id"
+                                ),
+                                {"id": audit_id},
+                            )
 
-            # TRUNCATE must also be blocked by the statement-level immutable trigger.
-            with pytest.raises(DBAPIError, match="immutable"):
-                with conn.begin_nested():
-                    conn.execute(
-                        text(f'TRUNCATE TABLE "{pub_schema}".pickup_bypass_audit_logs')
-                    )
+                    with pytest.raises(DBAPIError, match="immutable"):
+                        with conn.begin_nested():
+                            conn.execute(
+                                text(
+                                    f'DELETE FROM "{pub_schema}".pickup_bypass_audit_logs '
+                                    "WHERE id = :id"
+                                ),
+                                {"id": audit_id},
+                            )
+
+                    # TRUNCATE must also be blocked by the statement-level immutable trigger.
+                    with pytest.raises(DBAPIError, match="immutable"):
+                        with conn.begin_nested():
+                            conn.execute(
+                                text(f'TRUNCATE TABLE "{pub_schema}".pickup_bypass_audit_logs')
+                            )
+
+                    ops = _Schema0016Operations(conn, pub_schema)
+                    monkeypatch.setattr(_MIGRATION_0016, "op", ops)
+                    with pytest.raises(RuntimeError, match="pickup_bypass_audit_logs"):
+                        _MIGRATION_0016.downgrade()
+                    raise _RollbackAuditProbe()
+            except _RollbackAuditProbe:
+                pass
 
             trigger_config = conn.execute(
                 text(

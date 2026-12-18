@@ -330,12 +330,18 @@ def _seed_order(
         )
 
 
-def _seed_refund_order(database: PostgreSQLDatabase) -> SeededRefundOrder:
+def _seed_refund_order(
+    database: PostgreSQLDatabase,
+    *,
+    total_amount: Decimal = Decimal("10.00"),
+) -> SeededRefundOrder:
     suffix = uuid4().hex
     customer_id = uuid4()
     admin_id = uuid4()
     member_id = uuid4()
     provider_payment_id = f"pay_{suffix}"
+    commission_amount = (total_amount * Decimal("0.05")).quantize(Decimal("0.01"))
+    restaurant_amount = total_amount - commission_amount
     with database.session_factory() as session:
         session.execute(
             Base.metadata.tables["auth.users"].insert(),
@@ -363,10 +369,10 @@ def _seed_refund_order(database: PostgreSQLDatabase) -> SeededRefundOrder:
             customer_id=customer_id,
             restaurant_id=restaurant.id,
             order_number=f"BLPG-REFUND-{suffix}",
-            subtotal=Decimal("10.00"),
-            commission_amount=Decimal("0.50"),
-            restaurant_amount=Decimal("9.50"),
-            total_amount=Decimal("10.00"),
+            subtotal=total_amount,
+            commission_amount=commission_amount,
+            restaurant_amount=restaurant_amount,
+            total_amount=total_amount,
             order_status=OrderStatus.PENDING_ACCEPTANCE.value,
             payment_status=PaymentStatus.SUCCESS.value,
         )
@@ -378,10 +384,10 @@ def _seed_refund_order(database: PostgreSQLDatabase) -> SeededRefundOrder:
             provider_order_id=f"order_{suffix}",
             provider_payment_id=provider_payment_id,
             provider_receipt=f"bl-{suffix}",
-            amount=Decimal("10.00"),
+            amount=total_amount,
             currency="INR",
             status=PaymentStatus.SUCCESS.value,
-            provider_amount=Decimal("10.00"),
+            provider_amount=total_amount,
             provider_currency="INR",
             idempotency_key=f"pg-refund-{suffix}",
         )
@@ -1213,7 +1219,7 @@ def test_distinct_concurrent_capture_events_post_commission_once(
 def test_concurrent_pickup_verifications_complete_order_once(
     postgres_database: PostgreSQLDatabase,
 ) -> None:
-    seeded = _seed_refund_order(postgres_database)
+    seeded = _seed_refund_order(postgres_database, total_amount=Decimal("60.00"))
     settings = Settings(
         _env_file=None,
         razorpay_key_id=_TEST_KEY_ID,
@@ -1420,7 +1426,7 @@ def test_concurrent_failed_pickup_attempts_cannot_exceed_limit(
 ) -> None:
     pickup_verify_rate_limiter.reset()
     pickup_reissue_rate_limiter.reset()
-    seeded = _seed_refund_order(postgres_database)
+    seeded = _seed_refund_order(postgres_database, total_amount=Decimal("60.00"))
     settings = Settings(
         _env_file=None,
         razorpay_key_id=_TEST_KEY_ID,
@@ -1863,7 +1869,7 @@ def test_concurrent_pickup_otp_and_bypass_complete_order_once(
     postgres_database: PostgreSQLDatabase,
 ) -> None:
     pickup_verify_rate_limiter.reset()
-    seeded = _seed_refund_order(postgres_database)
+    seeded = _seed_refund_order(postgres_database, total_amount=Decimal("60.00"))
     settings = Settings(
         _env_file=None,
         razorpay_key_id=_TEST_KEY_ID,
@@ -1938,6 +1944,56 @@ def test_concurrent_pickup_otp_and_bypass_complete_order_once(
         assert order.order_status == OrderStatus.COMPLETED.value
         assert len(history) == 1
         assert len(outbox_rows) == 1
+
+
+def test_concurrent_low_value_complete_pickup_completes_order_once(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_refund_order(postgres_database, total_amount=Decimal("49.00"))
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        assert order is not None
+        order.order_status = OrderStatus.READY_FOR_PICKUP.value
+        session.commit()
+
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        lambda _request: httpx.Response(502),
+    )
+
+    def complete(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/complete-pickup",
+        )
+
+    responses = _run_concurrently(app, [complete, complete])
+    assert sorted(response.status_code for response in responses) == [200, 409]
+
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        audits = session.scalars(
+            select(PickupBypassAuditLog).where(
+                PickupBypassAuditLog.order_id == seeded.order_id
+            )
+        ).all()
+        history = session.scalars(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == seeded.order_id
+            )
+        ).all()
+        outbox_rows = session.scalars(
+            select(NotificationOutbox).where(
+                NotificationOutbox.order_id == seeded.order_id,
+                NotificationOutbox.event_type == NotificationEventType.ORDER_COMPLETED.value,
+            )
+        ).all()
+        assert order is not None
+        assert order.order_status == OrderStatus.COMPLETED.value
+        assert len(audits) == 0
+        assert len(history) == 1
+        assert len(outbox_rows) == 1
         if len(audits) == 1:
             assert audits[0].action_type == "OTP_BYPASS"
             assert verification.redeemed_at is None
@@ -1949,7 +2005,7 @@ def test_concurrent_pickup_otp_and_bypass_complete_order_once(
 def test_concurrent_pickup_bypass_requests_complete_order_once(
     postgres_database: PostgreSQLDatabase,
 ) -> None:
-    seeded = _seed_refund_order(postgres_database)
+    seeded = _seed_refund_order(postgres_database, total_amount=Decimal("60.00"))
     with postgres_database.session_factory() as session:
         order = session.get(Order, seeded.order_id)
         assert order is not None
@@ -1994,5 +2050,55 @@ def test_concurrent_pickup_bypass_requests_complete_order_once(
         assert order.order_status == OrderStatus.COMPLETED.value
         assert len(audits) == 1
         assert audits[0].actor_id == seeded.member_id
+        assert len(history) == 1
+        assert len(outbox_rows) == 1
+
+
+def test_concurrent_low_value_complete_pickup_completes_order_once(
+    postgres_database: PostgreSQLDatabase,
+) -> None:
+    seeded = _seed_refund_order(postgres_database, total_amount=Decimal("49.00"))
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        assert order is not None
+        order.order_status = OrderStatus.READY_FOR_PICKUP.value
+        session.commit()
+
+    app = _create_refund_app(
+        postgres_database,
+        seeded,
+        lambda _request: httpx.Response(502),
+    )
+
+    def complete(client: TestClient) -> httpx.Response:
+        return client.post(
+            f"/restaurants/{seeded.restaurant_id}/orders/"
+            f"{seeded.order_id}/complete-pickup",
+        )
+
+    responses = _run_concurrently(app, [complete, complete])
+    assert sorted(response.status_code for response in responses) == [200, 409]
+
+    with postgres_database.session_factory() as session:
+        order = session.get(Order, seeded.order_id)
+        audits = session.scalars(
+            select(PickupBypassAuditLog).where(
+                PickupBypassAuditLog.order_id == seeded.order_id
+            )
+        ).all()
+        history = session.scalars(
+            select(OrderStatusHistory).where(
+                OrderStatusHistory.order_id == seeded.order_id
+            )
+        ).all()
+        outbox_rows = session.scalars(
+            select(NotificationOutbox).where(
+                NotificationOutbox.order_id == seeded.order_id,
+                NotificationOutbox.event_type == NotificationEventType.ORDER_COMPLETED.value,
+            )
+        ).all()
+        assert order is not None
+        assert order.order_status == OrderStatus.COMPLETED.value
+        assert len(audits) == 0
         assert len(history) == 1
         assert len(outbox_rows) == 1

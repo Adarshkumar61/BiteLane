@@ -43,6 +43,7 @@ from app.services.pickup_verification import (
     PickupCodeCryptoError,
     as_utc,
     create_pickup_verification,
+    order_requires_pickup_otp,
     reissue_pickup_verification,
     verify_pickup_code_hash,
 )
@@ -98,7 +99,12 @@ class RestaurantOrderResponse(BaseModel):
     pickup_reissued_at: Optional[datetime] = None
     pickup_reissue_count: int = 0
     pickup_bypassed_at: Optional[datetime] = None
+    pickup_otp_required: bool = True
     items: list[RestaurantOrderItemResponse]
+
+
+class RestaurantOrderDirectCompleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
 class RestaurantOrderPickupBypassRequest(BaseModel):
@@ -201,6 +207,7 @@ def _order_response(
             if order.pickup_bypass_audit_log is not None
             else None
         ),
+        pickup_otp_required=order_requires_pickup_otp(order.total_amount),
         items=[
             RestaurantOrderItemResponse(
                 item_name=item.item_name,
@@ -384,33 +391,34 @@ def _transition_order(
                 )
 
         if new_status == OrderStatus.READY_FOR_PICKUP:
-            if settings is None:
-                raise RuntimeError("Settings are required to generate a pickup code.")
-            existing_verification = db.scalar(
-                select(PickupVerification)
-                .execution_options(populate_existing=True)
-                .where(PickupVerification.order_id == order.id)
-                .with_for_update()
-            )
-            if existing_verification is not None:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Pickup verification has already been generated for this order.",
+            if order_requires_pickup_otp(order.total_amount):
+                if settings is None:
+                    raise RuntimeError("Settings are required to generate a pickup code.")
+                existing_verification = db.scalar(
+                    select(PickupVerification)
+                    .execution_options(populate_existing=True)
+                    .where(PickupVerification.order_id == order.id)
+                    .with_for_update()
                 )
-            try:
-                create_pickup_verification(
-                    db,
-                    order_id=order.id,
-                    settings=settings,
-                    actor_id=membership.user_id,
-                    now=datetime.now(timezone.utc),
-                )
-            except PickupCodeCryptoError as error:
-                db.rollback()
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Pickup verification is temporarily unavailable.",
-                ) from error
+                if existing_verification is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Pickup verification has already been generated for this order.",
+                    )
+                try:
+                    create_pickup_verification(
+                        db,
+                        order_id=order.id,
+                        settings=settings,
+                        actor_id=membership.user_id,
+                        now=datetime.now(timezone.utc),
+                    )
+                except PickupCodeCryptoError as error:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Pickup verification is temporarily unavailable.",
+                    ) from error
 
         previous_status = order.order_status
         order.order_status = new_status.value
@@ -603,6 +611,11 @@ def verify_restaurant_order_pickup(
     def _attempt() -> Order:
         order = _locked_order_for_restaurant(db, restaurant_id, order_id)
         _assert_completion_eligible(db, order, action_label="pickup verification")
+        if not order_requires_pickup_otp(order.total_amount):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup OTP is not required for orders of ₹49 or below; use standard pickup completion.",
+            )
 
         verification = db.scalar(
             select(PickupVerification)
@@ -721,6 +734,66 @@ def verify_restaurant_order_pickup(
 
 
 @router.post(
+    "/{order_id}/complete-pickup",
+    response_model=RestaurantOrderResponse,
+)
+def complete_low_value_restaurant_order_pickup(
+    restaurant_id: UUID,
+    order_id: UUID,
+    response: Response,
+    _payload: Optional[RestaurantOrderDirectCompleteRequest] = None,
+    membership: RestaurantMember = Depends(get_approved_restaurant_member),
+    db: Session = Depends(get_db),
+) -> RestaurantOrderResponse:
+    """Complete eligible pickup orders of ₹49 or below without asking for or accepting an OTP."""
+    _set_no_store_headers(response)
+    if membership.role not in _BYPASS_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Restaurant owner, manager, or staff access required.",
+        )
+
+    def _attempt() -> Order:
+        order = _locked_order_for_restaurant(db, restaurant_id, order_id)
+        _assert_completion_eligible(db, order, action_label="pickup completion")
+        if order_requires_pickup_otp(order.total_amount):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup OTP verification or audited bypass is required for orders above ₹49.",
+            )
+
+        now = datetime.now(timezone.utc)
+        order.order_status = OrderStatus.COMPLETED.value
+        db.add(
+            OrderStatusHistory(
+                order_id=order.id,
+                old_status=OrderStatus.READY_FOR_PICKUP.value,
+                new_status=OrderStatus.COMPLETED.value,
+                changed_by=membership.user_id,
+            )
+        )
+        enqueue_order_completed_event(db, order, now=now)
+        db.commit()
+        return order
+
+    try:
+        committed_order = run_with_concurrency_retry(db, _attempt)
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The order pickup could not be completed.",
+        ) from None
+
+    order = _reload_restaurant_order(
+        db,
+        order_id=committed_order.id,
+        restaurant_id=restaurant_id,
+    )
+    return _order_response(order)
+
+
+@router.post(
     "/{order_id}/complete-without-otp",
     response_model=RestaurantOrderResponse,
 )
@@ -757,6 +830,11 @@ def complete_restaurant_order_without_otp(
     def _attempt() -> Order:
         order = _locked_order_for_restaurant(db, restaurant_id, order_id)
         _assert_completion_eligible(db, order, action_label="pickup completion")
+        if not order_requires_pickup_otp(order.total_amount):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Orders of ₹49 or below do not require OTP bypass; use standard pickup completion.",
+            )
 
         now = datetime.now(timezone.utc)
         order.order_status = OrderStatus.COMPLETED.value
@@ -844,6 +922,11 @@ def reissue_restaurant_order_pickup_code(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Pickup codes can only be reissued while an order is ready for pickup.",
+            )
+        if not order_requires_pickup_otp(order.total_amount):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup OTP is not used for orders of ₹49 or below.",
             )
 
         verification = db.scalar(

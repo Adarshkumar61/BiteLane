@@ -795,6 +795,16 @@ export function verifyRestaurantOrderPickup(
   )
 }
 
+export function completeRestaurantOrderPickup(
+  restaurantId: string,
+  orderId: string,
+): Promise<RestaurantOrder> {
+  return authenticatedRequest<RestaurantOrder>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/orders/${encodeURIComponent(orderId)}/complete-pickup`,
+    { method: 'POST' },
+  )
+}
+
 export function completeRestaurantOrderWithoutOtp(
   restaurantId: string,
   orderId: string,

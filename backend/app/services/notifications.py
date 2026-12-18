@@ -37,6 +37,7 @@ from app.models import (
 )
 from app.services.db_concurrency import run_with_concurrency_retry
 from app.services.order_deadlines import as_utc
+from app.services.pickup_verification import order_requires_pickup_otp
 from app.services.push_security import (
     PushCryptoError,
     PushEndpointValidationError,
@@ -257,6 +258,7 @@ def _build_order_ready_payload(order: Order, event_id: UUID) -> dict[str, Any]:
         "order_number": order.order_number,
         "restaurant_id": str(order.restaurant_id),
         "order_status": OrderStatus.READY_FOR_PICKUP.value,
+        "pickup_otp_required": order_requires_pickup_otp(order.total_amount),
     }
 
 
@@ -299,13 +301,19 @@ def _build_push_notification_body(job: ClaimedNotificationJob) -> tuple[str, int
         }
         return json.dumps(body, separators=(",", ":")), 3600
 
+    otp_required = job.payload.get("pickup_otp_required")
+    ready_body_text = (
+        "Open BiteLane to view your four-digit pickup code."
+        if otp_required is not False
+        else "Your order is ready for pickup at the restaurant."
+    )
     body = {
         "event_id": str(job.outbox_id),
         "event_type": job.event_type,
         "order_id": str(job.order_id),
         "order_number": order_number,
         "title": f"Order {order_number} ready for pickup",
-        "body": "Open BiteLane to view your four-digit pickup code.",
+        "body": ready_body_text,
         "url": f"/orders/{job.order_id}",
         "tag": f"order-ready-{job.order_id}",
     }

@@ -8,6 +8,7 @@ import { AuthContext, type AuthContextValue } from '@/auth/AuthContext'
 import { RestaurantOrdersPage } from '@/pages/RestaurantOrdersPage'
 import {
   acceptRestaurantOrder,
+  completeRestaurantOrderPickup,
   completeRestaurantOrderWithoutOtp,
   fetchMyRestaurants,
   fetchPushStatus,
@@ -30,6 +31,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     acceptRestaurantOrder: vi.fn(),
+    completeRestaurantOrderPickup: vi.fn(),
     completeRestaurantOrderWithoutOtp: vi.fn(),
     fetchMyRestaurants: vi.fn(),
     fetchPushStatus: vi.fn(),
@@ -545,5 +547,71 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
 
     await user.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['₹0', '0.00'],
+    ['₹49', '49.00'],
+  ])(
+    'shows direct Complete pickup without OTP or bypass controls for %s orders',
+    async (_label, amount) => {
+      const user = userEvent.setup()
+      vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('staff')])
+      vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+        makeRestaurantOrder({
+          total_amount: amount,
+          pickup_otp_required: false,
+          order_status: 'ready_for_pickup',
+          pickup_expires_at: null,
+        }),
+      ])
+      vi.mocked(completeRestaurantOrderPickup).mockResolvedValueOnce(
+        makeRestaurantOrder({
+          total_amount: amount,
+          pickup_otp_required: false,
+          order_status: 'completed',
+          pickup_redeemed_at: null,
+          pickup_bypassed_at: null,
+        }),
+      )
+
+      renderRestaurantOrdersPage()
+
+      const completeBtn = await screen.findByRole('button', { name: 'Complete pickup' })
+      expect(completeBtn).toBeInTheDocument()
+      expect(
+        screen.getByText(/Orders of ₹49 or below do not require a pickup OTP\./),
+      ).toBeInTheDocument()
+      expect(screen.queryByText('Verify Pickup OTP')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Complete Without OTP' })).not.toBeInTheDocument()
+
+      await user.click(completeBtn)
+
+      await waitFor(() => {
+        expect(completeRestaurantOrderPickup).toHaveBeenCalledWith('rest-1', 'order-1')
+      })
+      expect(await screen.findByText('Completed')).toBeInTheDocument()
+      expect(
+        screen.getByText(/completed without OTP \(₹49 or below\)/i),
+      ).toBeInTheDocument()
+    },
+  )
+
+  it('requires OTP or audited bypass for ₹50 orders', async () => {
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('staff')])
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+      makeRestaurantOrder({
+        total_amount: '50.00',
+        pickup_otp_required: true,
+        order_status: 'ready_for_pickup',
+        pickup_expires_at: '2099-12-06T10:00:00.000Z',
+      }),
+    ])
+
+    renderRestaurantOrdersPage()
+
+    expect(await screen.findByText('Verify Pickup OTP')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Complete Without OTP' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Complete pickup' })).not.toBeInTheDocument()
   })
 })

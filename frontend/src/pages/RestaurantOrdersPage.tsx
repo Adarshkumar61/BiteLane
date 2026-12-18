@@ -11,6 +11,7 @@ import { useOrderRealtime } from '@/hooks/useOrderRealtime'
 import { useRepeatingOrderAlert } from '@/hooks/useRepeatingOrderAlert'
 import {
   acceptRestaurantOrder,
+  completeRestaurantOrderPickup,
   completeRestaurantOrderWithoutOtp,
   fetchMyRestaurants,
   fetchRestaurant,
@@ -31,6 +32,7 @@ type OrderAction =
   | { kind: 'reissue'; orderId: string }
   | { kind: 'reject'; orderId: string; reason: string }
   | { kind: 'verify-pickup'; orderId: string; pickupCode: string }
+  | { kind: 'complete-pickup'; orderId: string }
   | { kind: 'complete-without-otp'; orderId: string; reason: string }
 
 function formatStatusLabel(status: OrderStatus): string {
@@ -163,6 +165,8 @@ export function RestaurantOrdersPage() {
             action.orderId,
             action.pickupCode,
           )
+        case 'complete-pickup':
+          return completeRestaurantOrderPickup(restaurantId, action.orderId)
         case 'complete-without-otp':
           return completeRestaurantOrderWithoutOtp(
             restaurantId,
@@ -216,6 +220,13 @@ export function RestaurantOrdersPage() {
         setActionMessage(
           `Order ${updatedOrder.order_number} pickup verified and marked completed.`,
         )
+      } else if (action.kind === 'complete-pickup') {
+        setPickupCodeInput('')
+        setBypassingOrderId(null)
+        setBypassReason('')
+        setActionMessage(
+          `Order ${updatedOrder.order_number} completed without OTP (₹49 or below).`,
+        )
       } else if (action.kind === 'complete-without-otp') {
         setPickupCodeInput('')
         setBypassingOrderId(null)
@@ -235,8 +246,13 @@ export function RestaurantOrdersPage() {
           `A replacement pickup code was issued for order ${updatedOrder.order_number}. Ask the customer for their new four-digit code.`,
         )
       } else if (action.kind === 'ready') {
+        const otpRequiredForReady =
+          updatedOrder.pickup_otp_required ??
+          Number(updatedOrder.total_amount) > 49
         setActionMessage(
-          `Order ${updatedOrder.order_number} is ready for pickup. Ask the customer for their four-digit pickup code.`,
+          otpRequiredForReady
+            ? `Order ${updatedOrder.order_number} is ready for pickup. Ask the customer for their four-digit pickup code.`
+            : `Order ${updatedOrder.order_number} is ready for pickup. No pickup OTP is required for orders of ₹49 or below.`,
         )
       } else {
         setActionMessage(
@@ -252,6 +268,7 @@ export function RestaurantOrdersPage() {
       }
       if (
         action.kind === 'verify-pickup' ||
+        action.kind === 'complete-pickup' ||
         action.kind === 'complete-without-otp' ||
         action.kind === 'reissue'
       ) {
@@ -312,6 +329,9 @@ export function RestaurantOrdersPage() {
     ? new Date(activeOrder.pickup_expires_at).getTime()
     : null
   const isPickupExpired = Boolean(activeExpiresAt && activeExpiresAt <= nowMs)
+  const requiresPickupOtp = activeOrder
+    ? (activeOrder.pickup_otp_required ?? Number(activeOrder.total_amount) > 49)
+    : false
 
   return (
     <AppShell>
@@ -745,6 +765,33 @@ export function RestaurantOrdersPage() {
                         >
                           {mutation.isPending ? 'Updating…' : 'Mark ready for pickup'}
                         </Button>
+                      ) : activeOrder.order_status === 'ready_for_pickup' &&
+                        !requiresPickupOtp ? (
+                        <div className="space-y-4 rounded-xl border border-sage/40 bg-sage/10 p-4">
+                          <div>
+                            <h3 className="font-semibold text-ink">
+                              Complete pickup
+                            </h3>
+                            <p className="mt-1 text-sm text-ink-muted">
+                              Orders of ₹49 or below do not require a pickup OTP. Hand over the order and mark pickup completed.
+                            </p>
+                          </div>
+                          <Button
+                            type="button"
+                            disabled={mutation.isPending}
+                            onClick={() =>
+                              runAction({
+                                kind: 'complete-pickup',
+                                orderId: activeOrder.id,
+                              })
+                            }
+                          >
+                            {mutation.isPending &&
+                            mutation.variables?.kind === 'complete-pickup'
+                              ? 'Completing…'
+                              : 'Complete pickup'}
+                          </Button>
+                        </div>
                       ) : activeOrder.order_status === 'ready_for_pickup' ? (
                         <div className="space-y-4">
                           <form
@@ -994,7 +1041,9 @@ export function RestaurantOrdersPage() {
                               ? `Pickup verified on ${formatTimestamp(activeOrder.pickup_redeemed_at)}.`
                               : activeOrder.pickup_bypassed_at
                                 ? `Completed without OTP (audit logged) on ${formatTimestamp(activeOrder.pickup_bypassed_at)}.`
-                                : 'Order completed without OTP.'}
+                                : !requiresPickupOtp
+                                  ? 'Pickup completed (no OTP required for ₹49 or below).'
+                                  : 'Order completed without OTP.'}
                           </p>
                         </div>
                       ) : null}

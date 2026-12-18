@@ -2690,6 +2690,7 @@ def create_webhook_order_and_payment(
     *,
     payment_status: str = PaymentStatus.PENDING.value,
     provider_payment_id: str | None = None,
+    total_amount: Decimal = Decimal("10.00"),
 ) -> tuple[Order, Payment]:
     user_id = uuid4()
     add_profile(db_session, user_id)
@@ -2697,14 +2698,16 @@ def create_webhook_order_and_payment(
         db_session,
         slug=f"webhook-cafe-{uuid4().hex}",
     )
+    commission_amount = (total_amount * Decimal("0.05")).quantize(Decimal("0.01"))
+    restaurant_amount = total_amount - commission_amount
     order = Order(
         customer_id=user_id,
         restaurant_id=restaurant.id,
         order_number=f"BL-WEBHOOK-{uuid4().hex}",
-        subtotal=Decimal("10.00"),
-        commission_amount=Decimal("0.50"),
-        restaurant_amount=Decimal("9.50"),
-        total_amount=Decimal("10.00"),
+        subtotal=total_amount,
+        commission_amount=commission_amount,
+        restaurant_amount=restaurant_amount,
+        total_amount=total_amount,
         order_status=OrderStatus.PENDING_ACCEPTANCE.value,
         payment_status=PaymentStatus.PENDING.value,
     )
@@ -2715,7 +2718,7 @@ def create_webhook_order_and_payment(
         provider_order_id=f"order_test_webhook_{uuid4().hex}",
         provider_payment_id=provider_payment_id,
         provider_receipt=f"bl-{uuid4().hex}",
-        amount=Decimal("10.00"),
+        amount=total_amount,
         currency="INR",
         status=payment_status,
         idempotency_key=f"webhook-attempt-{uuid4().hex}",
@@ -2735,7 +2738,7 @@ def mark_webhook_payment_success(
 ) -> None:
     payment.status = PaymentStatus.SUCCESS.value
     payment.provider_payment_id = provider_payment_id
-    payment.provider_amount = Decimal("10.00")
+    payment.provider_amount = order.total_amount
     payment.provider_currency = "INR"
     order.payment_status = PaymentStatus.SUCCESS.value
     db_session.add(
@@ -4991,9 +4994,13 @@ def create_refund_eligible_order(
     db_session: Session,
     *,
     order_status: str = OrderStatus.PENDING_ACCEPTANCE.value,
+    total_amount: Decimal = Decimal("10.00"),
 ) -> tuple[Order, Payment, UUID]:
     provider_payment_id = f"pay_refund_{uuid4().hex}"
-    order, payment = create_webhook_order_and_payment(db_session)
+    order, payment = create_webhook_order_and_payment(
+        db_session,
+        total_amount=total_amount,
+    )
     mark_webhook_payment_success(
         db_session,
         order,
@@ -5802,6 +5809,7 @@ def test_restaurant_members_can_view_paid_order_safely(
         "pickup_reissued_at",
         "pickup_reissue_count",
         "pickup_bypassed_at",
+        "pickup_otp_required",
         "items",
     }
     assert "+919876543210" not in response.text
@@ -6080,6 +6088,7 @@ def test_restaurant_members_can_mark_eligible_orders_ready(
         "pickup_reissued_at",
         "pickup_reissue_count",
         "pickup_bypassed_at",
+        "pickup_otp_required",
         "items",
     }
     assert order.order_status == OrderStatus.READY_FOR_PICKUP.value
@@ -6551,7 +6560,10 @@ def test_pickup_code_lifecycle_customer_retrieval_and_isolation(
     db_session: Session,
     token_factory: Callable[..., str],
 ) -> None:
-    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    order, _payment, _admin_id = create_refund_eligible_order(
+        db_session,
+        total_amount=Decimal("100.00"),
+    )
     member_id = add_member_to_order(
         db_session,
         order,
@@ -6667,6 +6679,7 @@ def test_pickup_code_lifecycle_customer_retrieval_and_isolation(
         "order_id": str(order.id),
         "order_number": order.order_number,
         "order_status": OrderStatus.READY_FOR_PICKUP.value,
+        "pickup_otp_required": True,
         "pickup_code": decrypted_code,
         "expires_at": my_code.json()["expires_at"],
         "redeemed_at": None,
@@ -6730,7 +6743,10 @@ def test_pickup_verification_completes_order_for_restaurant_members(
     token_factory: Callable[..., str],
     role: str,
 ) -> None:
-    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    order, _payment, _admin_id = create_refund_eligible_order(
+        db_session,
+        total_amount=Decimal("100.00"),
+    )
     member_id = add_member_to_order(db_session, order, role=role)
     order.order_status = OrderStatus.ACCEPTED.value
     db_session.commit()
@@ -6792,7 +6808,10 @@ def test_pickup_verification_rejects_expired_and_unapproved_requests(
     db_session: Session,
     token_factory: Callable[..., str],
 ) -> None:
-    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    order, _payment, _admin_id = create_refund_eligible_order(
+        db_session,
+        total_amount=Decimal("100.00"),
+    )
     member_id = add_member_to_order(
         db_session,
         order,
@@ -6851,7 +6870,10 @@ def test_pickup_verification_cumulatively_disables_and_reissue_restores_fresh_bu
     db_session: Session,
     token_factory: Callable[..., str],
 ) -> None:
-    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    order, _payment, _admin_id = create_refund_eligible_order(
+        db_session,
+        total_amount=Decimal("100.00"),
+    )
     owner_id = add_member_to_order(
         db_session,
         order,
@@ -7009,7 +7031,10 @@ def test_pickup_reissuance_role_permissions_and_cross_restaurant_isolation(
     role: str,
     expected_status: int,
 ) -> None:
-    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    order, _payment, _admin_id = create_refund_eligible_order(
+        db_session,
+        total_amount=Decimal("100.00"),
+    )
     member_id = add_member_to_order(db_session, order, role=role)
     order.order_status = OrderStatus.READY_FOR_PICKUP.value
     verification = PickupVerification(
@@ -7056,7 +7081,10 @@ def test_pickup_reissuance_is_rate_limited_per_order(
 ) -> None:
     from app.api import restaurant_orders as restaurant_orders_api
 
-    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    order, _payment, _admin_id = create_refund_eligible_order(
+        db_session,
+        total_amount=Decimal("100.00"),
+    )
     manager_id = add_member_to_order(
         db_session,
         order,
@@ -7155,7 +7183,10 @@ def test_pickup_code_crypto_fails_closed_without_secret_in_production(
     with pytest.raises(PickupCodeCryptoError):
         encrypt_pickup_code(uuid4(), "1234", prod_settings)
 
-    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    order, _payment, _admin_id = create_refund_eligible_order(
+        db_session,
+        total_amount=Decimal("100.00"),
+    )
     member_id = add_member_to_order(
         db_session,
         order,
@@ -7271,7 +7302,10 @@ def test_pickup_endpoints_enforce_rate_limits(
     from app.api import orders as orders_api
     from app.api import restaurant_orders as restaurant_orders_api
 
-    order, _payment, _admin_id = create_refund_eligible_order(db_session)
+    order, _payment, _admin_id = create_refund_eligible_order(
+        db_session,
+        total_amount=Decimal("100.00"),
+    )
     member_id = add_member_to_order(
         db_session,
         order,

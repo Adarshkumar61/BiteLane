@@ -1,8 +1,9 @@
 import base64
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import hmac
 import secrets
-from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -11,9 +12,15 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.models import PickupVerification, PickupVerificationEvent
 
+PICKUP_OTP_THRESHOLD_RUPEES = Decimal("49.00")
 _NON_PROD_FALLBACK_SEED = "bitelane-nonprod-pickup-code-secret-do-not-use-in-prod"
 _HASH_DOMAIN = b"bitelane-pickup-code-hmac-v1"
 _ENCRYPT_DOMAIN = b"bitelane-pickup-code-fernet-v1"
+
+
+def order_requires_pickup_otp(total_amount: Decimal) -> bool:
+    """Return True only when authoritative order total exceeds ₹49.00."""
+    return Decimal(total_amount) > PICKUP_OTP_THRESHOLD_RUPEES
 
 
 class PickupCodeCryptoError(RuntimeError):

@@ -148,6 +148,14 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    has_bypass_audits = bind.execute(
+        sa.text("SELECT 1 FROM pickup_bypass_audit_logs LIMIT 1")
+    ).first()
+    if has_bypass_audits is not None:
+        raise RuntimeError(
+            "Cannot downgrade past 0016_pickup_completion_bypass while pickup_bypass_audit_logs records exist."
+        )
+
     has_completed_events = bind.execute(
         sa.text(
             "SELECT 1 FROM notification_outbox WHERE event_type = 'order.completed' LIMIT 1"

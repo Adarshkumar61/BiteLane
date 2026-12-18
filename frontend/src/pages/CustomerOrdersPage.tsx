@@ -144,6 +144,10 @@ export function CustomerOrdersPage() {
     ordersQuery.data?.find((entry) => entry.id === effectiveOrderId) ??
     null
 
+  const isOtpRequired = activeOrder
+    ? (activeOrder.pickup_otp_required ?? Number(activeOrder.total_amount) > 49)
+    : false
+
   const pickupCodeQuery = useQuery({
     queryKey: ['customer-order-pickup-code', userId, activeOrder?.id],
     queryFn: ({ signal }) =>
@@ -151,6 +155,7 @@ export function CustomerOrdersPage() {
     enabled: Boolean(
       activeOrder &&
         activeOrder.order_status === 'ready_for_pickup' &&
+        isOtpRequired &&
         !activeOrder.pickup_code,
     ),
     staleTime: 0,
@@ -439,7 +444,20 @@ export function CustomerOrdersPage() {
                   </span>
                 </div>
 
-                {activeOrder.order_status === 'ready_for_pickup' ? (
+                {activeOrder.order_status === 'ready_for_pickup' && !isOtpRequired ? (
+                  <div
+                    className="mt-5 rounded-2xl border border-sage/40 bg-sage/10 p-5"
+                    data-testid="customer-pickup-ready-no-otp"
+                    role="status"
+                  >
+                    <h3 className="font-semibold text-ink">
+                      Order ready for pickup
+                    </h3>
+                    <p className="mt-2 text-sm text-ink-muted">
+                      No pickup OTP is required for orders of ₹49 or below. Collect your order directly from the restaurant.
+                    </p>
+                  </div>
+                ) : activeOrder.order_status === 'ready_for_pickup' ? (
                   <div
                     className="mt-5 rounded-2xl border border-sage/40 bg-sage/10 p-5"
                     data-testid="customer-pickup-code-card"

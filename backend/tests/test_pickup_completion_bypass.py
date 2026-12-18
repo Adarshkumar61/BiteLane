@@ -50,6 +50,8 @@ from app.services.pickup_verification import (
 )
 from tests.test_auth import (
     add_member_to_order,
+    add_profile,
+    add_restaurant_member,
     bearer,
     client,
     create_refund_eligible_order,
@@ -106,8 +108,12 @@ def _seed_ready_order(
     with_verification: bool = True,
     order_status: str = OrderStatus.READY_FOR_PICKUP.value,
     payment_status: str = PaymentStatus.SUCCESS.value,
+    total_amount: Decimal = Decimal("100.00"),
 ) -> tuple[Order, UUID, str | None]:
-    order, payment, _admin_id = create_refund_eligible_order(db_session)
+    order, payment, _admin_id = create_refund_eligible_order(
+        db_session,
+        total_amount=total_amount,
+    )
     member_id = add_member_to_order(db_session, order, role=role)
     order.order_status = order_status
     order.payment_status = payment_status
@@ -666,3 +672,277 @@ def test_completion_notification_dispatch_resilient_and_deduplicated(
     still_completed = db_session.get(Order, order.id)
     assert still_completed is not None
     assert still_completed.order_status == OrderStatus.COMPLETED.value
+
+
+@pytest.mark.parametrize("amount", [Decimal("0.00"), Decimal("49.00")])
+@pytest.mark.parametrize(
+    "role",
+    [
+        RestaurantMemberRole.STAFF.value,
+        RestaurantMemberRole.MANAGER.value,
+        RestaurantMemberRole.OWNER.value,
+    ],
+)
+def test_low_value_orders_do_not_require_otp_and_complete_directly(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    amount: Decimal,
+    role: str,
+) -> None:
+    order, member_id, _ = _seed_ready_order(
+        db_session,
+        role=role,
+        with_verification=False,
+        order_status=OrderStatus.PREPARING.value,
+        total_amount=amount,
+    )
+
+    ready = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/ready",
+        headers=bearer(token_factory(member_id)),
+    )
+    assert ready.status_code == 200
+    assert ready.json()["order_status"] == OrderStatus.READY_FOR_PICKUP.value
+    assert ready.json()["pickup_otp_required"] is False
+    assert db_session.scalar(
+        select(PickupVerification).where(PickupVerification.order_id == order.id)
+    ) is None
+
+    customer_code = client.get(
+        f"/orders/{order.id}/pickup-code",
+        headers=bearer(token_factory(order.customer_id)),
+    )
+    assert customer_code.status_code == 200
+    assert customer_code.json()["pickup_otp_required"] is False
+    assert customer_code.json()["pickup_code"] is None
+
+    # OTP verification and bypass endpoints are rejected for <= ₹49 orders.
+    verify_attempt = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/verify-pickup",
+        headers=bearer(token_factory(member_id)),
+        json={"pickup_code": "1234"},
+    )
+    assert verify_attempt.status_code == 409
+
+    bypass_attempt = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-without-otp",
+        headers=bearer(token_factory(member_id)),
+        json={"reason": "Should not require bypass"},
+    )
+    assert bypass_attempt.status_code == 409
+
+    # Rejects arbitrary OTP fields even on low-value direct completion.
+    rejected_extra = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-pickup",
+        headers=bearer(token_factory(member_id)),
+        json={"pickup_code": "1234"},
+    )
+    assert rejected_extra.status_code == 422
+
+    complete = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-pickup",
+        headers=bearer(token_factory(member_id)),
+    )
+    assert complete.status_code == 200
+    body = complete.json()
+    assert body["order_status"] == OrderStatus.COMPLETED.value
+    assert body["pickup_otp_required"] is False
+    assert body["pickup_redeemed_at"] is None
+    assert body["pickup_bypassed_at"] is None
+
+    assert db_session.scalars(
+        select(PickupBypassAuditLog).where(PickupBypassAuditLog.order_id == order.id)
+    ).all() == []
+    outbox_rows = db_session.scalars(
+        select(NotificationOutbox).where(
+            NotificationOutbox.order_id == order.id,
+            NotificationOutbox.event_type == NotificationEventType.ORDER_COMPLETED.value,
+        )
+    ).all()
+    assert len(outbox_rows) == 1
+
+    # Repeated completion must fail with 409.
+    repeat = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-pickup",
+        headers=bearer(token_factory(member_id)),
+    )
+    assert repeat.status_code == 409
+
+
+@pytest.mark.parametrize("amount", [Decimal("50.00"), Decimal("250.00")])
+def test_orders_above_threshold_require_otp_or_audited_bypass(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+    amount: Decimal,
+) -> None:
+    order, member_id, _ = _seed_ready_order(
+        db_session,
+        role=RestaurantMemberRole.STAFF.value,
+        with_verification=False,
+        order_status=OrderStatus.PREPARING.value,
+        total_amount=amount,
+    )
+
+    ready = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/ready",
+        headers=bearer(token_factory(member_id)),
+    )
+    assert ready.status_code == 200
+    assert ready.json()["pickup_otp_required"] is True
+
+    verification = db_session.scalar(
+        select(PickupVerification).where(PickupVerification.order_id == order.id)
+    )
+    assert verification is not None
+    settings = restaurant_orders_api.get_settings()
+    valid_code = decrypt_pickup_code(order.id, verification.code_ciphertext, settings)
+
+    customer_code = client.get(
+        f"/orders/{order.id}/pickup-code",
+        headers=bearer(token_factory(order.customer_id)),
+    )
+    assert customer_code.status_code == 200
+    assert customer_code.json()["pickup_otp_required"] is True
+    assert customer_code.json()["pickup_code"] == valid_code
+
+    # Direct non-OTP completion must be rejected for orders > ₹49.
+    direct = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-pickup",
+        headers=bearer(token_factory(member_id)),
+    )
+    assert direct.status_code == 409
+
+    # Missing OTP is rejected with 422.
+    missing_otp = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/verify-pickup",
+        headers=bearer(token_factory(member_id)),
+        json={},
+    )
+    assert missing_otp.status_code == 422
+
+    # Invalid OTP is rejected with 400.
+    wrong_code = "0000" if valid_code != "0000" else "9999"
+    invalid_otp = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/verify-pickup",
+        headers=bearer(token_factory(member_id)),
+        json={"pickup_code": wrong_code},
+    )
+    assert invalid_otp.status_code == 400
+
+    # Valid OTP completes the order.
+    verified = client.post(
+        f"/restaurants/{order.restaurant_id}/orders/{order.id}/verify-pickup",
+        headers=bearer(token_factory(member_id)),
+        json={"pickup_code": valid_code},
+    )
+    assert verified.status_code == 200
+    assert verified.json()["order_status"] == OrderStatus.COMPLETED.value
+    assert verified.json()["pickup_redeemed_at"] is not None
+
+
+def test_low_value_direct_completion_enforces_auth_isolation_and_eligibility(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    order, member_id, _ = _seed_ready_order(
+        db_session,
+        role=RestaurantMemberRole.STAFF.value,
+        with_verification=False,
+        total_amount=Decimal("49.00"),
+    )
+
+    assert (
+        client.post(
+            f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-pickup",
+        ).status_code
+        == 401
+    )
+
+    assert (
+        client.post(
+            f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-pickup",
+            headers=bearer(token_factory(order.customer_id)),
+        ).status_code
+        == 404
+    )
+
+    # Suspended/unapproved restaurant returns 403 for its own staff member.
+    restaurant = db_session.get(Restaurant, order.restaurant_id)
+    assert restaurant is not None
+    restaurant.status = RestaurantStatus.SUSPENDED.value
+    db_session.commit()
+    assert (
+        client.post(
+            f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-pickup",
+            headers=bearer(token_factory(member_id)),
+        ).status_code
+        == 403
+    )
+    restaurant.status = RestaurantStatus.APPROVED.value
+    db_session.commit()
+
+    other_owner_id = uuid4()
+    add_profile(db_session, other_owner_id, role="customer")
+    add_restaurant_member(
+        db_session,
+        other_owner_id,
+        role=RestaurantMemberRole.OWNER.value,
+    )
+    assert (
+        client.post(
+            f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-pickup",
+            headers=bearer(token_factory(other_owner_id)),
+        ).status_code
+        == 404
+    )
+
+    for bad_status in (
+        OrderStatus.PENDING_ACCEPTANCE.value,
+        OrderStatus.ACCEPTED.value,
+        OrderStatus.PREPARING.value,
+        OrderStatus.CANCELLED.value,
+        OrderStatus.REJECTED.value,
+        OrderStatus.COMPLETED.value,
+    ):
+        order.order_status = bad_status
+        db_session.commit()
+        res = client.post(
+            f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-pickup",
+            headers=bearer(token_factory(member_id)),
+        )
+        assert res.status_code == 409
+
+    order.order_status = OrderStatus.READY_FOR_PICKUP.value
+    for bad_payment in (PaymentStatus.PENDING.value, PaymentStatus.FAILED.value):
+        order.payment_status = bad_payment
+        db_session.commit()
+        res = client.post(
+            f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-pickup",
+            headers=bearer(token_factory(member_id)),
+        )
+        assert res.status_code == 409
+
+    order.payment_status = PaymentStatus.SUCCESS.value
+    db_session.add(
+        Refund(
+            order_id=order.id,
+            payment_id=db_session.scalar(select(Payment.id).where(Payment.order_id == order.id)),
+            source=RefundSource.ADMIN_MANUAL.value,
+            status=RefundStatus.PROCESSED.value,
+            amount=order.total_amount,
+            reason="Refunded order",
+            initiated_by=member_id,
+            provider_idempotency_key=f"refund-{uuid4().hex}",
+        )
+    )
+    db_session.commit()
+    assert (
+        client.post(
+            f"/restaurants/{order.restaurant_id}/orders/{order.id}/complete-pickup",
+            headers=bearer(token_factory(member_id)),
+        ).status_code
+        == 409
+    )

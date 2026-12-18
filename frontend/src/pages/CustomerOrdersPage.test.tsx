@@ -428,4 +428,62 @@ describe('CustomerOrdersPage tracking and pickup code experience', () => {
     ).toBeInTheDocument()
     expect(screen.getByText(/Share order BL-103/)).toBeInTheDocument()
   })
+
+  it('does not request or show pickup OTP for ₹49 or below ready orders, while showing OTP for ₹50+ orders', async () => {
+    const lowValueReady = makeOrder({
+      id: 'order-49',
+      order_number: 'BL-049',
+      total_amount: '49.00',
+      subtotal: '49.00',
+      commission_amount: '2.45',
+      restaurant_amount: '46.55',
+      pickup_otp_required: false,
+      order_status: 'ready_for_pickup',
+      pickup_code: null,
+      pickup_code_expires_at: null,
+    })
+    vi.mocked(fetchMyOrders).mockResolvedValue([lowValueReady])
+    vi.mocked(fetchOrder).mockResolvedValue(lowValueReady)
+
+    renderCustomerOrdersPage('/orders/order-49')
+
+    expect(
+      await screen.findByTestId('customer-pickup-ready-no-otp'),
+    ).toHaveTextContent('No pickup OTP is required for orders of ₹49 or below.')
+    expect(screen.queryByTestId('customer-pickup-code-card')).not.toBeInTheDocument()
+    expect(fetchMyOrderPickupCode).not.toHaveBeenCalled()
+
+    cleanup()
+
+    const thresholdReady = makeOrder({
+      id: 'order-50',
+      order_number: 'BL-050',
+      total_amount: '50.00',
+      subtotal: '50.00',
+      commission_amount: '2.50',
+      restaurant_amount: '47.50',
+      pickup_otp_required: true,
+      order_status: 'ready_for_pickup',
+      pickup_code: '6291',
+      pickup_code_expires_at: '2099-12-05T10:30:00.000Z',
+    })
+    vi.mocked(fetchMyOrders).mockResolvedValue([thresholdReady])
+    vi.mocked(fetchOrder).mockResolvedValue(thresholdReady)
+    vi.mocked(fetchMyOrderPickupCode).mockResolvedValueOnce({
+      order_id: 'order-50',
+      order_number: 'BL-050',
+      order_status: 'ready_for_pickup',
+      pickup_otp_required: true,
+      pickup_code: '6291',
+      expires_at: '2099-12-05T10:30:00.000Z',
+      redeemed_at: null,
+      disabled: false,
+      reissued_at: null,
+    })
+
+    renderCustomerOrdersPage('/orders/order-50')
+
+    expect(await screen.findByTestId('customer-pickup-code-card')).toHaveTextContent('6291')
+    expect(screen.queryByTestId('customer-pickup-ready-no-otp')).not.toBeInTheDocument()
+  })
 })

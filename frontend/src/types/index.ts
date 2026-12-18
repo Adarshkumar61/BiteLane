@@ -276,6 +276,7 @@ export type CustomerOrder = {
   pickup_code_redeemed_at?: string | null
   pickup_code_disabled?: boolean
   pickup_code_reissued_at?: string | null
+  pickup_otp_required?: boolean
 }
 
 export type CustomerPickupCode = {
@@ -287,6 +288,7 @@ export type CustomerPickupCode = {
   redeemed_at: string | null
   disabled?: boolean
   reissued_at?: string | null
+  pickup_otp_required?: boolean
 }
 
 export type RestaurantOrderItem = {
@@ -319,6 +321,7 @@ export type RestaurantOrder = {
   pickup_reissued_at?: string | null
   pickup_reissue_count?: number
   pickup_bypassed_at?: string | null
+  pickup_otp_required?: boolean
   items: RestaurantOrderItem[]
 }
 
