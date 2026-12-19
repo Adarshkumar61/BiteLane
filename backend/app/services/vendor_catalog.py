@@ -9,7 +9,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import MenuCategory, MenuItem, MenuSeedTombstone, VendorType
+from app.models import MenuCategory, MenuItem, MenuSeedTombstone, Restaurant, VendorType
 from app.services.default_menu_images import match_default_menu_image
 
 
@@ -739,6 +739,14 @@ def seed_vendor_catalog(
       recreated.
     """
     catalog = _CATALOG_BY_VENDOR_TYPE.get(vendor_type, _RESTAURANT_CATALOG)
+
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        # Serialize direct concurrent seeding attempts for the same restaurant row.
+        db.scalar(
+            select(Restaurant.id)
+            .where(Restaurant.id == restaurant_id)
+            .with_for_update()
+        )
 
     tombstones = list(
         db.scalars(

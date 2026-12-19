@@ -1,6 +1,6 @@
 # BiteLane Roadmap
 
-This roadmap reflects the verified repository implementation and deployment verification status as of **2026-12-17**. It distinguishes code implemented in the repository from staging and production verification gates.
+This roadmap reflects the verified repository implementation and deployment verification status as of **2026-12-19**. It distinguishes code implemented in the repository from staging and production verification gates.
 
 ## Implemented Engineering Phases (Phases A–J)
 
@@ -20,9 +20,24 @@ Subject to existing project records and prior phase audits, the following capabi
 | **Customer UI/UX, Performance & Privacy Upgrade** | `ADD` → centered `[ − qty + ]` stepper (`1–20`), `StickyCartBar`, 80×80 `ItemThumbnail` skeleton + 6-category SVG fallbacks, memoized menu rows, customer order privacy tests & RLS bypass audit | Implemented & tested locally | Verified in Vitest (`92` tests across `17` files), `vite build`, and isolated SQLite privacy suite; staging RLS confirmed (`relrowsecurity = true`, `0` client policies) |
 | **Security Hardening (`0015_revoke_security_definer_exec`)** | Revoke unnecessary `PUBLIC`, `anon`, and `authenticated` `EXECUTE` privileges on trigger functions while preserving required trigger execution | Applied & verified on staging | Staging is at `0015_revoke_security_definer_exec`; production rollout remains pending |
 
+| **Phase K** (Pickup Bypass Hardening, Schedules & Full Catalogs, `0016`–`0018`) | Rate-limited audited OTP bypass (`0016`), vendor daily schedules & `menu:<slug>` Broadcast RLS (`0017`), 56 local `.webp` assets + Shop (`56`) / Restaurant & Cafe (`45`) / Street Food (`12`) catalogs + `seed_key` tombstones (`0018`), `GET /ready`, `render.yaml` & `frontend/vercel.json` | Implemented & locally verified | Staging DB is at `0016_pickup_completion_bypass`; `0017` requires owner SQL pre-application of `bitelane_realtime_menu_select` before running `alembic upgrade 0018_catalog_seed_tracking` |
+
 ---
 
-## Phase K — Pickup Bypass Hardening & Staging Readiness
+## Execution Ledger
+
+| Phase / Workstream | Status | Evidence & Commit SHA | Blocker / Next Step |
+| --- | --- | --- | --- |
+| **Phase 1: Catalog Completion & Feature Branch Sync** | **Completed (code)** | `feature/phase-k-pickup-bypass-hardening` (`a21cd00` + hosting/concurrency polish); local backend `396 passed`, PG integration `125+ passed`, frontend `108 passed`, lint/build clean | Fast-forward push verified to `origin/feature/phase-k-pickup-bypass-hardening` |
+| **Phase 2: Hosted Staging Integration** | **Blocked on external setup** | `render.yaml`, `frontend/vercel.json`, `/ready`, PG pool tuning, staging read-only preflight (`dzrnmzouodvgwxeqcmzd` at `0016`) | Owner role must pre-create `bitelane_realtime_menu_select` in Supabase SQL Editor -> run `0017`–`0018` -> configure Render API/worker & Vercel secrets/hosts -> verify live Staging OAuth, Realtime & Storage |
+| **Phase 3: Realtime & Web Push Live Verification** | **Not started (live)** | Mocked suites & local PG RLS policy tests passing | Unblocked once Hosted Staging (Phase 2) and live `SUPABASE_SERVICE_ROLE_KEY` / VAPID keys are configured |
+| **Phase 4: Razorpay Test Mode & Refund Live Verification** | **Not started (live)** | Isolated SQLite/PG concurrency + mocked `RazorpayClient` tests passing | Unblocked once Render staging has Razorpay Test Mode keys + signed HTTPS webhook configured |
+| **Phase 5: Hosted E2E, Security & Mobile Acceptance** | **Not started (live)** | Local Phase J E2E & mobile responsiveness tests passing | Unblocked after Phases 2–4 pass on hosted staging |
+| **Phase 6: Production Release Candidate** | **Not started** | Pre-release checklist documented in `docs/DEVELOPMENT.md` | Requires Phases 1–5 gates + explicit user authorization to merge PR into `main` and deploy/migrate production |
+
+---
+
+## Phase K — Pickup Bypass Hardening & Catalog Readiness
 
 - Dedicated per-actor/restaurant/client-IP rate limit on the OTP-bypass exception (default 5 attempts per 60 seconds per worker).
 - PostgreSQL audit immutability now covers UPDATE, DELETE, and TRUNCATE; trigger function uses an empty `search_path`.
@@ -43,8 +58,7 @@ Subject to existing project records and prior phase audits, the following capabi
   - **Worker & Push config check**: Generated dedicated distinct `PICKUP_CODE_SECRET`, `PUSH_SUBSCRIPTION_ENCRYPTION_KEY`, and matching ECDSA P-256 `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` into local `backend/.env`; `python -m app.worker --once` completed a clean non-mutating tick against staging PostgreSQL (`orders = 0`) with zero VAPID/encryption warnings.
 
 ### Pending (Staging & Production Readiness)
-- **Migration `0015_revoke_security_definer_exec`**: Applied and read-only verified on staging; production rollout remains pending. Enable Supabase Auth Leaked Password Protection in the dashboard.
-- **Migration `0014_vendor_types` Rollout**: **Verified on staging / Pending on production** — staging PostgreSQL is verified at `0014_vendor_types`; production rollout remains pending controlled Alembic upgrade through repository `head` (`0015_revoke_security_definer_exec`).
-- **Migration `0016_pickup_completion_bypass`**: Implemented on `feature/phase-k-pickup-bypass-hardening`; not applied to staging. Requires local unit/PostgreSQL test execution, migration/rollback review, and explicit staging approval.
-- **Staging Integration Verification**: **Pending** — verify `SUPABASE_SERVICE_ROLE_KEY`, Razorpay Test Mode credentials, hosted Web Push secrets, and a separate persistent `app.worker` process; verify Supabase Realtime `Allow public access` is disabled and staging HTTPS redirect/CORS settings; execute user-confirmed OAuth, Razorpay Test Mode, signed webhook, two-account Realtime, and browser Web Push checks.
-- **Live Razorpay & Production Deployment**: **Pending** — Vercel frontend, managed Python backend + `app.worker`, production environment secrets, live payment verification, Razorpay Route eligibility/settlement configuration, and post-deploy smoke checks.
+- **Migration `0016_pickup_completion_bypass`**: Verified applied on staging (`dzrnmzouodvgwxeqcmzd`); production rollout remains pending.
+- **Migrations `0017_restaurant_schedule_realtime` & `0018_catalog_seed_tracking`**: Implemented & verified against local PostgreSQL 16.16 on `feature/phase-k-pickup-bypass-hardening`. **Blocked on staging (`dzrnmzouodvgwxeqcmzd`)** until an owner role creates `bitelane_realtime_menu_select` in Supabase SQL Editor, followed by `alembic upgrade 0018_catalog_seed_tracking`.
+- **Hosted Staging Integration Verification**: **Pending** — deploy `render.yaml` (`bitelane-api` + `bitelane-worker`) and Vercel (`frontend/vercel.json`) with staging secrets (`SUPABASE_SERVICE_ROLE_KEY`, Razorpay Test Mode credentials, VAPID keys, CORS), verify Supabase Realtime `Allow public access` is disabled and OAuth redirect URLs match, then run live customer/vendor/admin acceptance tests.
+- **Live Razorpay & Production Deployment**: **Pending** — PR review, merge into `main` after all staging gates pass, production environment secrets & migrations (explicit user approval required), live payment verification, Razorpay Route eligibility/settlement configuration, and post-deploy smoke checks.

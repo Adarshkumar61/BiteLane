@@ -63,7 +63,7 @@ Required **Supabase Dashboard** setup before enabling live sign-in:
 - **Existing verified-email / password users**: If the account's existing email matches a verified email (`email_confirmed_at` set in Supabase) and Supabase's project identity linking handles verified Google emails, Google OAuth preserves the same `auth.users.id` UUID. Otherwise (for unverified email accounts or **phone-OTP accounts without a matching verified email**), do not create a conflicting profile — operators must verify user ownership out-of-band and attach the Google identity to the existing `auth.users.id` (via Supabase Auth Admin identity linking) before the user switches to Google sign-in, preserving all historical orders and restaurant/admin permissions.
 - All user-entered mobile numbers submitted via `/complete-profile` or `/app` (`PUT` / `PATCH /auth/me/profile`) are validated as Indian mobile numbers and stored unverified (`phone_verified=false`) without SMS OTP; historical `verified_phone`/`phone_verified_at` columns from `0007_verified_phone_auth` remain preserved in place.
 
-Migration `0012_google_oauth_profiles` extends `profiles` with nullable `default_location_type`, `default_location`, `profile_completed_at`, and `disabled_at` columns and updates `handle_new_user()` to read Google's `name` / `full_name` claim fallback safely. Subsequent repository migrations add `0013_admin_audit_logs` (`admin_audit_logs`), `0014_vendor_types` (`restaurants.vendor_type`), `0015_revoke_security_definer_exec`, and `0016_pickup_completion_bypass` (`pickup_bypass_audit_logs` plus `order.completed` outbox support). **Apply `alembic upgrade head` through the latest target revision before deploying backend application code referencing new columns**, since SQLAlchemy queries project every column on mapped models. Review and apply pending revisions only through your separately approved Alembic rollout; do not apply migrations automatically from local development tasks.
+Migration `0012_google_oauth_profiles` extends `profiles` with nullable `default_location_type`, `default_location`, `profile_completed_at`, and `disabled_at` columns and updates `handle_new_user()` to read Google's `name` / `full_name` claim fallback safely. Subsequent repository migrations add `0013_admin_audit_logs` (`admin_audit_logs`), `0014_vendor_types` (`restaurants.vendor_type`), `0015_revoke_security_definer_exec`, `0016_pickup_completion_bypass` (`pickup_bypass_audit_logs` plus `order.completed` outbox support), `0017_restaurant_schedule_realtime` (restaurant opening/closing schedule columns plus `bitelane_realtime_menu_select`), and `0018_catalog_seed_tracking` (`seed_key` tracking + `menu_seed_tombstones`). **Apply `alembic upgrade head` through the latest target revision before deploying backend application code referencing new columns**, since SQLAlchemy queries project every column on mapped models. Review and apply pending revisions only through your separately approved Alembic rollout; do not apply migrations automatically from local development tasks.
 
 ## Backend
 
@@ -76,7 +76,8 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-- Health check: `GET http://127.0.0.1:8000/health`
+- Liveness check: `GET http://127.0.0.1:8000/health`
+- Readiness check (verifies DB connectivity): `GET http://127.0.0.1:8000/ready`
 - OpenAPI (non-production): `http://127.0.0.1:8000/docs`
 
 Tests:
@@ -104,7 +105,7 @@ npm run build
 postgresql+psycopg://USER:PASSWORD@HOST:5432/postgres
 ```
 
-Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it. The repository migration head is `0016_pickup_completion_bypass`; connected Supabase staging has been verified at `0015_revoke_security_definer_exec`. Migration `0016` is feature-branch-only and has not been applied to staging; production rollout remains pending. Always inspect `alembic current` against target databases, do not assume unverified environments have applied pending migrations, and do not run migrations against Supabase during local documentation or validation tasks.
+Set `DATABASE_URL` for profile-backed auth, restaurant, order, and payment endpoints. The API can still start and serve `/health` without it (while `/ready` returns HTTP `503`). The repository migration head is `0018_catalog_seed_tracking`; connected Supabase staging has been verified at `0016_pickup_completion_bypass`. Migrations `0017_restaurant_schedule_realtime` and `0018_catalog_seed_tracking` are feature-branch-only and require pre-applying the owner `realtime.messages` policy (`bitelane_realtime_menu_select`) on staging before upgrading; production rollout remains pending. Always inspect `alembic current` against target databases, do not assume unverified environments have applied pending migrations, and do not run migrations against Supabase during local documentation or validation tasks.
 
 ### Pickup verification configuration (Phase E)
 
@@ -355,11 +356,11 @@ An order expires ten minutes after its original creation time; retries do not re
 
 `POST /webhooks/razorpay` accepts Razorpay's signed raw-body webhook with `X-Razorpay-Signature` and `x-razorpay-event-id` headers. The backend verifies HMAC using `RAZORPAY_WEBHOOK_SECRET`; event IDs and SHA-256 payload hashes provide durable replay handling. Supported payment events are `payment.authorized`, `payment.failed`, and `payment.captured`. Authorization never marks an order paid. Captures are checked against the stored payment attempt and order; expired, competing, or mismatched captures are retained for reconciliation without fulfilment or commission. Identical event replays are acknowledged without reprocessing; conflicting bodies for a previously seen event ID are flagged for reconciliation. The endpoint does not store raw payloads or log provider response bodies.
 
-Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, Phase F adds `0010_phase_f_auto_cancel_refunds`, Phase G adds `0011_phase_g_notifications`, the Google OAuth redesign adds `0012_google_oauth_profiles`, Phase I finalization adds `0013_admin_audit_logs`, vendor-type onboarding adds `0014_vendor_types`, security privilege hardening adds `0015_revoke_security_definer_exec`, and the reason-required pickup-bypass audit adds `0016_pickup_completion_bypass`. Pending revisions on any target staging/production database must be verified with `alembic current` and executed only through controlled rollout.
+Phase 3D-2B adds Alembic migration `0004_payment_attempt_safety`, Phase 3D-2C adds `0005_razorpay_webhook_events`, Phase 3D-2D adds `0006_refund_lifecycle`, Phase 2E adds `0007_verified_phone_auth`, Phase D adds `0008_order_location`, Phase E adds `0009_pickup_verification_security`, Phase F adds `0010_phase_f_auto_cancel_refunds`, Phase G adds `0011_phase_g_notifications`, the Google OAuth redesign adds `0012_google_oauth_profiles`, Phase I finalization adds `0013_admin_audit_logs`, vendor-type onboarding adds `0014_vendor_types`, security privilege hardening adds `0015_revoke_security_definer_exec`, reason-required pickup-bypass audit adds `0016_pickup_completion_bypass`, restaurant schedule + menu Broadcast adds `0017_restaurant_schedule_realtime`, and seeded catalog tracking + deletion tombstones adds `0018_catalog_seed_tracking`. Pending revisions on any target staging/production database must be verified with `alembic current` and executed only through controlled rollout.
 
-### Safe Staging & Production Migration Rollout Sequence (`0007` -> `0014`)
+### Safe Staging & Production Migration Rollout Sequence (`0016` -> `0018` and Fresh DB `0001` -> `0018`)
 
-**Warning: Do NOT run `alembic upgrade head` against managed Supabase until the owner-created `realtime.messages` policies below have been applied and verified.** In managed Supabase, `realtime.messages` is owned by `supabase_realtime_admin`, while the Alembic migration role (`postgres`) is not a member of `supabase_realtime_admin` and cannot execute `CREATE POLICY` or `DROP POLICY` on `realtime.messages`.
+**Warning: Do NOT run `alembic upgrade head` against managed Supabase until the required owner-created `realtime.messages` policies have been applied in sequence.** In managed Supabase, `realtime.messages` is owned by `supabase_realtime_admin`, while the Alembic migration role (`postgres`) is not a member of `supabase_realtime_admin` (`postgres_is_member = false`) and cannot execute `CREATE POLICY` or `DROP POLICY` on `realtime.messages`. Additionally, `0011_phase_g_notifications` rejects any unexpected policy on `realtime.messages` outside the two `0011` policies, so on a brand-new database you must pause between `0016` and `0017` to create `bitelane_realtime_menu_select` as owner.
 
 Execute the rollout strictly in this order:
 
@@ -425,14 +426,41 @@ ORDER BY policyname;
 
    Migration `0011` inspects `realtime.messages` before modifying any policies or creating tables: it rejects unexpected or write policies for **both** owner and non-owner roles without deleting unrelated policies, and requires a non-owner migrator (`postgres`) to pass strict semantic validation verifying target table, command, role (`authenticated`), Broadcast-only `extension`, topic binding, approved restaurant membership, and `(to_jsonb(p) ->> 'disabled_at') IS NULL`.
 
-4. **Run Alembic upgrade (`0007` -> `0014`) as the migration role (`postgres` / table owner of `public.*`)**:
+4. **Pre-apply `bitelane_realtime_menu_select` before `0017_restaurant_schedule_realtime` (owner/admin SQL Editor role)**:
+   If the database is at `0016_pickup_completion_bypass` (including connected staging `dzrnmzouodvgwxeqcmzd`), run this as owner **before** upgrading `0017 -> 0018` (do **not** apply before `0011` on an empty database because `0011` rejects policies outside the two `0011` policies):
+
+```sql
+CREATE POLICY bitelane_realtime_menu_select
+    ON realtime.messages
+    AS PERMISSIVE
+    FOR SELECT
+    TO anon, authenticated
+    USING (
+        extension = 'broadcast'
+        AND EXISTS (
+            SELECT 1
+            FROM public.restaurants AS r
+            WHERE (r.status)::text = 'approved'
+              AND realtime.topic() = ('menu:' || (r.slug)::text)
+        )
+    );
+```
+
+   Keep `FROM public.restaurants AS r`, `(r.status)::text = 'approved'`, and `('menu:' || (r.slug)::text)` verbatim so `0017`'s strict `pg_policies.qual` validation passes cleanly for `postgres`.
+
+5. **Run Alembic upgrade (`0016` -> `0018`) as the migration role (`postgres` / table owner of `public.*`)**:
 
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m alembic upgrade 0018_catalog_seed_tracking
 ```
 
-   `0009_pickup_verification_security` automatically widens `public.alembic_version.version_num` to `VARCHAR(64)` on PostgreSQL so its 33-character revision ID fits cleanly alongside `0007`–`0014`. Deploy application code referencing migration `0016` only after the target database has been explicitly migrated through `0016_pickup_completion_bypass` and the API/worker compatibility review is complete.
+   `0009_pickup_verification_security` automatically widens `public.alembic_version.version_num` to `VARCHAR(64)` on PostgreSQL. To roll back `0017 -> 0016` on managed Supabase later, first run `alembic downgrade 0017_restaurant_schedule_realtime`, have an owner role run `DROP POLICY IF EXISTS bitelane_realtime_menu_select ON realtime.messages;`, and then run `alembic downgrade 0016_pickup_completion_bypass`. Deploy application code referencing `0017`/`0018` only after the target database reaches `0018_catalog_seed_tracking`.
+
+### Hosted Deployment Config (`render.yaml` & `frontend/vercel.json`)
+
+- **Render (`render.yaml`)**: Deploys `bitelane-api` (`uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*"`, health check `/health`, readiness `/ready`) and `bitelane-worker` (`python -m app.worker` as a separate persistent worker service). Keep all secret env vars (`sync: false`) configured per environment.
+- **Vercel (`frontend/vercel.json`)**: Configures SPA `/index.html` fallback rewrites for React Router deep links and OAuth `/auth/callback` while excluding static assets (`/assets/*`, `/catalog/*`, `/images/*`, `/sw.js`, `/manifest.webmanifest`) and keeping `/sw.js` uncached (`no-cache, no-store, must-revalidate`).
 
 No live migration was executed, no live Supabase Realtime settings were altered, and no live push/Razorpay request was sent during local Phase G implementation. Validate webhook delivery over HTTPS and configure Supabase Realtime / VAPID keys only after migrations have been reviewed and applied.
 
@@ -474,14 +502,14 @@ Production requirements & test boundaries:
 - **Important caveats / pending external configuration**:
   - Live Razorpay Route settlements/payouts are not configured (`razorpay_route_configured: false`); commission summaries reflect recorded ledger entries only.
   - Persistent `admin_audit_logs` records begin at migration `0013_admin_audit_logs`; earlier pre-`0013` admin decisions were not captured separately and are not fabricated.
-  - Staging has already been verified at `0015_revoke_security_definer_exec`; applying `0016_pickup_completion_bypass` requires separate explicit approval. Production rollout remains pending. and verifying live Razorpay/VAPID/Supabase credentials before deploying code referencing `restaurants.vendor_type`.
+  - Staging has already been verified at `0016_pickup_completion_bypass`; applying `0017_restaurant_schedule_realtime` (after owner pre-creation of `bitelane_realtime_menu_select`) and `0018_catalog_seed_tracking` is required before deploying this branch to staging. Production rollout remains pending.
 
 ## Local Development vs. Staging & Production Validation
 
 Do **not** treat local API/UI checks or mocked automated tests as staging or production verification:
 
 - **Local development validation (isolated / mocked)**: Exercises local Vite + FastAPI endpoints and automated `pytest` / `vitest` runs using isolated SQLite and mocked Razorpay HTTP transport (`httpx.MockTransport`) / mocked Checkout callbacks.
-- **Staging validation (migration verified; live runtime checks pending)**: Staging PostgreSQL schema has been verified at `0015_revoke_security_definer_exec`; migration `0016_pickup_completion_bypass` remains unapplied; end-to-end live verification of payments, signed Razorpay webhooks, Supabase Realtime private Broadcast delivery, and external Web Push notifications against staging remains pending.
+- **Staging validation (migration verified through `0016`; live runtime checks pending)**: Staging PostgreSQL schema has been verified at `0016_pickup_completion_bypass`; `0017_restaurant_schedule_realtime` (blocked on owner pre-creation of `bitelane_realtime_menu_select`) and `0018_catalog_seed_tracking` remain unapplied; end-to-end live verification of payments, signed Razorpay webhooks, Supabase Realtime private Broadcast delivery, and external Web Push notifications against staging remains pending.
 - **Production validation (pending deployment)**: Live Vercel frontend, managed FastAPI backend, `app.worker`, live Razorpay keys/webhooks, and real production checkout remain unverified and must not be claimed complete prior to deployment verification.
 
 ### Recorded Local Validation (`2026-12-17`)

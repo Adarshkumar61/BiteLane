@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from tests.integration.test_migration_0012_postgres import (
     _EXPECTED_MIGRATION_CHAIN,
@@ -234,3 +234,197 @@ def test_migration_chain_fresh_0001_to_0017_schedule_realtime_and_downgrade(
             finally:
                 if created_realtime_stub:
                     conn.exec_driver_sql("DROP SCHEMA IF EXISTS realtime CASCADE")
+
+
+def test_migration_0017_non_owner_realtime_policy_validation_postgres(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_url = os.getenv("BITELANE_TEST_DATABASE_URL")
+    if not raw_url:
+        pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
+
+    cfg, script = _alembic_config_and_script()
+    suffix = uuid4().hex[:12]
+    owner_role = f"test_rt_owner_{suffix}"
+    migrator_role = f"test_pg_migrator_{suffix}"
+
+    from sqlalchemy import create_engine as _create_engine
+    from tests.integration.test_migration_0012_postgres import _validated_database_url
+
+    with _isolated_chain_schemas(raw_url) as (scoped_engine, pub_schema, _auth_schema):
+        rt_schema: str | None = None
+        migrated_0016 = False
+        try:
+            with scoped_engine.begin() as conn:
+                conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+                rt_schema = conn.execute(
+                    text(
+                        """
+                        SELECT n.nspname
+                        FROM pg_class c
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname LIKE 'mig_chain_rt_%'
+                          AND c.relname = 'messages'
+                        ORDER BY n.oid DESC
+                        LIMIT 1
+                        """
+                    )
+                ).scalar_one()
+
+                for role_name in ("anon", "authenticated"):
+                    role_present = conn.execute(
+                        text("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :r)"),
+                        {"r": role_name},
+                    ).scalar_one()
+                    if not role_present:
+                        conn.exec_driver_sql(f"CREATE ROLE {role_name} NOLOGIN")
+
+                conn.exec_driver_sql(f'CREATE ROLE "{owner_role}" NOLOGIN')
+                conn.exec_driver_sql(f'CREATE ROLE "{migrator_role}" NOLOGIN')
+                conn.exec_driver_sql(f'GRANT ALL ON SCHEMA "{pub_schema}" TO "{migrator_role}"')
+                conn.exec_driver_sql(f'GRANT USAGE ON SCHEMA "{pub_schema}" TO "{owner_role}"')
+                conn.exec_driver_sql(
+                    f'GRANT USAGE ON SCHEMA "{rt_schema}" TO "{migrator_role}", "{owner_role}", anon, authenticated'
+                )
+
+                _run_alembic_upgrade(
+                    conn,
+                    cfg,
+                    script,
+                    pub_schema=pub_schema,
+                    target_rev="0016_pickup_completion_bypass",
+                )
+                migrated_0016 = True
+                conn.exec_driver_sql(
+                    f'GRANT ALL ON ALL TABLES IN SCHEMA "{pub_schema}" TO "{migrator_role}"'
+                )
+                conn.exec_driver_sql(
+                    f'GRANT SELECT ON "{pub_schema}".restaurants TO "{owner_role}"'
+                )
+                conn.exec_driver_sql(
+                    f'ALTER TABLE "{pub_schema}".restaurants OWNER TO "{migrator_role}"'
+                )
+                conn.exec_driver_sql(
+                    f'ALTER TABLE "{pub_schema}".alembic_version OWNER TO "{migrator_role}"'
+                )
+                conn.exec_driver_sql(
+                    f'ALTER TABLE "{rt_schema}".messages OWNER TO "{owner_role}"'
+                )
+
+            # 1. Missing policy fails closed when migrating as non-owner role.
+            with scoped_engine.connect() as conn:
+                trans = conn.begin()
+                conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+                conn.exec_driver_sql(f'SET LOCAL ROLE "{migrator_role}"')
+                with pytest.raises(ProgrammingError, match="bitelane_realtime_menu_select"):
+                    _run_alembic_upgrade(
+                        conn,
+                        cfg,
+                        script,
+                        pub_schema=pub_schema,
+                        target_rev="0017_restaurant_schedule_realtime",
+                    )
+                trans.rollback()
+
+            # 2. Permissive/wrong policy fails semantic validation as non-owner role.
+            with scoped_engine.begin() as conn:
+                conn.exec_driver_sql(f'SET LOCAL ROLE "{owner_role}"')
+                conn.exec_driver_sql(
+                    """
+                    CREATE POLICY bitelane_realtime_menu_select
+                        ON realtime.messages
+                        AS PERMISSIVE
+                        FOR SELECT
+                        TO anon, authenticated
+                        USING (true)
+                    """
+                )
+                conn.exec_driver_sql("RESET ROLE")
+
+            with scoped_engine.connect() as conn:
+                trans = conn.begin()
+                conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+                conn.exec_driver_sql(f'SET LOCAL ROLE "{migrator_role}"')
+                with pytest.raises(ProgrammingError, match="failed semantic validation"):
+                    _run_alembic_upgrade(
+                        conn,
+                        cfg,
+                        script,
+                        pub_schema=pub_schema,
+                        target_rev="0017_restaurant_schedule_realtime",
+                    )
+                trans.rollback()
+
+            # 3. Exact documented owner policy passes validation for non-owner migrator.
+            with scoped_engine.begin() as conn:
+                conn.exec_driver_sql(f'SET LOCAL ROLE "{owner_role}"')
+                conn.exec_driver_sql(
+                    "DROP POLICY IF EXISTS bitelane_realtime_menu_select ON realtime.messages"
+                )
+                conn.exec_driver_sql(
+                    f"""
+                    CREATE POLICY bitelane_realtime_menu_select
+                        ON realtime.messages
+                        AS PERMISSIVE
+                        FOR SELECT
+                        TO anon, authenticated
+                        USING (
+                            extension = 'broadcast'
+                            AND EXISTS (
+                                SELECT 1
+                                FROM "{pub_schema}".restaurants AS r
+                                WHERE (r.status)::text = 'approved'
+                                  AND realtime.topic() = ('menu:' || (r.slug)::text)
+                            )
+                        )
+                    """
+                )
+                conn.exec_driver_sql("RESET ROLE")
+
+            with scoped_engine.begin() as conn:
+                conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+                conn.exec_driver_sql(f'SET LOCAL ROLE "{migrator_role}"')
+                _run_alembic_upgrade(
+                    conn,
+                    cfg,
+                    script,
+                    pub_schema=pub_schema,
+                    target_rev="0017_restaurant_schedule_realtime",
+                )
+                conn.exec_driver_sql("RESET ROLE")
+                assert (
+                    conn.execute(
+                        text(f'SELECT version_num FROM "{pub_schema}".alembic_version')
+                    ).scalar_one()
+                    == "0017_restaurant_schedule_realtime"
+                )
+        finally:
+            with scoped_engine.begin() as conn:
+                if rt_schema is not None:
+                    conn.exec_driver_sql(
+                        f'ALTER TABLE "{rt_schema}".messages OWNER TO CURRENT_USER'
+                    )
+                    conn.exec_driver_sql(
+                        f'REVOKE ALL ON SCHEMA "{rt_schema}" FROM "{migrator_role}", "{owner_role}"'
+                    )
+                if migrated_0016:
+                    conn.exec_driver_sql(
+                        f'ALTER TABLE "{pub_schema}".restaurants OWNER TO CURRENT_USER'
+                    )
+                    conn.exec_driver_sql(
+                        f'ALTER TABLE "{pub_schema}".alembic_version OWNER TO CURRENT_USER'
+                    )
+                    conn.exec_driver_sql(
+                        f'REVOKE ALL ON ALL TABLES IN SCHEMA "{pub_schema}" FROM "{migrator_role}", "{owner_role}"'
+                    )
+                conn.exec_driver_sql(
+                    f'REVOKE ALL ON SCHEMA "{pub_schema}" FROM "{migrator_role}", "{owner_role}"'
+                )
+
+    cleanup_engine = _create_engine(_validated_database_url(raw_url), pool_pre_ping=True)
+    try:
+        with cleanup_engine.begin() as conn:
+            conn.exec_driver_sql(f'DROP ROLE IF EXISTS "{migrator_role}"')
+            conn.exec_driver_sql(f'DROP ROLE IF EXISTS "{owner_role}"')
+    finally:
+        cleanup_engine.dispose()

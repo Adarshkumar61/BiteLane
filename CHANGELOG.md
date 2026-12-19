@@ -3,6 +3,16 @@
 All notable verified validation updates and documentation records for BiteLane are tracked in this file.
 
 
+## 2026-12-19 — Catalog Completion, Staging Hardening & Hosting Preparation (`feature/phase-k-pickup-bypass-hardening`)
+
+- **Complete Vendor Catalogs & Bundled Photography (`a21cd00`)**: Added `0018_catalog_seed_tracking` (`seed_key` partial unique indexes on `menu_categories`/`menu_items` plus RLS-enabled `menu_seed_tombstones`), expanded `vendor_catalog.py` to 56 Shop items, 45 unified Restaurant & Cafe items, and 12 Street Food items (`is_available=false` by default, tombstones prevent recreating deleted defaults), bundled 56 square (`384×384`, `< 40 KB`) local WebP product photos under `frontend/public/catalog/`, and upgraded `RestaurantManagementPage.tsx` with category reordering, item reassignment before deleting non-empty categories, custom photo upload/replace/remove restoring bundled defaults, and inline stock/edit/delete controls.
+- **Staging & Hosting Readiness Hardening**:
+  - Added PostgreSQL `FOR UPDATE` row locking on parent `Restaurant` inside `seed_vendor_catalog()` to serialize concurrent direct seeding attempts.
+  - Added PostgreSQL connection pool sizing (`pool_size=5`, `max_overflow=10`, `pool_timeout=30`, `pool_recycle=1800`) in `backend/app/db/session.py` and a `no-store` `GET /ready` database readiness endpoint in `backend/app/api/health.py`.
+  - Added `render.yaml` (`bitelane-api` with `--proxy-headers` + separate persistent `bitelane-worker` running `python -m app.worker`) and `frontend/vercel.json` (SPA fallback rewrites + `/sw.js` cache headers).
+  - Expanded `test_migration_0017_postgres.py` to test the non-owner `postgres` validator branch against `realtime.messages` (`bitelane_realtime_menu_select`) alongside `test_health.py` readiness/pool checks.
+- **Verification boundary:** Verified locally against SQLite/Vitest mocks and isolated local Docker PostgreSQL 16.16. Staging Supabase (`dzrnmzouodvgwxeqcmzd`) remains untouched at `0016_pickup_completion_bypass` (`bitelane_realtime_menu_select` must be pre-created by an owner role in Supabase SQL Editor before applying `0017`–`0018`).
+
 ## 2026-12-18 — Phase K Pickup Bypass Hardening (Feature Branch)
 
 - Created `feature/phase-k-pickup-bypass-hardening` from the reviewed 22-file pickup-bypass implementation.
