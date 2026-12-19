@@ -49,6 +49,7 @@ EXPECTED_TABLES = {
     "restaurant_members",
     "menu_categories",
     "menu_items",
+    "menu_seed_tombstones",
     "orders",
     "order_items",
     "payments",

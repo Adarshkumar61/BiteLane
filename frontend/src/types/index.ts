@@ -142,7 +142,9 @@ export type RestaurantMenuItemCreate = {
   category_id: string | null
 }
 
-export type RestaurantMenuItemUpdate = Partial<RestaurantMenuItemCreate>
+export type RestaurantMenuItemUpdate = Partial<RestaurantMenuItemCreate> & {
+  is_available?: boolean
+}
 
 export type PublicRestaurant = {
   name: string

@@ -10,7 +10,10 @@ import {
   UtensilsCrossed,
 } from 'lucide-react'
 import { cn } from '@/lib/cn'
-import { matchDefaultMenuImage } from '@/lib/default-menu-images'
+import {
+  matchDefaultMenuImage,
+  matchFallbackSvgImage,
+} from '@/lib/default-menu-images'
 
 type ItemThumbnailProps = {
   imageUrl?: string | null
@@ -160,9 +163,10 @@ export function ItemThumbnail({
   itemName,
   sizeClass = 'h-20 w-20',
 }: ItemThumbnailProps) {
-  const defaultSrc = matchDefaultMenuImage(itemName, categoryName)
+  const defaultPhotoSrc = matchDefaultMenuImage(itemName, categoryName)
+  const fallbackSvgSrc = matchFallbackSvgImage(itemName, categoryName)
   const trimmedCustomUrl = imageUrl?.trim() || null
-  const scopeKey = `${trimmedCustomUrl ?? ''}|${defaultSrc}`
+  const scopeKey = `${trimmedCustomUrl ?? ''}|${defaultPhotoSrc}|${fallbackSvgSrc}`
   const [imageState, setImageState] = useState<{
     scopeKey: string
     failedSrcs: string[]
@@ -177,13 +181,17 @@ export function ItemThumbnail({
   const loadedSrc = imageState.scopeKey === scopeKey ? imageState.loadedSrc : null
 
   const visualKind = selectCategoryVisualKind(categoryName, itemName)
-  const activeSrc =
-    trimmedCustomUrl && !failedSrcs.includes(trimmedCustomUrl)
-      ? trimmedCustomUrl
-      : !failedSrcs.includes(defaultSrc)
-        ? defaultSrc
-        : null
-  const isLoaded = activeSrc !== null && (loadedSrc === activeSrc || activeSrc === defaultSrc)
+  const candidateSrcs = Array.from(
+    new Set(
+      [trimmedCustomUrl, defaultPhotoSrc, fallbackSvgSrc].filter(
+        (value): value is string => Boolean(value),
+      ),
+    ),
+  )
+  const activeSrc = candidateSrcs.find((src) => !failedSrcs.includes(src)) ?? null
+  const isLoaded =
+    activeSrc !== null &&
+    (loadedSrc === activeSrc || activeSrc.endsWith('.svg'))
 
   if (activeSrc) {
     return (
@@ -226,7 +234,7 @@ export function ItemThumbnail({
             })
           }
           className={cn(
-            'h-full w-full object-cover transition-opacity duration-150',
+            'aspect-square h-full w-full object-cover transition-opacity duration-150',
             isLoaded ? 'opacity-100' : 'opacity-0',
           )}
         />

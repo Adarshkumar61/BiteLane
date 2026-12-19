@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
@@ -11,7 +11,10 @@ import { PublicRestaurantPage } from '@/pages/PublicRestaurantPage'
 import { RestaurantManagementPage } from '@/pages/RestaurantManagementPage'
 import {
   createOrder,
+  createRestaurantCategory,
   createRestaurantMenuItem,
+  deleteRestaurantCategory,
+  deleteRestaurantMenuItem,
   deleteUnusedRestaurantMenuImage,
   fetchCurrentProfile,
   fetchHealth,
@@ -24,6 +27,8 @@ import {
   fetchRestaurantMenuItems,
   startPaymentAttempt,
   updateRestaurant,
+  updateRestaurantCategory,
+  updateRestaurantMenuItem,
   uploadRestaurantMenuImage,
 } from '@/lib/api'
 import { loadRazorpayCheckout, openRazorpayCheckout } from '@/lib/razorpay-checkout'
@@ -84,7 +89,10 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     createOrder: vi.fn(),
+    createRestaurantCategory: vi.fn(),
     createRestaurantMenuItem: vi.fn(),
+    deleteRestaurantCategory: vi.fn(),
+    deleteRestaurantMenuItem: vi.fn(),
     deleteUnusedRestaurantMenuImage: vi.fn(),
     fetchCurrentProfile: vi.fn(),
     fetchHealth: vi.fn(),
@@ -97,6 +105,8 @@ vi.mock('@/lib/api', async (importOriginal) => {
     fetchRestaurantMenuItems: vi.fn(),
     startPaymentAttempt: vi.fn(),
     updateRestaurant: vi.fn(),
+    updateRestaurantCategory: vi.fn(),
+    updateRestaurantMenuItem: vi.fn(),
     uploadRestaurantMenuImage: vi.fn(),
   }
 })
@@ -661,6 +671,216 @@ describe('Product Readiness Phase (Razorpay UX, Image Upload, Menu Realtime, Sch
         closed_days: ['sun'],
         timezone: 'Asia/Kolkata',
       })
+    })
+  })
+
+  it('supports full vendor category customization, item editing, photo removal, filtering, reassignment, and deletion', async () => {
+    const user = userEvent.setup()
+
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([
+      { id: 'rest-1', name: 'Campus Mart', vendor_type: 'shop', status: 'approved', role: 'owner' },
+    ])
+    vi.mocked(fetchRestaurant).mockResolvedValue({
+      id: 'rest-1',
+      name: 'Campus Mart',
+      slug: 'campus-mart',
+      vendor_type: 'shop',
+      description: 'Campus essentials',
+      address: 'Main Gate',
+      phone: null,
+      logo_url: null,
+      status: 'approved',
+      is_closed: false,
+      opening_time: null,
+      closing_time: null,
+      closed_days: [],
+      timezone: 'Asia/Kolkata',
+      is_open_now: true,
+      next_open_at: null,
+      created_at: '2026-12-12T07:00:00.000Z',
+      updated_at: '2026-12-12T07:00:00.000Z',
+    })
+    vi.mocked(fetchRestaurantCategories).mockResolvedValue([
+      {
+        id: 'cat-bev',
+        restaurant_id: 'rest-1',
+        name: 'Beverages',
+        display_order: 1,
+        is_active: true,
+      },
+      {
+        id: 'cat-snacks',
+        restaurant_id: 'rest-1',
+        name: 'Chips & Namkeen',
+        display_order: 2,
+        is_active: true,
+      },
+    ])
+    vi.mocked(fetchRestaurantMenuItems).mockResolvedValue([
+      {
+        id: 'item-1',
+        restaurant_id: 'rest-1',
+        category_id: 'cat-bev',
+        name: 'Milk Packet (500ml)',
+        description: 'Fresh dairy pack',
+        price: '38.00',
+        image_url: 'https://cdn.example.com/custom-milk.webp',
+        is_available: false,
+      },
+      {
+        id: 'item-2',
+        restaurant_id: 'rest-1',
+        category_id: 'cat-snacks',
+        name: 'Roasted Chana Pack',
+        description: 'Crunchy roasted chana',
+        price: '10.00',
+        image_url: '/catalog/roasted-chana.webp',
+        is_available: true,
+      },
+    ])
+
+    vi.mocked(createRestaurantCategory).mockResolvedValueOnce({
+      id: 'cat-fresh',
+      restaurant_id: 'rest-1',
+      name: 'Fruits & Fresh',
+      display_order: 3,
+      is_active: true,
+    })
+    vi.mocked(updateRestaurantCategory).mockImplementation(async (_rid, cid, changes) => ({
+      id: cid,
+      restaurant_id: 'rest-1',
+      name: changes.name ?? (cid === 'cat-snacks' ? 'Chips & Namkeen' : 'Beverages'),
+      display_order: changes.display_order ?? 1,
+      is_active: changes.is_active ?? true,
+    }))
+    vi.mocked(deleteRestaurantCategory).mockResolvedValueOnce(undefined)
+    vi.mocked(updateRestaurantMenuItem).mockResolvedValueOnce({
+      id: 'item-1',
+      restaurant_id: 'rest-1',
+      category_id: 'cat-snacks',
+      name: 'Amul Taaza Milk 500ml',
+      description: 'Chilled tetra pouch',
+      price: '39.00',
+      image_url: '/catalog/milk-38.webp',
+      is_available: true,
+    })
+    vi.mocked(deleteRestaurantMenuItem).mockResolvedValueOnce(undefined)
+
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider value={makeAuthValue(makeSession('owner-1'))}>
+          <MemoryRouter initialEntries={['/restaurants/rest-1']}>
+            <Routes>
+              <Route path="/restaurants/:restaurantId" element={<RestaurantManagementPage />} />
+            </Routes>
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    // 1. Reorder category using Up button.
+    const moveUpBtn = await screen.findByRole('button', { name: 'Move Chips & Namkeen up' })
+    await user.click(moveUpBtn)
+    await waitFor(() => {
+      expect(updateRestaurantCategory).toHaveBeenCalledWith('rest-1', 'cat-snacks', {
+        display_order: 1,
+      })
+    })
+
+    // 2. Create a new category.
+    await user.type(screen.getByLabelText('Category name'), 'Fruits & Fresh')
+    await user.click(screen.getByRole('button', { name: 'Add category' }))
+    await waitFor(() => {
+      expect(createRestaurantCategory).toHaveBeenCalledWith('rest-1', {
+        name: 'Fruits & Fresh',
+        display_order: 0,
+      })
+    })
+
+    // 3. Edit an item: rename, change price, description, category, mark In Stock, and remove custom photo.
+    const editButtons = screen.getAllByRole('button', { name: 'Edit' })
+    // Last Edit button corresponds to first item row after the category rows
+    const milkRow = screen.getByText('Milk Packet (500ml)').closest('li')
+    expect(milkRow).not.toBeNull()
+    await user.click(milkRow!.querySelector('button')!.closest('li')!.querySelectorAll('button')[0]!)
+    // Click the Edit button specifically inside the milk row
+    const milkEditBtn = Array.from(milkRow!.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Edit',
+    )!
+    await user.click(milkEditBtn)
+
+    const editHeading = await screen.findByText('Edit Milk Packet (500ml)')
+    const editForm = editHeading.parentElement!.querySelector('form')!
+    const nameInput = editForm.querySelectorAll('input')[0] as HTMLInputElement
+    expect(nameInput.value).toBe('Milk Packet (500ml)')
+    const priceInput = editForm.querySelector('input[type="number"]') as HTMLInputElement
+    const descInput = editForm.querySelector('textarea') as HTMLTextAreaElement
+    const catSelect = editForm.querySelector('select') as HTMLSelectElement
+    const stockCheckbox = Array.from(editForm.querySelectorAll('input[type="checkbox"]')).find(
+      (el) => el.closest('label')?.textContent?.includes('In Stock'),
+    ) as HTMLInputElement
+
+    await user.clear(nameInput)
+    await user.type(nameInput, 'Amul Taaza Milk 500ml')
+    await user.clear(priceInput)
+    await user.type(priceInput, '39')
+    await user.clear(descInput)
+    await user.type(descInput, 'Chilled tetra pouch')
+    await user.selectOptions(catSelect, 'cat-snacks')
+    await user.click(stockCheckbox)
+    await user.click(screen.getByRole('button', { name: 'Remove photo (use default)' }))
+    await user.click(editForm.querySelector('button[type="submit"]')!)
+
+    await waitFor(() => {
+      expect(updateRestaurantMenuItem).toHaveBeenCalledWith('rest-1', 'item-1', {
+        name: 'Amul Taaza Milk 500ml',
+        description: 'Chilled tetra pouch',
+        price: '39',
+        category_id: 'cat-snacks',
+        image_url: null,
+        is_available: true,
+      })
+    })
+    expect(editButtons.length).toBeGreaterThan(0)
+
+    // 4. Filter vendor menu items by category pill buttons and search text.
+    const filterGroup = screen.getByRole('group', { name: 'Filter vendor menu items by category' })
+    await user.click(within(filterGroup).getByRole('button', { name: /Chips & Namkeen/i }))
+    expect(screen.getByText('Roasted Chana Pack')).toBeInTheDocument()
+    const searchInput = screen.getByPlaceholderText('Search your menu items…')
+    await user.type(searchInput, 'Chana')
+    expect(screen.getByText('Roasted Chana Pack')).toBeInTheDocument()
+    await user.clear(searchInput)
+    await user.click(within(filterGroup).getByRole('button', { name: /All items/i }))
+
+    // 5. Reassign items when deleting a non-empty category.
+    const chipsCategoryRow = screen
+      .getAllByText('Chips & Namkeen')
+      .find((el) => el.tagName === 'P')!
+      .closest('li')!
+    const chipsDeleteBtn = Array.from(chipsCategoryRow.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Delete',
+    )!
+    await user.click(chipsDeleteBtn)
+    expect(await screen.findByText(/Reassign items to/i)).toBeInTheDocument()
+    await user.selectOptions(screen.getByLabelText(/Reassign items to/i), 'cat-bev')
+    await user.click(screen.getByRole('button', { name: /Move items & delete/i }))
+
+    await waitFor(() => {
+      expect(deleteRestaurantCategory).toHaveBeenCalledWith('rest-1', 'cat-snacks', {
+        reassignToCategoryId: 'cat-bev',
+      })
+    })
+
+    // 6. Delete a menu item with inline confirmation.
+    const chanaRow = screen.getByText('Roasted Chana Pack').closest('li')!
+    const chanaDeleteBtn = Array.from(chanaRow.querySelectorAll('button')).find(
+      (btn) => btn.textContent?.trim() === 'Delete',
+    )!
+    await user.click(chanaDeleteBtn)
+    await user.click(screen.getByRole('button', { name: 'Confirm delete' }))
+    await waitFor(() => {
+      expect(deleteRestaurantMenuItem).toHaveBeenCalledWith('rest-1', 'item-2')
     })
   })
 })

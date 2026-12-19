@@ -1,4 +1,4 @@
-import { useEffect, useState, type ChangeEvent, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useOptionalAuth } from '@/auth/AuthContext'
@@ -29,6 +29,7 @@ import {
 import {
   ALLOWED_MENU_IMAGE_MIME_TYPES,
   MAX_MENU_IMAGE_UPLOAD_BYTES,
+  isBundledDefaultMenuImage,
 } from '@/lib/default-menu-images'
 import type {
   MenuCategory,
@@ -44,7 +45,12 @@ type Operation =
   | { kind: 'profile'; changes: RestaurantProfileUpdate }
   | { kind: 'category-create'; category: MenuCategoryCreate }
   | { kind: 'category-update'; categoryId: string; changes: MenuCategoryUpdate }
-  | { kind: 'category-delete'; categoryId: string }
+  | {
+      kind: 'category-delete'
+      categoryId: string
+      reassignToCategoryId?: string | null
+      uncategorizeItems?: boolean
+    }
   | { kind: 'item-create'; item: RestaurantMenuItemCreate }
   | { kind: 'item-update'; itemId: string; changes: RestaurantMenuItemUpdate }
   | { kind: 'item-delete'; itemId: string }
@@ -243,6 +249,7 @@ function RestaurantProfileForm({
 
 function CategoryManager({
   categories,
+  items,
   canManage,
   disabled,
   onCreate,
@@ -250,6 +257,7 @@ function CategoryManager({
   onDelete,
 }: {
   categories: MenuCategory[]
+  items: RestaurantMenuItem[]
   canManage: boolean
   disabled: boolean
   onCreate: (category: MenuCategoryCreate, onSuccess: () => void) => void
@@ -258,13 +266,37 @@ function CategoryManager({
     changes: MenuCategoryUpdate,
     onSuccess?: () => void,
   ) => void
-  onDelete: (categoryId: string) => void
+  onDelete: (
+    categoryId: string,
+    options?: { reassignToCategoryId?: string | null; uncategorizeItems?: boolean },
+    onSuccess?: () => void,
+  ) => void
 }) {
   const [name, setName] = useState('')
   const [displayOrder, setDisplayOrder] = useState('0')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
   const [editOrder, setEditOrder] = useState('0')
+  const [deletingCategoryId, setDeletingCategoryId] = useState<string | null>(null)
+  const [reassignTarget, setReassignTarget] = useState<string>('uncategorized')
+
+  const sortedCategories = useMemo(
+    () =>
+      [...categories].sort(
+        (a, b) => a.display_order - b.display_order || a.name.localeCompare(b.name),
+      ),
+    [categories],
+  )
+
+  const itemCountByCategory = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const item of items) {
+      if (item.category_id) {
+        counts.set(item.category_id, (counts.get(item.category_id) ?? 0) + 1)
+      }
+    }
+    return counts
+  }, [items])
 
   function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -278,6 +310,7 @@ function CategoryManager({
   }
 
   function beginEdit(category: MenuCategory) {
+    setDeletingCategoryId(null)
     setEditingId(category.id)
     setEditName(category.name)
     setEditOrder(String(category.display_order))
@@ -295,12 +328,33 @@ function CategoryManager({
     )
   }
 
+  function moveCategory(index: number, direction: -1 | 1) {
+    const current = sortedCategories[index]
+    const neighbor = sortedCategories[index + direction]
+    if (!current || !neighbor) {
+      return
+    }
+    const nextOrder =
+      neighbor.display_order === current.display_order
+        ? Math.max(0, current.display_order + direction)
+        : neighbor.display_order
+    onUpdate(current.id, { display_order: nextOrder })
+  }
+
+  function beginDelete(category: MenuCategory) {
+    setEditingId(null)
+    setDeletingCategoryId(category.id)
+    const fallbackTarget =
+      sortedCategories.find((entry) => entry.id !== category.id)?.id ?? 'uncategorized'
+    setReassignTarget(fallbackTarget)
+  }
+
   return (
-    <section className="mt-8 rounded-2xl border border-line bg-card p-6">
+    <section className="mt-8 rounded-2xl border border-line bg-card p-4 sm:p-6">
       <h2 className="font-display text-2xl font-semibold">Menu categories</h2>
       {canManage ? (
         <form className="mt-5 flex flex-wrap items-end gap-3" onSubmit={create}>
-          <label className="min-w-52 flex-1 text-sm font-medium">
+          <label className="min-w-44 flex-1 text-sm font-medium">
             Category name
             <input
               className="mt-2 w-full rounded-xl border border-line bg-paper px-4 py-3"
@@ -311,7 +365,7 @@ function CategoryManager({
               disabled={disabled}
             />
           </label>
-          <label className="w-32 text-sm font-medium">
+          <label className="w-28 text-sm font-medium sm:w-32">
             Display order
             <input
               className="mt-2 w-full rounded-xl border border-line bg-paper px-3 py-3"
@@ -326,18 +380,21 @@ function CategoryManager({
           <Button type="submit" disabled={disabled}>Add category</Button>
         </form>
       ) : null}
-      {categories.length === 0 ? (
+      {sortedCategories.length === 0 ? (
         <p className="mt-5 text-ink-muted">No menu categories yet.</p>
       ) : (
         <ul className="mt-5 divide-y divide-line">
-          {categories.map((category) => (
+          {sortedCategories.map((category, index) => {
+            const count = itemCountByCategory.get(category.id) ?? 0
+            const otherCategories = sortedCategories.filter((entry) => entry.id !== category.id)
+            return (
             <li className="py-4" key={category.id}>
               {editingId === category.id ? (
                 <form
                   className="flex flex-wrap items-end gap-3"
                   onSubmit={(event) => saveEdit(event, category.id)}
                 >
-                  <label className="min-w-48 flex-1 text-sm">
+                  <label className="min-w-44 flex-1 text-sm">
                     Name
                     <input
                       className="mt-1 w-full rounded-lg border border-line bg-paper px-3 py-2"
@@ -361,45 +418,136 @@ function CategoryManager({
                     />
                   </label>
                   <Button type="submit" disabled={disabled}>Save</Button>
-                  <Button variant="ghost" onClick={() => setEditingId(null)}>Cancel</Button>
+                  <Button type="button" variant="ghost" onClick={() => setEditingId(null)}>Cancel</Button>
                 </form>
               ) : (
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <p className="font-semibold">{category.name}</p>
-                    <p className="text-sm text-ink-muted">
-                      Order {category.display_order} · {category.is_active ? 'Active' : 'Inactive'}
-                    </p>
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="break-words font-semibold">{category.name}</p>
+                      <p className="text-sm text-ink-muted">
+                        Order {category.display_order} · {category.is_active ? 'Active' : 'Inactive'} · {count}{' '}
+                        {count === 1 ? 'item' : 'items'}
+                      </p>
+                    </div>
+                    {canManage ? (
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          variant="ghost"
+                          className="min-h-9 px-2.5 py-1 text-xs"
+                          aria-label={`Move ${category.name} up`}
+                          disabled={disabled || index === 0}
+                          onClick={() => moveCategory(index, -1)}
+                        >
+                          ↑
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          className="min-h-9 px-2.5 py-1 text-xs"
+                          aria-label={`Move ${category.name} down`}
+                          disabled={disabled || index === sortedCategories.length - 1}
+                          onClick={() => moveCategory(index, 1)}
+                        >
+                          ↓
+                        </Button>
+                        <Button variant="ghost" disabled={disabled} onClick={() => beginEdit(category)}>
+                          Edit
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          disabled={disabled}
+                          onClick={() => onUpdate(category.id, { is_active: !category.is_active })}
+                        >
+                          {category.is_active ? 'Deactivate' : 'Reactivate'}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          disabled={disabled}
+                          onClick={() => beginDelete(category)}
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    ) : null}
                   </div>
-                  {canManage ? (
-                    <div className="flex flex-wrap gap-2">
-                      <Button variant="ghost" disabled={disabled} onClick={() => beginEdit(category)}>
-                        Edit
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        disabled={disabled}
-                        onClick={() => onUpdate(category.id, { is_active: !category.is_active })}
-                      >
-                        {category.is_active ? 'Deactivate' : 'Reactivate'}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        disabled={disabled}
-                        onClick={() => {
-                          if (window.confirm(`Delete ${category.name}?`)) {
-                            onDelete(category.id)
-                          }
-                        }}
-                      >
-                        Delete
-                      </Button>
+                  {deletingCategoryId === category.id && canManage ? (
+                    <div className="mt-3 space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
+                      {count > 0 ? (
+                        <>
+                          <p className="font-medium">
+                            {category.name} has {count} {count === 1 ? 'item' : 'items'}. Choose where to move them before deleting this category:
+                          </p>
+                          <label className="block text-xs font-semibold">
+                            Reassign items to
+                            <select
+                              className="mt-1 w-full rounded-lg border border-amber-300 bg-card px-3 py-2 text-sm text-ink"
+                              value={reassignTarget}
+                              onChange={(event) => setReassignTarget(event.target.value)}
+                              disabled={disabled}
+                            >
+                              {otherCategories.map((entry) => (
+                                <option key={entry.id} value={entry.id}>
+                                  {entry.name}
+                                </option>
+                              ))}
+                              <option value="uncategorized">Uncategorized</option>
+                            </select>
+                          </label>
+                          <div className="flex flex-wrap gap-2">
+                            <Button
+                              disabled={disabled}
+                              onClick={() =>
+                                onDelete(
+                                  category.id,
+                                  reassignTarget === 'uncategorized'
+                                    ? { uncategorizeItems: true }
+                                    : { reassignToCategoryId: reassignTarget },
+                                  () => setDeletingCategoryId(null),
+                                )
+                              }
+                            >
+                              Move items &amp; delete
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              disabled={disabled}
+                              onClick={() => setDeletingCategoryId(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <p className="font-medium">
+                            Delete empty category {category.name}?
+                          </p>
+                          <div className="flex flex-wrap gap-2">
+                            <Button
+                              disabled={disabled}
+                              onClick={() =>
+                                onDelete(category.id, undefined, () => setDeletingCategoryId(null))
+                              }
+                            >
+                              Confirm delete
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              disabled={disabled}
+                              onClick={() => setDeletingCategoryId(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        </>
+                      )}
                     </div>
                   ) : null}
-                </div>
+                </>
               )}
             </li>
-          ))}
+            )
+          })}
         </ul>
       )}
     </section>
@@ -418,7 +566,10 @@ function MenuItemForm({
   item?: RestaurantMenuItem
   categories: MenuCategory[]
   disabled: boolean
-  onSave: (changes: RestaurantMenuItemCreate, onSuccess: () => void) => Promise<void>
+  onSave: (
+    changes: RestaurantMenuItemCreate & { is_available?: boolean },
+    onSuccess: () => void,
+  ) => Promise<void>
   onCancel?: () => void
 }) {
   const [name, setName] = useState(item?.name ?? '')
@@ -426,6 +577,7 @@ function MenuItemForm({
   const [price, setPrice] = useState(item?.price ?? '')
   const [imageUrl, setImageUrl] = useState(item?.image_url ?? '')
   const [categoryId, setCategoryId] = useState(item?.category_id ?? '')
+  const [isAvailable, setIsAvailable] = useState(item?.is_available ?? false)
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [imageError, setImageError] = useState<string | null>(null)
@@ -502,6 +654,7 @@ function MenuItemForm({
           price: price.trim(),
           image_url: resolvedImageUrl,
           category_id: categoryId || null,
+          ...(item ? { is_available: isAvailable } : {}),
         },
         () => {
           clearSelectedFile()
@@ -523,7 +676,7 @@ function MenuItemForm({
 
   const busy = disabled || uploadingImage
   const hasCustomOrPendingImage = Boolean(
-    previewUrl || (imageUrl.trim() && !imageUrl.trim().startsWith('/images/defaults/')),
+    previewUrl || (imageUrl.trim() && !isBundledDefaultMenuImage(imageUrl)),
   )
 
   return (
@@ -579,6 +732,17 @@ function MenuItemForm({
           ))}
         </select>
       </label>
+      {item ? (
+        <label className="flex items-center gap-2.5 self-end rounded-lg border border-line bg-paper px-3 py-2.5 text-sm font-medium">
+          <input
+            type="checkbox"
+            checked={isAvailable}
+            onChange={(event) => setIsAvailable(event.target.checked)}
+            disabled={busy}
+          />
+          In Stock (visible &amp; orderable)
+        </label>
+      ) : null}
       <div className="space-y-2 sm:col-span-2">
         <div className="flex flex-wrap items-center gap-4 rounded-xl border border-line bg-paper p-3">
           <ItemThumbnail
@@ -680,11 +844,45 @@ function MenuItemManager({
   onAvailability: (itemId: string, isAvailable: boolean) => void
 }) {
   const [editingId, setEditingId] = useState<string | null>(null)
+  const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null)
+  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all')
+  const [itemSearch, setItemSearch] = useState('')
+
+  const sortedCategories = useMemo(
+    () =>
+      [...categories].sort(
+        (a, b) => a.display_order - b.display_order || a.name.localeCompare(b.name),
+      ),
+    [categories],
+  )
+  const uncategorizedCount = useMemo(
+    () => items.filter((item) => !item.category_id).length,
+    [items],
+  )
+  const normalizedSearch = itemSearch.trim().toLowerCase()
+  const filteredItems = useMemo(() => {
+    return items.filter((item) => {
+      if (selectedCategoryFilter === 'uncategorized' && item.category_id !== null) {
+        return false
+      }
+      if (
+        selectedCategoryFilter !== 'all' &&
+        selectedCategoryFilter !== 'uncategorized' &&
+        item.category_id !== selectedCategoryFilter
+      ) {
+        return false
+      }
+      if (!normalizedSearch) {
+        return true
+      }
+      return `${item.name} ${item.description ?? ''}`.toLowerCase().includes(normalizedSearch)
+    })
+  }, [items, normalizedSearch, selectedCategoryFilter])
 
   return (
     <section
       id="availability"
-      className="mt-8 scroll-mt-28 rounded-2xl border border-line bg-card p-6"
+      className="mt-8 scroll-mt-28 rounded-2xl border border-line bg-card p-4 sm:p-6"
     >
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="font-display text-2xl font-semibold">
@@ -699,24 +897,77 @@ function MenuItemManager({
           <h3 className="mb-4 font-semibold">Add an item</h3>
           <MenuItemForm
             restaurantId={restaurantId}
-            categories={categories}
+            categories={sortedCategories}
             disabled={disabled}
             onSave={onCreate}
           />
         </div>
       ) : null}
+      {items.length > 0 ? (
+        <div className="mt-5 space-y-3 border-b border-line pb-4">
+          <div
+            className="flex flex-wrap gap-2"
+            role="group"
+            aria-label="Filter vendor menu items by category"
+          >
+            <Button
+              variant={selectedCategoryFilter === 'all' ? 'primary' : 'ghost'}
+              className="min-h-9 px-3 py-1.5 text-xs"
+              onClick={() => setSelectedCategoryFilter('all')}
+            >
+              All items ({items.length})
+            </Button>
+            {sortedCategories.map((category) => {
+              const count = items.filter((entry) => entry.category_id === category.id).length
+              return (
+                <Button
+                  key={category.id}
+                  variant={selectedCategoryFilter === category.id ? 'primary' : 'ghost'}
+                  className="min-h-9 px-3 py-1.5 text-xs"
+                  onClick={() => setSelectedCategoryFilter(category.id)}
+                >
+                  {category.name} ({count})
+                </Button>
+              )
+            })}
+            {uncategorizedCount > 0 ? (
+              <Button
+                variant={selectedCategoryFilter === 'uncategorized' ? 'primary' : 'ghost'}
+                className="min-h-9 px-3 py-1.5 text-xs"
+                onClick={() => setSelectedCategoryFilter('uncategorized')}
+              >
+                Uncategorized ({uncategorizedCount})
+              </Button>
+            ) : null}
+          </div>
+          <label className="block max-w-sm">
+            <span className="sr-only">Search vendor menu items</span>
+            <input
+              type="search"
+              placeholder="Search your menu items…"
+              value={itemSearch}
+              onChange={(event) => setItemSearch(event.target.value)}
+              className="w-full rounded-full border border-line bg-paper px-4 py-2 text-sm text-ink placeholder:text-ink-muted"
+            />
+          </label>
+        </div>
+      ) : null}
       {items.length === 0 ? (
         <p className="mt-5 text-ink-muted">No menu items yet.</p>
+      ) : filteredItems.length === 0 ? (
+        <p className="mt-5 text-sm text-ink-muted">
+          No menu items match the selected category or search filter.
+        </p>
       ) : (
         <ul className="divide-y divide-line">
-          {items.map((item) => {
+          {filteredItems.map((item) => {
             const categoryName =
               categories.find((category) => category.id === item.category_id)?.name ??
               'Uncategorized'
             return (
               <li
                 className={`py-5 transition ${
-                  item.is_available ? '' : 'rounded-xl bg-paper/70 px-3 opacity-65'
+                  item.is_available ? '' : 'rounded-xl bg-paper/70 px-3 opacity-80'
                 }`}
                 key={item.id}
               >
@@ -731,10 +982,11 @@ function MenuItemManager({
                         item.price,
                         item.image_url,
                         item.category_id,
+                        item.is_available,
                       ])}
                       restaurantId={restaurantId}
                       item={item}
-                      categories={categories}
+                      categories={sortedCategories}
                       disabled={disabled}
                       onSave={(changes, onSuccess) =>
                         onUpdate(item.id, changes, () => {
@@ -746,8 +998,8 @@ function MenuItemManager({
                     />
                   </>
                 ) : (
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div className="flex min-w-0 flex-1 items-start gap-4">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+                    <div className="flex min-w-0 flex-1 items-start gap-3 sm:gap-4">
                       <ItemThumbnail
                         imageUrl={item.image_url}
                         categoryName={categoryName}
@@ -755,7 +1007,7 @@ function MenuItemManager({
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="font-semibold">{item.name}</h3>
+                          <h3 className="break-words font-semibold">{item.name}</h3>
                           {item.is_available ? (
                             <span className="rounded-full border border-sage/30 bg-sage/10 px-2.5 py-0.5 text-xs font-semibold text-sage">
                               In Stock
@@ -767,9 +1019,9 @@ function MenuItemManager({
                           )}
                         </div>
                         {item.description ? (
-                          <p className="mt-1 text-sm text-ink-muted">{item.description}</p>
+                          <p className="mt-1 break-words text-sm text-ink-muted">{item.description}</p>
                         ) : null}
-                        <p className="mt-1 text-sm font-medium">₹{item.price}</p>
+                        <p className="mt-1 text-sm font-medium tabular-nums">₹{item.price}</p>
                         <p className="text-sm text-ink-muted">Category: {categoryName}</p>
                       </div>
                     </div>
@@ -786,25 +1038,42 @@ function MenuItemManager({
                           <Button
                             variant="ghost"
                             disabled={disabled}
-                            onClick={() => setEditingId(item.id)}
+                            onClick={() => {
+                              setConfirmingDeleteId(null)
+                              setEditingId(item.id)
+                            }}
                           >
                             Edit
                           </Button>
-                          <Button
-                            variant="ghost"
-                            disabled={disabled}
-                            onClick={() => {
-                              if (
-                                window.confirm(
-                                  `Delete ${item.name}? Historical order details will be preserved.`,
-                                )
-                              ) {
-                                onDelete(item.id)
-                              }
-                            }}
-                          >
-                            Delete
-                          </Button>
+                          {confirmingDeleteId === item.id ? (
+                            <>
+                              <Button
+                                variant="secondary"
+                                disabled={disabled}
+                                onClick={() => {
+                                  setConfirmingDeleteId(null)
+                                  onDelete(item.id)
+                                }}
+                              >
+                                Confirm delete
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                disabled={disabled}
+                                onClick={() => setConfirmingDeleteId(null)}
+                              >
+                                Cancel
+                              </Button>
+                            </>
+                          ) : (
+                            <Button
+                              variant="ghost"
+                              disabled={disabled}
+                              onClick={() => setConfirmingDeleteId(item.id)}
+                            >
+                              Delete
+                            </Button>
+                          )}
                         </>
                       ) : null}
                     </div>
@@ -860,7 +1129,10 @@ export function RestaurantManagementPage() {
             operation.changes,
           )
         case 'category-delete':
-          return deleteRestaurantCategory(restaurantId, operation.categoryId)
+          return deleteRestaurantCategory(restaurantId, operation.categoryId, {
+            reassignToCategoryId: operation.reassignToCategoryId,
+            uncategorizeItems: operation.uncategorizeItems,
+          })
         case 'item-create':
           return createRestaurantMenuItem(restaurantId, operation.item)
         case 'item-update':
@@ -934,6 +1206,9 @@ export function RestaurantManagementPage() {
         await Promise.all([
           queryClient.invalidateQueries({
             queryKey: ['restaurant', userId, restaurantId, 'categories'],
+          }),
+          queryClient.invalidateQueries({
+            queryKey: ['restaurant', userId, restaurantId, 'items'],
           }),
           queryClient.invalidateQueries({ queryKey: ['public-restaurant'] }),
         ])
@@ -1073,6 +1348,7 @@ export function RestaurantManagementPage() {
               <>
                 <CategoryManager
                   categories={categoriesQuery.data}
+                  items={itemsQuery.data}
                   canManage={membership.role !== 'staff'}
                   disabled={mutation.isPending}
                   onCreate={(category, onSuccess) =>
@@ -1089,8 +1365,17 @@ export function RestaurantManagementPage() {
                       onSuccess,
                     )
                   }
-                  onDelete={(categoryId) =>
-                    run({ kind: 'category-delete', categoryId }, 'Category deleted.')
+                  onDelete={(categoryId, options, onSuccess) =>
+                    run(
+                      {
+                        kind: 'category-delete',
+                        categoryId,
+                        reassignToCategoryId: options?.reassignToCategoryId,
+                        uncategorizeItems: options?.uncategorizeItems,
+                      },
+                      'Category deleted.',
+                      onSuccess,
+                    )
                   }
                 />
                 <MenuItemManager

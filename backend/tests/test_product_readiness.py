@@ -184,7 +184,7 @@ def test_create_and_reset_menu_item_assigns_curated_default_image_and_validates_
         },
     )
     assert chai.status_code == 201
-    assert chai.json()["image_url"] == "/images/defaults/chai-coffee.svg"
+    assert chai.json()["image_url"] == "/catalog/masala-chai.webp"
 
     # Unmatched item inside a known category inherits category default.
     cola = client.post(
@@ -197,7 +197,7 @@ def test_create_and_reset_menu_item_assigns_curated_default_image_and_validates_
         },
     )
     assert cola.status_code == 201
-    assert cola.json()["image_url"] == "/images/defaults/beverages.svg"
+    assert cola.json()["image_url"] == "/catalog/cola-bottle.webp"
 
     # Rejects javascript: or arbitrary unapproved relative paths.
     for bad_url in ("javascript:alert(1)", "/arbitrary/local/path.png"):
@@ -224,7 +224,7 @@ def test_create_and_reset_menu_item_assigns_curated_default_image_and_validates_
         json={"image_url": None},
     )
     assert reset_res.status_code == 200
-    assert reset_res.json()["image_url"] == "/images/defaults/chai-coffee.svg"
+    assert reset_res.json()["image_url"] == "/catalog/masala-chai.webp"
 
 
 def test_menu_image_upload_validation_permissions_replacement_and_orphan_cleanup(

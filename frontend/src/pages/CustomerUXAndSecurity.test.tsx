@@ -183,32 +183,36 @@ describe('Customer UI/UX upgrades: ADD stepper, sticky cart bar, thumbnails, and
     fireEvent.load(img)
     expect(container.querySelector('.animate-pulse')).toBeNull()
 
-    // Broken custom URL falls back cleanly to local matched BiteLane default image.
+    // Broken custom URL falls back cleanly to local bundled product photo -> category SVG fallback -> Lucide icon.
     fireEvent.error(img)
-    const defaultImg = container.querySelector('img')!
-    expect(defaultImg).not.toBeNull()
-    expect(defaultImg).toHaveAttribute('src', '/images/defaults/maggi-noodles.svg')
+    const bundledPhoto = container.querySelector('img')!
+    expect(bundledPhoto).not.toBeNull()
+    expect(bundledPhoto).toHaveAttribute('src', '/catalog/masala-maggi.webp')
 
-    // Secondary error on local default asset safely renders Lucide icon fallback without infinite loop.
-    fireEvent.error(defaultImg)
+    fireEvent.error(bundledPhoto)
+    const defaultSvg = container.querySelector('img')!
+    expect(defaultSvg).toHaveAttribute('src', '/images/defaults/maggi-noodles.svg')
+
+    // Tertiary error on local default SVG safely renders Lucide icon fallback without infinite loop.
+    fireEvent.error(defaultSvg)
     expect(container.querySelector('img')).toBeNull()
     expect(container.querySelector('svg')).not.toBeNull()
 
     // Curated local default image paths match across product groups when imageUrl is null.
     const defaultPathCases: Array<[string, string, string]> = [
-      ['Biscuits & Chocolates', 'Britannia Good Day', '/images/defaults/biscuits-chocolates.svg'],
-      ['Maggi, Chai & Hot Snacks', 'Hot Prepared Masala Maggi', '/images/defaults/maggi-noodles.svg'],
-      ['Maggi, Chai & Hot Snacks', 'Masala Chai', '/images/defaults/chai-coffee.svg'],
-      ['Chaat & Snacks', 'Pani Puri Chaat', '/images/defaults/street-food.svg'],
-      ['Soaps & Daily Essentials', 'Dettol Soap', '/images/defaults/essentials.svg'],
-      ['Beverages', 'Diet Coke Can', '/images/defaults/beverages.svg'],
+      ['Biscuits & Chocolates', 'Britannia Good Day', '/catalog/biscuit-pack.webp'],
+      ['Maggi, Chai & Hot Snacks', 'Hot Prepared Masala Maggi', '/catalog/masala-maggi.webp'],
+      ['Maggi, Chai & Hot Snacks', 'Masala Chai', '/catalog/masala-chai.webp'],
+      ['Chaat & Snacks', 'Pani Puri Chaat', '/catalog/pani-puri.webp'],
+      ['Soaps & Daily Essentials', 'Dettol Soap', '/catalog/bath-soap.webp'],
+      ['Beverages', 'Diet Coke Can', '/catalog/diet-coke.webp'],
     ]
     for (const [categoryName, itemName, expectedSrc] of defaultPathCases) {
       rerender(<ItemThumbnail imageUrl={null} categoryName={categoryName} itemName={itemName} />)
       expect(container.querySelector('img')).toHaveAttribute('src', expectedSrc)
     }
 
-    // Icon badge styling still matches when default image also errors.
+    // Icon badge styling still matches when both photo default and SVG default error.
     const iconCases: Array<[string, string, string]> = [
       ['Biscuits & Chocolates', 'Britannia Good Day', 'bg-yellow-50'],
       ['Maggi, Chai & Hot Snacks', 'Hot Prepared Masala Maggi', 'bg-orange-50'],
@@ -219,6 +223,10 @@ describe('Customer UI/UX upgrades: ADD stepper, sticky cart bar, thumbnails, and
     ]
     for (const [categoryName, itemName, expectedClass] of iconCases) {
       rerender(<ItemThumbnail imageUrl={null} categoryName={categoryName} itemName={itemName} />)
+      // 1st error switches from /catalog/*.webp to /images/defaults/*.svg fallback
+      fireEvent.error(container.querySelector('img')!)
+      expect(container.querySelector('img')?.getAttribute('src')).toMatch(/^\/images\/defaults\//)
+      // 2nd error falls back to Lucide icon badge
       fireEvent.error(container.querySelector('img')!)
       expect(container.firstElementChild?.className).toContain(expectedClass)
       expect(container.querySelector('svg')).not.toBeNull()

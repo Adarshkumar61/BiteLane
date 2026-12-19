@@ -645,9 +645,20 @@ export function updateRestaurantCategory(
 export function deleteRestaurantCategory(
   restaurantId: string,
   categoryId: string,
+  options?: {
+    reassignToCategoryId?: string | null
+    uncategorizeItems?: boolean
+  },
 ): Promise<void> {
+  const params = new URLSearchParams()
+  if (options?.reassignToCategoryId) {
+    params.set('reassign_to_category_id', options.reassignToCategoryId)
+  } else if (options?.uncategorizeItems) {
+    params.set('uncategorize_items', 'true')
+  }
+  const suffix = params.toString() ? `?${params.toString()}` : ''
   return authenticatedRequest<void>(
-    `/restaurants/${encodeURIComponent(restaurantId)}/menu/categories/${encodeURIComponent(categoryId)}`,
+    `/restaurants/${encodeURIComponent(restaurantId)}/menu/categories/${encodeURIComponent(categoryId)}${suffix}`,
     { method: 'DELETE' },
   )
 }

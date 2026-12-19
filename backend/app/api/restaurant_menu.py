@@ -5,7 +5,8 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, TypeAdapter, field_validator
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -16,11 +17,19 @@ from app.auth.dependencies import (
 )
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
-from app.models import MenuCategory, MenuItem, Restaurant, RestaurantMember, RestaurantStatus
+from app.models import (
+    MenuCategory,
+    MenuItem,
+    MenuSeedTombstone,
+    Restaurant,
+    RestaurantMember,
+    RestaurantStatus,
+)
 from app.services.default_menu_images import (
     is_default_menu_image,
     match_default_menu_image,
 )
+from app.services.vendor_catalog import get_seeded_default_image
 from app.services.menu_images import (
     MENU_IMAGES_BUCKET,
     HttpSupabaseMenuImageStorageClient,
@@ -186,6 +195,7 @@ class MenuItemUpdate(BaseModel):
     )
     image_url: Optional[str] = Field(default=None, max_length=2048)
     category_id: Optional[UUID] = None
+    is_available: Optional[bool] = None
 
     @field_validator("image_url")
     @classmethod
@@ -348,31 +358,113 @@ def update_category(
     return category
 
 
+def _record_seed_tombstone(
+    db: Session,
+    *,
+    restaurant_id: UUID,
+    entity_type: str,
+    seed_key: Optional[str],
+) -> None:
+    if not seed_key:
+        return
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(
+            pg_insert(MenuSeedTombstone)
+            .values(
+                restaurant_id=restaurant_id,
+                entity_type=entity_type,
+                seed_key=seed_key,
+            )
+            .on_conflict_do_nothing(
+                index_elements=["restaurant_id", "entity_type", "seed_key"]
+            )
+        )
+        return
+    existing = db.scalar(
+        select(MenuSeedTombstone.id).where(
+            MenuSeedTombstone.restaurant_id == restaurant_id,
+            MenuSeedTombstone.entity_type == entity_type,
+            MenuSeedTombstone.seed_key == seed_key,
+        )
+    )
+    if existing is None:
+        db.add(
+            MenuSeedTombstone(
+                restaurant_id=restaurant_id,
+                entity_type=entity_type,
+                seed_key=seed_key,
+            )
+        )
+
+
 @router.delete("/categories/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_category(
     restaurant_id: UUID,
     category_id: UUID,
+    reassign_to_category_id: Optional[UUID] = Query(default=None),
+    uncategorize_items: bool = Query(default=False),
     _membership: RestaurantMember = Depends(get_approved_restaurant_owner_or_manager),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> None:
-    has_items = db.scalar(
-        select(MenuItem.id)
-        .where(
-            MenuItem.restaurant_id == restaurant_id,
-            MenuItem.category_id == category_id,
-        )
-        .limit(1)
-    )
-    if has_items is not None:
+    if reassign_to_category_id is not None and uncategorize_items:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "The category still contains menu items. "
-                "Reassign or uncategorize them first."
-            ),
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Choose either a target category or uncategorize_items, not both.",
+        )
+    if reassign_to_category_id is not None and reassign_to_category_id == category_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Cannot reassign items to the category being deleted.",
         )
 
+    category = _get_category(db, restaurant_id, category_id)
+    if reassign_to_category_id is not None:
+        _get_category(db, restaurant_id, reassign_to_category_id)
+        db.execute(
+            update(MenuItem)
+            .where(
+                MenuItem.restaurant_id == restaurant_id,
+                MenuItem.category_id == category_id,
+            )
+            .values(category_id=reassign_to_category_id)
+            .execution_options(synchronize_session=False)
+        )
+    elif uncategorize_items:
+        db.execute(
+            update(MenuItem)
+            .where(
+                MenuItem.restaurant_id == restaurant_id,
+                MenuItem.category_id == category_id,
+            )
+            .values(category_id=None)
+            .execution_options(synchronize_session=False)
+        )
+    else:
+        has_items = db.scalar(
+            select(MenuItem.id)
+            .where(
+                MenuItem.restaurant_id == restaurant_id,
+                MenuItem.category_id == category_id,
+            )
+            .limit(1)
+        )
+        if has_items is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "The category still contains menu items. "
+                    "Reassign or uncategorize them first."
+                ),
+            )
+
     try:
+        _record_seed_tombstone(
+            db,
+            restaurant_id=restaurant_id,
+            entity_type="category",
+            seed_key=category.seed_key,
+        )
         result = db.execute(
             delete(MenuCategory)
             .where(
@@ -400,6 +492,13 @@ def delete_category(
     except SQLAlchemyError:
         db.rollback()
         raise
+
+    _emit_menu_update(
+        db,
+        restaurant_id=restaurant_id,
+        settings=settings,
+        event_name="menu.updated",
+    )
 
 
 @router.get("/items", response_model=list[MenuItemResponse])
@@ -539,7 +638,7 @@ def update_menu_item(
     settings: Settings = Depends(get_settings),
 ) -> MenuItem:
     values = changes.model_dump(exclude_unset=True)
-    _reject_null_patch_values(values, {"name", "price"})
+    _reject_null_patch_values(values, {"name", "price", "is_available"})
     category: Optional[MenuCategory] = None
     if "category_id" in values and values["category_id"] is not None:
         category = _get_category(db, restaurant_id, values["category_id"])
@@ -562,7 +661,7 @@ def update_menu_item(
                     )
                 )
             restaurant = db.get(Restaurant, restaurant_id)
-            item.image_url = match_default_menu_image(
+            item.image_url = get_seeded_default_image(item.seed_key) or match_default_menu_image(
                 item.name,
                 category_name=category.name if category is not None else None,
                 vendor_type=restaurant.vendor_type if restaurant is not None else None,
@@ -607,6 +706,12 @@ def delete_menu_item(
     item = _get_menu_item(db, restaurant_id, item_id)
     previous_image_url = item.image_url
     deleted_item_id = item.id
+    _record_seed_tombstone(
+        db,
+        restaurant_id=restaurant_id,
+        entity_type="item",
+        seed_key=item.seed_key,
+    )
     db.delete(item)
     _commit_write(db, "The menu item could not be deleted.")
     if previous_image_url:

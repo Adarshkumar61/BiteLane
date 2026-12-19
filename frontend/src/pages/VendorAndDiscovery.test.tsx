@@ -248,9 +248,17 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
     expect(images).toHaveLength(2)
     expect(images[0]).toHaveAttribute('loading', 'lazy')
     expect(images[0]).toHaveAttribute('decoding', 'async')
+    expect(images[0]).toHaveClass('aspect-square', 'object-cover')
     expect(images[0]).toHaveAttribute('src', 'https://broken.invalid/maggi.jpg')
-    expect(images[1]).toHaveAttribute('src', '/images/defaults/chai-coffee.svg')
+    expect(images[1]).toHaveAttribute('src', '/catalog/masala-chai.webp')
     fireEvent.error(images[0])
+    await waitFor(() => {
+      expect(container.querySelectorAll('img')[0]).toHaveAttribute(
+        'src',
+        '/catalog/masala-maggi.webp',
+      )
+    })
+    fireEvent.error(container.querySelectorAll('img')[0])
     await waitFor(() => {
       expect(container.querySelectorAll('img')[0]).toHaveAttribute(
         'src',

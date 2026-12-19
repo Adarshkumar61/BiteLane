@@ -321,6 +321,14 @@ class MenuCategory(TimestampMixin, Base):
             name="ck_menu_categories_display_order_nonnegative",
         ),
         Index("ix_menu_categories_restaurant_order", "restaurant_id", "display_order"),
+        Index(
+            "uq_menu_categories_restaurant_seed_key",
+            "restaurant_id",
+            "seed_key",
+            unique=True,
+            postgresql_where=text("seed_key IS NOT NULL"),
+            sqlite_where=text("seed_key IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -329,6 +337,7 @@ class MenuCategory(TimestampMixin, Base):
         ForeignKey("restaurants.id", ondelete="CASCADE"),
         nullable=False,
     )
+    seed_key: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     display_order: Mapped[int] = mapped_column(
         Integer,
@@ -358,6 +367,14 @@ class MenuItem(TimestampMixin, Base):
         CheckConstraint("price >= 0", name="ck_menu_items_price_nonnegative"),
         Index("ix_menu_items_restaurant_available", "restaurant_id", "is_available"),
         Index("ix_menu_items_category_id", "category_id"),
+        Index(
+            "uq_menu_items_restaurant_seed_key",
+            "restaurant_id",
+            "seed_key",
+            unique=True,
+            postgresql_where=text("seed_key IS NOT NULL"),
+            sqlite_where=text("seed_key IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -370,6 +387,7 @@ class MenuItem(TimestampMixin, Base):
         Uuid(as_uuid=True),
         nullable=True,
     )
+    seed_key: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(String)
     price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
@@ -387,6 +405,35 @@ class MenuItem(TimestampMixin, Base):
         foreign_keys=[category_id],
     )
     order_items: Mapped[list[OrderItem]] = relationship(back_populates="menu_item")
+
+
+class MenuSeedTombstone(Base):
+    __tablename__ = "menu_seed_tombstones"
+    __table_args__ = (
+        UniqueConstraint(
+            "restaurant_id",
+            "entity_type",
+            "seed_key",
+            name="uq_menu_seed_tombstones_rest_entity_key",
+        ),
+        CheckConstraint(
+            "entity_type IN ('category', 'item')",
+            name="ck_menu_seed_tombstones_entity_type",
+        ),
+        Index("ix_menu_seed_tombstones_restaurant", "restaurant_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    entity_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    seed_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    deleted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 
 
 class Order(TimestampMixin, Base):
