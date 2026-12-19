@@ -127,29 +127,39 @@ def _preflight(bind) -> None:
     # customer, restaurant, and public-menu SELECT policies. Do not silently
     # harden the base tables if their dependent Realtime policies are absent.
     if bind.execute(sa.text("SELECT to_regclass('realtime.messages')")).scalar_one():
-        policies = set(
-            bind.execute(
-                sa.text(
-                    """
-                    SELECT policyname
-                    FROM pg_policies
-                    WHERE schemaname = 'realtime'
-                      AND tablename = 'messages'
-                    """
-                )
-            ).scalars().all()
-        )
-        required_policies = {
-            "bitelane_realtime_customer_select",
-            "bitelane_realtime_restaurant_select",
-            "bitelane_realtime_menu_select",
-        }
-        missing_policies = sorted(required_policies - policies)
-        if missing_policies:
-            raise RuntimeError(
-                "Migration 0019 requires the existing Realtime policies: "
-                + ", ".join(missing_policies)
+        policy_rows = bind.execute(
+            sa.text(
+                """
+                SELECT policyname, permissive, roles, cmd
+                FROM pg_policies
+                WHERE schemaname = 'realtime'
+                  AND tablename = 'messages'
+                """
             )
+        ).mappings().all()
+        expected_policies = {
+            "bitelane_realtime_customer_select": {"authenticated"},
+            "bitelane_realtime_restaurant_select": {"authenticated"},
+            "bitelane_realtime_menu_select": {"anon", "authenticated"},
+        }
+        actual_names = {row["policyname"] for row in policy_rows}
+        if actual_names != set(expected_policies):
+            raise RuntimeError(
+                "Migration 0019 requires exactly the documented three "
+                "Realtime SELECT policies; found: " + ", ".join(sorted(actual_names))
+            )
+        for row in policy_rows:
+            expected_roles = expected_policies[row["policyname"]]
+            actual_roles = set(row["roles"] or [])
+            if (
+                row["permissive"] != "PERMISSIVE"
+                or row["cmd"] != "SELECT"
+                or actual_roles != expected_roles
+            ):
+                raise RuntimeError(
+                    "Migration 0019 found an unexpected Realtime policy definition: "
+                    + row["policyname"]
+                )
 
 
 def upgrade() -> None:
