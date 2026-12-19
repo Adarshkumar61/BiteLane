@@ -194,16 +194,14 @@ def upgrade() -> None:
 
     # Minimal read access required by the existing Realtime authorization
     # policies. No client INSERT/UPDATE/DELETE/ALL policies are created.
+    op.execute("GRANT SELECT ON TABLE public.profiles TO authenticated")
     op.execute(
-        """
-        GRANT SELECT ON TABLE public.profiles TO authenticated;
-
-        GRANT SELECT (id, slug, status)
-            ON TABLE public.restaurants TO anon, authenticated;
-
-        GRANT SELECT (restaurant_id, user_id, role)
-            ON TABLE public.restaurant_members TO authenticated;
-        """
+        "GRANT SELECT (id, slug, status) "
+        "ON TABLE public.restaurants TO anon, authenticated"
+    )
+    op.execute(
+        "GRANT SELECT (restaurant_id, user_id, role) "
+        "ON TABLE public.restaurant_members TO authenticated"
     )
 
     op.execute(
@@ -216,15 +214,21 @@ def upgrade() -> None:
             USING (
                 id = (SELECT auth.uid())
                 AND disabled_at IS NULL
-            );
-
+            )
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY bitelane_approved_restaurant_metadata_select
             ON public.restaurants
             AS PERMISSIVE
             FOR SELECT
             TO anon, authenticated
-            USING (status = 'approved');
-
+            USING (status = 'approved')
+        """
+    )
+    op.execute(
+        """
         CREATE POLICY bitelane_restaurant_member_self_select
             ON public.restaurant_members
             AS PERMISSIVE
@@ -238,7 +242,7 @@ def upgrade() -> None:
                     WHERE p.id = (SELECT auth.uid())
                       AND p.disabled_at IS NULL
                 )
-            );
+            )
         """
     )
 
