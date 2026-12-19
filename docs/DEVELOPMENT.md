@@ -545,3 +545,40 @@ Do **not** treat local API/UI checks or mocked automated tests as staging or pro
 - **Security advisors & migration `0015_revoke_security_definer_exec`**: Migration `0015` has been applied and read-only verified on staging, revoking `PUBLIC`/`anon`/`authenticated` `EXECUTE` on the reviewed trigger functions while preserving required trigger execution. Auth Leaked Password Protection remains a separate dashboard setting to verify.
 
 Restaurant application submission, owner status viewing, admin approval/rejection and workspace oversight, vendor-type onboarding & catalog auto-seeding, restaurant profile/menu/availability operations, anonymous approved-vendor browsing with search & category tabs, customer cart/order APIs, Test Mode payment verification, signed Razorpay webhook processing, Phase 3D-3A/E pickup verification, Phase F automatic 5-minute timeout cancellation with durable full-refund processing, Phase G Realtime private-channel broadcasts with Web Push & repeating restaurant alerts, Phase H caching/code splitting/mobile UX hardening, Phase I role-aware Customer, Restaurant, and Admin workspaces, and Phase J end-to-end order journey coverage are implemented. Supabase Auth remains the identity provider; FastAPI and PostgreSQL remain the business-logic and concurrency authority.
+
+
+## Migration 0019 — Supabase public Data API RLS lockdown
+
+Migration `0019_public_api_rls_hardening` closes the broad `anon` / `authenticated` grants found during the Mumbai staging security audit. It is intentionally designed around the existing architecture: browser business-data requests go through FastAPI; Supabase JS is used for Auth/session handling and private Realtime subscriptions.
+
+### What the migration changes
+
+- Enables RLS on the 14 previously unprotected public tables, including `alembic_version`, orders, payments, refunds, pickup verification, restaurant, and menu tables. It keeps RLS enabled on `profiles`.
+- Revokes all table and sequence privileges in `public` from `PUBLIC`, `anon`, and `authenticated`. It also removes those roles from the default table/sequence privileges for objects subsequently created by the Alembic `postgres` role.
+- Adds only three read-only policies needed by the existing private Realtime authorization rules:
+  - `profiles`: authenticated users can read only their own non-disabled profile.
+  - `restaurants`: anon/authenticated can read only approved restaurant `id`, `slug`, and `status` columns (needed by the public-menu Realtime topic check).
+  - `restaurant_members`: authenticated users can read only their own `restaurant_id`, `user_id`, and `role` fields (needed by the restaurant Realtime topic check).
+- Creates no client INSERT, UPDATE, DELETE, or ALL policies. It does not change `service_role` grants.
+- The FastAPI database connection must continue to use the trusted `postgres` / BYPASSRLS role (or another explicitly trusted server role). Do not configure the browser with a database credential or move business-data access to direct Supabase table queries.
+
+### Staging rollout
+
+Apply only after the Mumbai staging database is verified at `0018_catalog_seed_tracking`. Review the migration and confirm the frontend still uses FastAPI for business data before applying it:
+
+```powershell
+cd C:\\BiteLane\\backend
+.\\.venv\\Scripts\\python.exe -m alembic upgrade 0019_public_api_rls_hardening
+.\\.venv\\Scripts\\python.exe -m alembic current
+```
+
+Expected revision: `0019_public_api_rls_hardening (head)`.
+
+Then run read-only verification against the same staging project:
+- Every table in `public` has `relrowsecurity = true`.
+- No table/sequence privileges remain for `anon` / `authenticated` except the documented profile, restaurant metadata, and own-membership SELECT grants.
+- The three new `public` policies are SELECT-only and match the scopes above.
+- The existing three `realtime.messages` policies remain present and SELECT-only.
+- FastAPI `DATABASE_URL` still connects as `postgres` with `rolbypassrls = true`; never test business API requests using the browser anon/authenticated database roles.
+
+Migration 0019 is deliberately forward-only: its downgrade raises an explicit error rather than restoring the old grants that exposed business tables through the Data API. Use a separately reviewed forward migration for any recovery. Do not apply this migration to production without a separate rollout approval.
