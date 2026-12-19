@@ -567,9 +567,9 @@ Migration `0019_public_api_rls_hardening` closes the broad `anon` / `authenticat
 Apply only after the Mumbai staging database is verified at `0018_catalog_seed_tracking`. Review the migration and confirm the frontend still uses FastAPI for business data before applying it:
 
 ```powershell
-cd C:\\BiteLane\\backend
-.\\.venv\\Scripts\\python.exe -m alembic upgrade 0019_public_api_rls_hardening
-.\\.venv\\Scripts\\python.exe -m alembic current
+cd C:\BiteLane\backend
+.\.venv\Scripts\python.exe -m alembic upgrade 0019_public_api_rls_hardening
+.\.venv\Scripts\python.exe -m alembic current
 ```
 
 Expected revision: `0019_public_api_rls_hardening (head)`.
