@@ -7,8 +7,9 @@ import { buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { Skeleton } from '@/components/ui/Skeleton'
 import { useCurrentProfile } from '@/hooks/useCurrentProfile'
-import { ApiError, fetchMyRestaurants } from '@/lib/api'
+import { ApiError, fetchMyRestaurantSummaries, fetchMyRestaurants } from '@/lib/api'
 import { cn } from '@/lib/cn'
+import { formatRupees } from '@/lib/money'
 import { useCartStore } from '@/stores/cart-store'
 import { useUiStore } from '@/stores/ui-store'
 
@@ -66,7 +67,9 @@ export function SiteHeader() {
     session &&
       profileQuery.isError &&
       profileQuery.error instanceof ApiError &&
-      profileQuery.error.status === 401,
+      (profileQuery.error.status === 401 ||
+        (profileQuery.error.status === 403 &&
+          /not provisioned|disabled|suspended/i.test(profileQuery.error.message))),
   )
   const hasProfileLoadError = Boolean(session && profileQuery.isError && !isSessionRejected)
   const isAdmin = Boolean(session && profile?.role === 'admin')
@@ -76,14 +79,35 @@ export function SiteHeader() {
 
   const restaurantsQuery = useQuery({
     queryKey: ['restaurants', session?.user.id ?? 'anonymous', 'mine'],
-    queryFn: ({ signal }) => fetchMyRestaurants({ signal }),
-    enabled: Boolean(session?.user.id && hasRestaurantAccess && !isAuthFlowRoute),
+    queryFn: async ({ signal }) => (await fetchMyRestaurants({ signal })) ?? [],
+    enabled: Boolean(
+      session?.user.id &&
+        hasRestaurantAccess &&
+        !isAuthFlowRoute &&
+        typeof fetchMyRestaurants === 'function',
+    ),
+    staleTime: PROFILE_QUERY_STALE_TIME_MS,
+    retry: false,
+  })
+
+  const summariesQuery = useQuery({
+    queryKey: ['restaurants', session?.user.id ?? 'anonymous', 'summary'],
+    queryFn: async ({ signal }) =>
+      (await fetchMyRestaurantSummaries({ signal })) ?? [],
+    enabled: Boolean(
+      session?.user.id &&
+        hasRestaurantAccess &&
+        !isAuthFlowRoute &&
+        typeof fetchMyRestaurantSummaries === 'function',
+    ),
     staleTime: PROFILE_QUERY_STALE_TIME_MS,
     retry: false,
   })
 
   const activeApprovedRestaurant =
     restaurantsQuery.data?.find((entry) => entry.status === 'approved') ?? null
+  const primarySummary =
+    summariesQuery.data?.find((entry) => entry.status === 'approved') ?? null
 
   const customerNavItems: NavItem[] = [
     { to: '/#restaurants', label: 'Discover restaurants' },
@@ -123,9 +147,8 @@ export function SiteHeader() {
       ? ADMIN_NAV_ITEMS.slice(0, 4)
       : hasRestaurantAccess
         ? [
-            { to: '/#restaurants', label: 'Discover restaurants' },
-            { to: '/orders', label: 'My orders' },
             { to: '/restaurants', label: 'Restaurant dashboard', exact: true },
+            { to: '/#restaurants', label: 'Discover restaurants' },
           ]
         : customerNavItems
 
@@ -141,19 +164,31 @@ export function SiteHeader() {
     ? []
     : isAdmin
       ? [...ADMIN_NAV_ITEMS, { to: '/app', label: 'Account', exact: true }]
-      : [
-          ...customerNavItems,
-          { to: '/cart', label: `Cart (${cartItemCount})` },
-          ...restaurantWorkspaceItems,
-          ...(session && !isSessionRejected
-            ? [
-                { to: '/app', label: 'Account', exact: true },
-                ...(hasProfileLoadError
-                  ? [{ to: '/login', label: 'Sign in', exact: true }]
-                  : []),
-              ]
-            : [{ to: '/login', label: 'Sign in', exact: true }]),
-        ]
+      : hasRestaurantAccess
+        ? [
+            ...restaurantWorkspaceItems,
+            { to: '/#restaurants', label: 'Discover restaurants' },
+            ...(session && !isSessionRejected
+              ? [
+                  { to: '/app', label: 'Account', exact: true },
+                  ...(hasProfileLoadError
+                    ? [{ to: '/login', label: 'Sign in', exact: true }]
+                    : []),
+                ]
+              : [{ to: '/login', label: 'Sign in', exact: true }]),
+          ]
+        : [
+            ...customerNavItems,
+            { to: '/cart', label: `Cart (${cartItemCount})` },
+            ...(session && !isSessionRejected
+              ? [
+                  { to: '/app', label: 'Account', exact: true },
+                  ...(hasProfileLoadError
+                    ? [{ to: '/login', label: 'Sign in', exact: true }]
+                    : []),
+                ]
+              : [{ to: '/login', label: 'Sign in', exact: true }]),
+          ]
 
   return (
     <header className="sticky top-0 z-40 border-b border-line/80 bg-paper/95 backdrop-blur">
@@ -202,7 +237,21 @@ export function SiteHeader() {
         </nav>
 
         <div className="flex shrink-0 items-center gap-1 sm:gap-2">
-          {!roleLoading && !isAdmin ? (
+          {!roleLoading &&
+          hasRestaurantAccess &&
+          primarySummary &&
+          primarySummary.today_net_income != null &&
+          primarySummary.lifetime_net_income != null ? (
+            <div className="hidden items-center gap-2 text-xs lg:flex">
+              <span className="rounded-full border border-sage/35 bg-sage/10 px-2.5 py-1 font-semibold text-ink">
+                Today: {formatRupees(primarySummary.today_net_income)}
+              </span>
+              <span className="rounded-full border border-line bg-card px-2.5 py-1 font-semibold text-ink">
+                Lifetime: {formatRupees(primarySummary.lifetime_net_income)}
+              </span>
+            </div>
+          ) : null}
+          {!roleLoading && !isAdmin && !hasRestaurantAccess ? (
             <Link
               to="/cart"
               className={buttonClassName(

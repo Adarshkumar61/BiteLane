@@ -26,6 +26,9 @@ import type {
 } from '@/types'
 
 function formatOrderStatus(status: OrderStatus): string {
+  if (status === 'accepted' || status === 'preparing') {
+    return 'Order is preparing'
+  }
   return status.replaceAll('_', ' ')
 }
 
@@ -164,7 +167,14 @@ export function CustomerOrdersPage() {
 
   const realtimeState = useOrderRealtime({
     topic: session?.user.id ? `customer:${session.user.id}` : null,
-    eventName: ['order.ready_for_pickup', 'order.completed'],
+    eventName: [
+      'order.accepted',
+      'order.preparing',
+      'order.ready_for_pickup',
+      'order.completed',
+      'order.rejected',
+      'order.cancelled',
+    ],
     accessToken: session?.access_token,
     enabled: Boolean(session?.user.id && session?.access_token),
     onEvent: handleRealtimeEvent,
@@ -218,6 +228,32 @@ export function CustomerOrdersPage() {
     retry: false,
   })
 
+  const hasAnyActiveOrder = Boolean(
+    ordersQuery.data?.some(
+      (entry) =>
+        entry.payment_status === 'success' &&
+        ACTIVE_CUSTOMER_STATUSES.has(entry.order_status),
+    ),
+  )
+
+  const ordersQueryPollInterval =
+    hasAnyActiveOrder && realtimeState !== 'connected' ? 5_000 : false
+
+  useEffect(() => {
+    if (!ordersQueryPollInterval) {
+      return
+    }
+    const id = window.setInterval(() => {
+      void queryClient.invalidateQueries({ queryKey: ['customer-orders', userId, 'mine'] })
+      if (effectiveOrderId) {
+        void queryClient.invalidateQueries({
+          queryKey: ['customer-order', userId, 'detail', effectiveOrderId],
+        })
+      }
+    }, ordersQueryPollInterval)
+    return () => window.clearInterval(id)
+  }, [ordersQueryPollInterval, queryClient, userId, effectiveOrderId])
+
   const acceptanceDeadlineMs = activeOrder?.acceptance_deadline_at
     ? new Date(activeOrder.acceptance_deadline_at).getTime()
     : null
@@ -248,6 +284,36 @@ export function CustomerOrdersPage() {
       !displayedRedeemedAt &&
       new Date(displayedExpiresAt).getTime() <= nowMs,
   )
+
+  useEffect(() => {
+    if (
+      activeOrder?.order_status === 'ready_for_pickup' &&
+      isOtpRequired &&
+      displayedPickupCode &&
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      Notification.permission === 'granted'
+    ) {
+      const storageKey = `bitelane_ready_notified_${activeOrder.id}_${displayedPickupCode}`
+      try {
+        if (!window.sessionStorage.getItem(storageKey)) {
+          window.sessionStorage.setItem(storageKey, '1')
+          new Notification(`Order ${activeOrder.order_number} ready`, {
+            body: `Pickup code: ${displayedPickupCode} · Show this 4-digit code at pickup.`,
+            tag: `order-ready-${activeOrder.id}`,
+          })
+        }
+      } catch {
+        // Ignore browser notification restrictions cleanly.
+      }
+    }
+  }, [
+    activeOrder?.id,
+    activeOrder?.order_number,
+    activeOrder?.order_status,
+    displayedPickupCode,
+    isOtpRequired,
+  ])
   const refreshingCode = Boolean(
     activeOrder && refreshingOrderId === activeOrder.id,
   )
@@ -699,10 +765,13 @@ export function CustomerOrdersPage() {
                   </div>
                 ) : activeOrder.order_status === 'accepted' ||
                   activeOrder.order_status === 'preparing' ? (
-                  <p className="mt-5 rounded-xl border border-line bg-paper px-4 py-3 text-sm text-ink-muted">
-                    Your four-digit pickup code will appear here once the
-                    restaurant marks your order ready for pickup.
-                  </p>
+                  <div className="mt-5 rounded-xl border border-sage/35 bg-sage/10 px-4 py-3 text-sm text-ink">
+                    <p className="font-semibold text-ink">Order is preparing</p>
+                    <p className="mt-1 text-xs text-ink-muted">
+                      Your four-digit pickup code will appear here once the
+                      restaurant marks your order ready for pickup.
+                    </p>
+                  </div>
                 ) : null}
 
                 <div className="mt-5 rounded-xl border border-line bg-paper p-3.5 sm:p-4">

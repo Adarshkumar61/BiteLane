@@ -79,6 +79,7 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
 
   it('lets partner select Shop, Restaurant, or Street Food before filling application form', async () => {
     const user = userEvent.setup()
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([])
     vi.mocked(createRestaurantApplication).mockResolvedValueOnce({
       id: 'app-shop-1',
       name: 'Hostel 4 Tuck Shop',
@@ -120,8 +121,47 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
       })
     })
     expect(
-      await screen.findByText('Your application was submitted and is pending review.'),
+      await screen.findByText('Application verification is in process.'),
     ).toBeInTheDocument()
+    expect(
+      screen.getByText('Your application was submitted and is pending review.'),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Submit application' }),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Vendor type')).not.toBeInTheDocument()
+  })
+
+  it('blocks registering a second shop when account already owns a pending or approved vendor', async () => {
+    vi.mocked(fetchMyRestaurants).mockResolvedValueOnce([
+      {
+        id: 'rest-1',
+        name: 'Existing Campus Shop',
+        vendor_type: 'shop',
+        status: 'approved',
+        role: 'owner',
+      },
+    ])
+
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider value={makeAuthValue(makeSession('owner-1'))}>
+          <MemoryRouter initialEntries={['/partner/apply']}>
+            <RestaurantApplicationPage />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(
+      await screen.findByText(/Existing Campus Shop is already registered on this account/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Only one shop or restaurant registration is allowed per account.'),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Submit application' }),
+    ).not.toBeInTheDocument()
   })
 
   it('filters customer discovery into Shops, Restaurants, and Street Food tabs without Campus Shop wording', async () => {

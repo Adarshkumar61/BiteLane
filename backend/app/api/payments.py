@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Iterator, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -25,7 +25,12 @@ from app.models import (
     PaymentStatus,
     Profile,
 )
-from app.services.notifications import enqueue_order_paid_event
+from app.services.notifications import (
+    capture_realtime_envelope,
+    enqueue_order_paid_event,
+    schedule_order_outbox_realtime_best_effort,
+    session_factory_for_session,
+)
 from app.services.razorpay_client import (
     RazorpayClient,
     RazorpayOutcomeUnknown,
@@ -620,6 +625,7 @@ def verify_payment_attempt(
     payment_id: UUID,
     verification: CheckoutVerificationRequest,
     response: Response,
+    background_tasks: BackgroundTasks,
     profile: Profile = Depends(get_customer_profile),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -878,7 +884,8 @@ def verify_payment_attempt(
         )
     )
     try:
-        enqueue_order_paid_event(db, order, now=order.paid_at)
+        paid_outbox = enqueue_order_paid_event(db, order, now=order.paid_at)
+        realtime_envelope = capture_realtime_envelope(paid_outbox)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -908,4 +915,10 @@ def verify_payment_attempt(
         db.rollback()
         raise
 
+    schedule_order_outbox_realtime_best_effort(
+        background_tasks,
+        settings,
+        realtime_envelope,
+        session_factory=session_factory_for_session(db),
+    )
     return _attempt_response(payment, order, settings)

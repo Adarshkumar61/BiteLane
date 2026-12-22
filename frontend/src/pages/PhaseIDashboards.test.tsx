@@ -147,6 +147,24 @@ describe('Phase I role-based navigation, restaurant workspace, and admin dashboa
     vi.mocked(fetchMyRestaurants).mockResolvedValueOnce([
       { id: 'rest-9', name: 'Campus Bowls', status: 'approved', role: 'owner' },
     ])
+    vi.mocked(fetchMyRestaurantSummaries).mockResolvedValueOnce([
+      {
+        id: 'rest-9',
+        name: 'Campus Bowls',
+        slug: 'campus-bowls',
+        status: 'approved',
+        role: 'owner',
+        pending_acceptance_count: 1,
+        accepted_count: 0,
+        preparing_count: 0,
+        ready_for_pickup_count: 0,
+        completed_count: 2,
+        total_menu_items: 5,
+        available_menu_items: 5,
+        today_net_income: '190.00',
+        lifetime_net_income: '950.00',
+      },
+    ])
 
     const ownerView = render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
@@ -166,6 +184,10 @@ describe('Phase I role-based navigation, restaurant workspace, and admin dashboa
       'href',
       '/restaurants/rest-9#availability',
     )
+    expect(screen.queryByRole('link', { name: 'My orders' })).not.toBeInTheDocument()
+    expect(screen.queryByLabelText(/Cart,/)).not.toBeInTheDocument()
+    expect(await screen.findByText(/Today: ₹190\.00/)).toBeInTheDocument()
+    expect(screen.getByText(/Lifetime: ₹950\.00/)).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'Admin dashboard' })).not.toBeInTheDocument()
     ownerView.unmount()
 

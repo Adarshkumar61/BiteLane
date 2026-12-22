@@ -11,8 +11,12 @@ export type RealtimeConnectionState =
 
 export type OrderRealtimeEventName =
   | 'order.paid'
+  | 'order.accepted'
+  | 'order.preparing'
   | 'order.ready_for_pickup'
   | 'order.completed'
+  | 'order.rejected'
+  | 'order.cancelled'
 
 type UseOrderRealtimeOptions = {
   topic: string | null
@@ -142,7 +146,7 @@ export function useOrderRealtime({
     }
     const timerId = window.setInterval(() => {
       onEventRef.current(undefined)
-    }, 15_000)
+    }, 5_000)
     return () => {
       window.clearInterval(timerId)
     }

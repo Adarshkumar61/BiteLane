@@ -118,8 +118,12 @@ class RazorpayWebhookOutcome(str, Enum):
 
 class NotificationEventType(str, Enum):
     ORDER_PAID = "order.paid"
+    ORDER_ACCEPTED = "order.accepted"
+    ORDER_PREPARING = "order.preparing"
     ORDER_READY_FOR_PICKUP = "order.ready_for_pickup"
     ORDER_COMPLETED = "order.completed"
+    ORDER_REJECTED = "order.rejected"
+    ORDER_CANCELLED = "order.cancelled"
 
 
 class NotificationChannel(str, Enum):
@@ -256,6 +260,10 @@ class Restaurant(TimestampMixin, Base):
         default="Asia/Kolkata",
         server_default="Asia/Kolkata",
     )
+    owner_full_name: Mapped[Optional[str]] = mapped_column(String(120))
+    fssai_number: Mapped[Optional[str]] = mapped_column(String(32))
+    pan_number: Mapped[Optional[str]] = mapped_column(String(20))
+    gst_number: Mapped[Optional[str]] = mapped_column(String(32))
 
     memberships: Mapped[list[RestaurantMember]] = relationship(
         back_populates="restaurant",
@@ -281,6 +289,13 @@ class RestaurantMember(Base):
             name="ck_restaurant_members_role",
         ),
         Index("ix_restaurant_members_user_id", "user_id"),
+        Index(
+            "uq_restaurant_members_active_owner_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("is_active_owner = true"),
+            sqlite_where=text("is_active_owner = 1"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -299,6 +314,12 @@ class RestaurantMember(Base):
         nullable=False,
         default=RestaurantMemberRole.STAFF.value,
         server_default=RestaurantMemberRole.STAFF.value,
+    )
+    is_active_owner: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="false",
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -1195,7 +1216,8 @@ class NotificationOutbox(TimestampMixin, Base):
     __table_args__ = (
         UniqueConstraint("dedup_key", name="uq_notification_outbox_dedup_key"),
         CheckConstraint(
-            "event_type IN ('order.paid', 'order.ready_for_pickup', 'order.completed')",
+            "event_type IN ('order.paid', 'order.accepted', 'order.preparing', "
+            "'order.ready_for_pickup', 'order.completed', 'order.rejected', 'order.cancelled')",
             name="ck_notification_outbox_event_type",
         ),
         CheckConstraint(

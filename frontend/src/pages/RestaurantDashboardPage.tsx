@@ -6,6 +6,7 @@ import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { RestaurantListSkeleton } from '@/components/ui/Skeleton'
 import { fetchMyRestaurantSummaries } from '@/lib/api'
+import { formatRupees } from '@/lib/money'
 
 export function RestaurantDashboardPage() {
   const { session } = useAuth()
@@ -124,7 +125,29 @@ export function RestaurantDashboardPage() {
                 </div>
 
                 {restaurant.status === 'approved' ? (
-                  <dl className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-5">
+                  <>
+                    {restaurant.today_net_income != null &&
+                    restaurant.lifetime_net_income != null ? (
+                      <dl className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div className="rounded-2xl border border-sage/35 bg-sage/10 p-4">
+                          <dt className="text-xs font-medium text-ink-muted">
+                            Today&apos;s net income (after 5% fee)
+                          </dt>
+                          <dd className="mt-1 font-display text-2xl font-semibold text-ink">
+                            {formatRupees(restaurant.today_net_income)}
+                          </dd>
+                        </div>
+                        <div className="rounded-2xl border border-line bg-paper p-4">
+                          <dt className="text-xs font-medium text-ink-muted">
+                            Lifetime net income (after 5% fee)
+                          </dt>
+                          <dd className="mt-1 font-display text-2xl font-semibold text-ink">
+                            {formatRupees(restaurant.lifetime_net_income)}
+                          </dd>
+                        </div>
+                      </dl>
+                    ) : null}
+                    <dl className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-5">
                     <div
                       className={`rounded-2xl border p-3.5 ${
                         restaurant.pending_acceptance_count > 0
@@ -171,7 +194,8 @@ export function RestaurantDashboardPage() {
                         {restaurant.available_menu_items}/{restaurant.total_menu_items}
                       </dd>
                     </div>
-                  </dl>
+                    </dl>
+                  </>
                 ) : null}
               </li>
             ))}

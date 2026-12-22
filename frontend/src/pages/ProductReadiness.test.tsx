@@ -654,6 +654,9 @@ describe('Product Readiness Phase (Razorpay UX, Image Upload, Menu Realtime, Sch
       </QueryClientProvider>,
     )
 
+    await user.click(
+      await screen.findByRole('button', { name: /Restaurant profile & hours/i }),
+    )
     await user.click(await screen.findByLabelText(/Temporarily closed/i))
     fireEvent.change(screen.getByLabelText('Opening time'), { target: { value: '20:00' } })
     fireEvent.change(screen.getByLabelText('Closing time'), { target: { value: '02:00' } })

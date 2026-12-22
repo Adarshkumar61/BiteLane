@@ -130,6 +130,9 @@ export function useMenuRealtime({
       void queryClient.invalidateQueries({
         queryKey: ['public-restaurant', 'checkout', restaurantSlug],
       })
+      void queryClient.invalidateQueries({
+        queryKey: ['public-restaurants'],
+      })
     }
 
     const handleBroadcast = (eventType: string) => (message: unknown) => {
@@ -175,10 +178,10 @@ export function useMenuRealtime({
           },
         )
       }
+      onEventRef.current?.(payload)
       if (needsRefetch) {
         refreshMenuQueries()
       }
-      onEventRef.current?.(payload)
     }
 
     channel.on('broadcast', { event: 'menu.availability_updated' }, handleBroadcast('menu.availability_updated'))
@@ -193,8 +196,8 @@ export function useMenuRealtime({
         hasSubscribedOnceRef.current = true
         setSocketState({ topic: activeTopic, status: 'connected' })
         if (isReconnect) {
-          refreshMenuQueries()
           onEventRef.current?.(undefined)
+          refreshMenuQueries()
         }
         return
       }
@@ -225,14 +228,14 @@ export function useMenuRealtime({
       return
     }
     const timerId = window.setInterval(() => {
+      onEventRef.current?.(undefined)
       void queryClient.invalidateQueries({
         queryKey: ['public-restaurant', restaurantSlug],
       })
       void queryClient.invalidateQueries({
         queryKey: ['public-restaurant', 'checkout', restaurantSlug],
       })
-      onEventRef.current?.(undefined)
-    }, 15_000)
+    }, 5_000)
     return () => {
       window.clearInterval(timerId)
     }

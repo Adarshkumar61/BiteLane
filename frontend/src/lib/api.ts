@@ -844,7 +844,7 @@ export function completeRestaurantOrderPickup(
 ): Promise<RestaurantOrder> {
   return authenticatedRequest<RestaurantOrder>(
     `/restaurants/${encodeURIComponent(restaurantId)}/orders/${encodeURIComponent(orderId)}/complete-pickup`,
-    { method: 'POST' },
+    { method: 'POST', body: JSON.stringify({}) },
   )
 }
 

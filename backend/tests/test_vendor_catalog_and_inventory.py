@@ -239,14 +239,23 @@ def test_restaurant_and_street_food_approval_seed_exact_catalogs(vendor_env) -> 
     state: dict[str, UUID] = vendor_env["state"]
 
     with session_factory() as session:
-        owner_id = _create_profile(session)
+        rest_owner_id = _create_profile(session)
+        street_owner_id = _create_profile(session)
         admin_id = _create_profile(session, role=ProfileRole.ADMIN.value)
 
-    state["user_id"] = owner_id
+    state["user_id"] = rest_owner_id
     rest_app = client.post(
         "/restaurant-applications",
         json={"name": "Campus Dining Hall", "vendor_type": "restaurant"},
     ).json()
+    # One vendor registration per account is strictly enforced.
+    duplicate_vendor = client.post(
+        "/restaurant-applications",
+        json={"name": "Second Restaurant", "vendor_type": "restaurant"},
+    )
+    assert duplicate_vendor.status_code == 409
+
+    state["user_id"] = street_owner_id
     street_app = client.post(
         "/restaurant-applications",
         json={"name": "Raju Chaat Tapri", "vendor_type": "street_food"},

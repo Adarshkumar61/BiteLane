@@ -36,6 +36,7 @@ from app.models import (
     Restaurant,
     RestaurantStatus,
 )
+from app.models.business import OrderItem as _OrderItemModel
 from app.services.order_deadlines import acceptance_deadline
 from app.services.pickup_verification import (
     PickupCodeCryptoError,
@@ -102,6 +103,7 @@ class OrderCreate(BaseModel):
 class OrderItemSnapshotResponse(BaseModel):
     menu_item_id: Optional[UUID]
     item_name: str
+    image_url: Optional[str] = None
     unit_price: Decimal
     quantity: int
     line_total: Decimal
@@ -111,6 +113,7 @@ class OrderRestaurantResponse(BaseModel):
     name: str
     slug: str
     vendor_type: str = "restaurant"
+    logo_url: Optional[str] = None
 
 
 class OrderRefundResponse(BaseModel):
@@ -198,7 +201,7 @@ def _load_order(
         select(Order)
         .options(
             joinedload(Order.restaurant),
-            selectinload(Order.items),
+            selectinload(Order.items).selectinload(_OrderItemModel.menu_item),
             selectinload(Order.refunds),
             selectinload(Order.pickup_verification),
         )
@@ -220,7 +223,7 @@ def _find_idempotent_order(
         select(Order)
         .options(
             joinedload(Order.restaurant),
-            selectinload(Order.items),
+            selectinload(Order.items).selectinload(_OrderItemModel.menu_item),
             selectinload(Order.refunds),
             selectinload(Order.pickup_verification),
         )
@@ -308,6 +311,7 @@ def _order_response(order: Order, settings: Settings) -> OrderResponse:
             name=order.restaurant.name,
             slug=order.restaurant.slug,
             vendor_type=order.restaurant.vendor_type,
+            logo_url=order.restaurant.logo_url,
         ),
         subtotal=order.subtotal,
         commission_amount=order.commission_amount,
@@ -327,6 +331,7 @@ def _order_response(order: Order, settings: Settings) -> OrderResponse:
             OrderItemSnapshotResponse(
                 menu_item_id=item.menu_item_id,
                 item_name=item.item_name,
+                image_url=item.menu_item.image_url if item.menu_item is not None else None,
                 unit_price=item.unit_price,
                 quantity=item.quantity,
                 line_total=item.line_total,
@@ -577,7 +582,7 @@ def list_my_orders(
         select(Order)
         .options(
             joinedload(Order.restaurant),
-            selectinload(Order.items),
+            selectinload(Order.items).selectinload(_OrderItemModel.menu_item),
             selectinload(Order.refunds),
             selectinload(Order.pickup_verification),
         )

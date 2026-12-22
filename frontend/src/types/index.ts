@@ -34,6 +34,10 @@ export type RestaurantApplication = {
   description: string | null
   address: string | null
   phone: string | null
+  owner_full_name?: string | null
+  fssai_number?: string | null
+  pan_number?: string | null
+  gst_number?: string | null
   status: RestaurantStatus
   created_at: string
   updated_at: string
@@ -45,6 +49,10 @@ export type RestaurantApplicationInput = {
   description: string | null
   address: string | null
   phone: string | null
+  owner_full_name?: string | null
+  fssai_number?: string | null
+  pan_number?: string | null
+  gst_number?: string | null
 }
 
 export type RestaurantMembership = {
@@ -69,6 +77,8 @@ export type RestaurantDashboardSummary = {
   completed_count: number
   total_menu_items: number
   available_menu_items: number
+  today_net_income?: string | number | null
+  lifetime_net_income?: string | number | null
 }
 
 export type RestaurantProfile = {
@@ -259,6 +269,7 @@ export type OrderCreateRequest = {
 export type OrderItemSnapshot = {
   menu_item_id: string | null
   item_name: string
+  image_url?: string | null
   unit_price: string
   quantity: number
   line_total: string
@@ -286,6 +297,7 @@ export type CustomerOrder = {
     name: string
     slug: string
     vendor_type?: VendorType
+    logo_url?: string | null
   }
   subtotal: string
   commission_amount: string
@@ -334,6 +346,9 @@ export type RestaurantOrder = {
   id: string
   order_number: string
   restaurant_id: string
+  subtotal?: string | null
+  commission_amount?: string | null
+  restaurant_amount?: string | null
   total_amount: string
   order_status: OrderStatus
   payment_status: PaymentStatus
@@ -385,7 +400,14 @@ export type PushSubscriptionSummary = {
 
 export type OrderRealtimeEventPayload = {
   event_id: string
-  event_type: 'order.paid' | 'order.ready_for_pickup' | 'order.completed'
+  event_type:
+    | 'order.paid'
+    | 'order.accepted'
+    | 'order.preparing'
+    | 'order.ready_for_pickup'
+    | 'order.completed'
+    | 'order.rejected'
+    | 'order.cancelled'
   order_id: string
   order_number: string
   restaurant_id: string

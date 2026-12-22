@@ -1115,6 +1115,7 @@ export function RestaurantManagementPage() {
     enabled: Boolean(approved),
   })
   const [success, setSuccess] = useState<string | null>(null)
+  const [showProfileSection, setShowProfileSection] = useState(false)
   const mutation = useMutation({
     mutationFn: async (operation: Operation) => {
       switch (operation.kind) {
@@ -1175,7 +1176,7 @@ export function RestaurantManagementPage() {
         )
       }
     },
-    onSuccess: async (result, operation) => {
+    onSuccess: (result, operation) => {
       if (operation.kind === 'availability') {
         const updatedItem = result as RestaurantMenuItem
         queryClient.setQueryData<RestaurantMenuItem[]>(
@@ -1190,12 +1191,32 @@ export function RestaurantManagementPage() {
       }
 
       if (operation.kind === 'profile') {
-        await Promise.all([
-          queryClient.invalidateQueries({ queryKey: ['restaurant', userId, restaurantId] }),
-          queryClient.invalidateQueries({ queryKey: ['restaurants', userId, 'mine'] }),
-          queryClient.invalidateQueries({ queryKey: ['public-restaurants'] }),
-        ])
+        queryClient.setQueryData(
+          ['restaurant', userId, restaurantId],
+          result,
+        )
+        void queryClient.invalidateQueries({ queryKey: ['restaurant', userId, restaurantId] })
+        void queryClient.invalidateQueries({ queryKey: ['restaurants', userId, 'mine'] })
+        void queryClient.invalidateQueries({ queryKey: ['public-restaurants'] })
+        void queryClient.invalidateQueries({ queryKey: ['public-restaurant'] })
         return
+      }
+
+      if (operation.kind === 'category-create') {
+        const createdCategory = result as MenuCategory
+        queryClient.setQueryData<MenuCategory[]>(
+          ['restaurant', userId, restaurantId, 'categories'],
+          (current) => (current ? [...current, createdCategory] : [createdCategory]),
+        )
+      } else if (operation.kind === 'category-update') {
+        const updatedCategory = result as MenuCategory
+        queryClient.setQueryData<MenuCategory[]>(
+          ['restaurant', userId, restaurantId, 'categories'],
+          (current) =>
+            current?.map((entry) =>
+              entry.id === updatedCategory.id ? updatedCategory : entry,
+            ) ?? [updatedCategory],
+        )
       }
 
       if (
@@ -1203,24 +1224,43 @@ export function RestaurantManagementPage() {
         operation.kind === 'category-update' ||
         operation.kind === 'category-delete'
       ) {
-        await Promise.all([
-          queryClient.invalidateQueries({
-            queryKey: ['restaurant', userId, restaurantId, 'categories'],
-          }),
-          queryClient.invalidateQueries({
-            queryKey: ['restaurant', userId, restaurantId, 'items'],
-          }),
-          queryClient.invalidateQueries({ queryKey: ['public-restaurant'] }),
-        ])
+        void queryClient.invalidateQueries({
+          queryKey: ['restaurant', userId, restaurantId, 'categories'],
+        })
+        void queryClient.invalidateQueries({
+          queryKey: ['restaurant', userId, restaurantId, 'items'],
+        })
+        void queryClient.invalidateQueries({ queryKey: ['public-restaurant'] })
         return
       }
 
-      await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: ['restaurant', userId, restaurantId, 'items'],
-        }),
-        queryClient.invalidateQueries({ queryKey: ['public-restaurant'] }),
-      ])
+      if (operation.kind === 'item-create') {
+        const createdItem = result as RestaurantMenuItem
+        queryClient.setQueryData<RestaurantMenuItem[]>(
+          ['restaurant', userId, restaurantId, 'items'],
+          (current) => (current ? [...current, createdItem] : [createdItem]),
+        )
+      } else if (operation.kind === 'item-update') {
+        const updatedItem = result as RestaurantMenuItem
+        queryClient.setQueryData<RestaurantMenuItem[]>(
+          ['restaurant', userId, restaurantId, 'items'],
+          (current) =>
+            current?.map((entry) =>
+              entry.id === updatedItem.id ? updatedItem : entry,
+            ) ?? [updatedItem],
+        )
+      } else if (operation.kind === 'item-delete') {
+        queryClient.setQueryData<RestaurantMenuItem[]>(
+          ['restaurant', userId, restaurantId, 'items'],
+          (current) =>
+            current?.filter((entry) => entry.id !== operation.itemId) ?? [],
+        )
+      }
+
+      void queryClient.invalidateQueries({
+        queryKey: ['restaurant', userId, restaurantId, 'items'],
+      })
+      void queryClient.invalidateQueries({ queryKey: ['public-restaurant'] })
     },
   })
 
@@ -1302,6 +1342,14 @@ export function RestaurantManagementPage() {
               <a className={buttonClassName('ghost')} href="#availability">
                 Availability controls
               </a>
+              <Button
+                type="button"
+                variant={showProfileSection ? 'secondary' : 'ghost'}
+                aria-expanded={showProfileSection}
+                onClick={() => setShowProfileSection((current) => !current)}
+              >
+                Restaurant profile &amp; hours
+              </Button>
             </div>
             {success ? <p className="mt-5 text-sm text-sage" role="status">{success}</p> : null}
             {mutation.isError ? (
@@ -1314,34 +1362,40 @@ export function RestaurantManagementPage() {
                 {categoriesQuery.error?.message ?? itemsQuery.error?.message}
               </p>
             ) : null}
-            {membership.role === 'owner' || membership.role === 'manager' ? (
-              <RestaurantProfileForm
-                key={JSON.stringify([
-                  restaurantQuery.data.id,
-                  restaurantQuery.data.updated_at,
-                  restaurantQuery.data.name,
-                  restaurantQuery.data.description,
-                  restaurantQuery.data.address,
-                  restaurantQuery.data.phone,
-                  restaurantQuery.data.is_closed,
-                  restaurantQuery.data.opening_time,
-                  restaurantQuery.data.closing_time,
-                  restaurantQuery.data.closed_days,
-                ])}
-                restaurant={restaurantQuery.data}
-                canEditName={membership.role === 'owner'}
-                disabled={mutation.isPending}
-                onSave={(changes) => run({ kind: 'profile', changes }, 'Profile saved.')}
-              />
-            ) : (
-              <section className="mt-8 rounded-2xl border border-line bg-card p-6">
-                <h2 className="font-display text-2xl font-semibold">Restaurant profile</h2>
-                <p className="mt-4">{restaurantQuery.data.description}</p>
-                <p className="mt-2 text-sm text-ink-muted">{restaurantQuery.data.address}</p>
-                <p className="mt-1 text-sm text-ink-muted">{restaurantQuery.data.phone}</p>
-                <p className="mt-2 text-xs text-ink-muted">Slug: {restaurantQuery.data.slug}</p>
-              </section>
-            )}
+            {showProfileSection ? (
+              membership.role === 'owner' || membership.role === 'manager' ? (
+                <RestaurantProfileForm
+                  key={JSON.stringify([
+                    restaurantQuery.data.id,
+                    restaurantQuery.data.updated_at,
+                    restaurantQuery.data.name,
+                    restaurantQuery.data.description,
+                    restaurantQuery.data.address,
+                    restaurantQuery.data.phone,
+                    restaurantQuery.data.is_closed,
+                    restaurantQuery.data.opening_time,
+                    restaurantQuery.data.closing_time,
+                    restaurantQuery.data.closed_days,
+                  ])}
+                  restaurant={restaurantQuery.data}
+                  canEditName={membership.role === 'owner'}
+                  disabled={mutation.isPending}
+                  onSave={(changes) =>
+                    run({ kind: 'profile', changes }, 'Profile saved.', () =>
+                      setShowProfileSection(false),
+                    )
+                  }
+                />
+              ) : (
+                <section className="mt-8 rounded-2xl border border-line bg-card p-6">
+                  <h2 className="font-display text-2xl font-semibold">Restaurant profile</h2>
+                  <p className="mt-4">{restaurantQuery.data.description}</p>
+                  <p className="mt-2 text-sm text-ink-muted">{restaurantQuery.data.address}</p>
+                  <p className="mt-1 text-sm text-ink-muted">{restaurantQuery.data.phone}</p>
+                  <p className="mt-2 text-xs text-ink-muted">Slug: {restaurantQuery.data.slug}</p>
+                </section>
+              )
+            ) : null}
             {categoriesQuery.isPending || itemsQuery.isPending ? (
               <ManagementSkeleton label="Loading menu…" />
             ) : categoriesQuery.data && itemsQuery.data ? (

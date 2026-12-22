@@ -508,7 +508,6 @@ describe('Phase J end-to-end customer order journey (mocked Razorpay)', () => {
     expect(screen.queryByRole('button', { name: /Force Complete/i })).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Accept order' }))
-    await user.click(await screen.findByRole('button', { name: 'Mark preparing' }))
     await user.click(await screen.findByRole('button', { name: 'Mark ready for pickup' }))
     expect(await screen.findByLabelText('Four-digit pickup code')).toBeInTheDocument()
 

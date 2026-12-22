@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from 'react'
+import { memo, useCallback, useMemo, useRef, useState } from 'react'
 import { Check, Minus, Plus } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
@@ -154,14 +154,22 @@ export function PublicRestaurantPage() {
   const replaceCartWithItem = useCartStore((state) => state.replaceCartWithItem)
   const cartRestaurantSlug = useCartStore((state) => state.restaurantSlug)
   const cartItems = useCartStore((state) => state.items)
+  const bypassHttpCacheRef = useRef(false)
   const [selectedCategory, setSelectedCategory] = useState<string>('all')
   const [pendingReplacement, setPendingReplacement] =
     useState<PublicMenuItem | null>(null)
   const [cartMessage, setCartMessage] = useState<string | null>(null)
   const restaurantQuery = useQuery({
     queryKey: ['public-restaurant', slug, 'full'],
-    queryFn: ({ signal }) =>
-      fetchPublicRestaurant(slug, { signal, includeUnavailable: true }),
+    queryFn: ({ signal }) => {
+      const bypassCache = bypassHttpCacheRef.current
+      bypassHttpCacheRef.current = false
+      return fetchPublicRestaurant(slug, {
+        signal,
+        includeUnavailable: true,
+        ...(bypassCache ? { cache: 'no-store' as const } : {}),
+      })
+    },
     enabled: Boolean(slug),
     staleTime: PUBLIC_DISCOVERY_STALE_TIME_MS,
     gcTime: PUBLIC_DISCOVERY_GC_TIME_MS,
@@ -169,6 +177,9 @@ export function PublicRestaurantPage() {
   useMenuRealtime({
     restaurantSlug: slug,
     enabled: Boolean(slug && restaurantQuery.isSuccess),
+    onEvent: () => {
+      bypassHttpCacheRef.current = true
+    },
   })
 
   const availabilityInfo = restaurantQuery.data

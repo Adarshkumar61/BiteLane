@@ -1,6 +1,8 @@
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Optional
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -9,7 +11,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.headers import set_no_store_headers
-from app.api.order_filters import paid_restaurant_order_clause
+from app.api.order_filters import paid_restaurant_order_clause, verified_successful_payment
 from app.auth.dependencies import (
     get_approved_restaurant_member,
     get_current_profile,
@@ -20,9 +22,12 @@ from app.models import (
     MenuItem,
     Order,
     OrderStatus,
+    PaymentStatus,
     Profile,
+    Refund,
     Restaurant,
     RestaurantMember,
+    RestaurantMemberRole,
     RestaurantStatus,
 )
 from app.services.notifications import broadcast_public_menu_event
@@ -59,6 +64,8 @@ class RestaurantDashboardSummary(BaseModel):
     completed_count: int = 0
     total_menu_items: int = 0
     available_menu_items: int = 0
+    today_net_income: Optional[Decimal] = None
+    lifetime_net_income: Optional[Decimal] = None
 
 
 class RestaurantProfileResponse(BaseModel):
@@ -199,9 +206,16 @@ def list_my_restaurant_summaries(
         for restaurant, _role in memberships
         if restaurant.status == RestaurantStatus.APPROVED.value
     ]
+    financial_approved_ids = {
+        restaurant.id
+        for restaurant, role in memberships
+        if restaurant.status == RestaurantStatus.APPROVED.value
+        and role in {RestaurantMemberRole.OWNER.value, RestaurantMemberRole.MANAGER.value}
+    }
 
     order_counts: dict[tuple[UUID, str], int] = {}
     menu_counts: dict[UUID, tuple[int, int]] = {}
+    income_totals: dict[UUID, tuple[Decimal, Decimal]] = {}
 
     if approved_ids:
         for rest_id, order_status, count in db.execute(
@@ -228,9 +242,62 @@ def list_my_restaurant_summaries(
         ):
             menu_counts[rest_id] = (int(total_items), int(available_items))
 
+        if financial_approved_ids:
+            ist_now = datetime.now(ZoneInfo(DEFAULT_CAMPUS_TIMEZONE))
+            today_start_utc = ist_now.replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ).astimezone(timezone.utc)
+            if db.bind is not None and db.bind.dialect.name == "sqlite":
+                today_start_utc = today_start_utc.replace(tzinfo=None)
+            refund_exists = select(Refund.id).where(Refund.order_id == Order.id).exists()
+            for rest_id, today_total, lifetime_total in db.execute(
+                select(
+                    Order.restaurant_id,
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    func.coalesce(Order.paid_at, Order.created_at)
+                                    >= today_start_utc,
+                                    Order.restaurant_amount,
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ),
+                    func.coalesce(func.sum(Order.restaurant_amount), 0),
+                )
+                .where(
+                    Order.restaurant_id.in_(financial_approved_ids),
+                    Order.payment_status == PaymentStatus.SUCCESS.value,
+                    verified_successful_payment,
+                    Order.order_status.notin_(
+                        (
+                            OrderStatus.CANCELLED.value,
+                            OrderStatus.REJECTED.value,
+                            OrderStatus.EXPIRED.value,
+                        )
+                    ),
+                    ~refund_exists,
+                )
+                .group_by(Order.restaurant_id)
+            ):
+                income_totals[rest_id] = (
+                    Decimal(str(today_total or "0.00")),
+                    Decimal(str(lifetime_total or "0.00")),
+                )
+
     summaries: list[RestaurantDashboardSummary] = []
     for restaurant, role in memberships:
         total_items, available_items = menu_counts.get(restaurant.id, (0, 0))
+        can_view_financials = role in {
+            RestaurantMemberRole.OWNER.value,
+            RestaurantMemberRole.MANAGER.value,
+        }
+        today_income, lifetime_income = income_totals.get(
+            restaurant.id, (Decimal("0.00"), Decimal("0.00"))
+        )
         summaries.append(
             RestaurantDashboardSummary(
                 id=restaurant.id,
@@ -256,6 +323,8 @@ def list_my_restaurant_summaries(
                 ),
                 total_menu_items=total_items,
                 available_menu_items=available_items,
+                today_net_income=today_income if can_view_financials else None,
+                lifetime_net_income=lifetime_income if can_view_financials else None,
             )
         )
     return summaries

@@ -549,12 +549,8 @@ def test_failed_owner_membership_insert_rolls_back_restaurant(
     user_id = uuid4()
     add_profile(db_session, user_id)
     original_flush = db_session.flush
-    flush_count = 0
-
     def fail_membership_flush(*args, **kwargs) -> None:
-        nonlocal flush_count
-        flush_count += 1
-        if flush_count == 2:
+        if any(isinstance(obj, RestaurantMember) for obj in db_session.new):
             raise IntegrityError(
                 "INSERT restaurant_members",
                 {},
@@ -563,13 +559,36 @@ def test_failed_owner_membership_insert_rolls_back_restaurant(
         original_flush(*args, **kwargs)
 
     monkeypatch.setattr(db_session, "flush", fail_membership_flush)
-    response = client.post(
+    with pytest.raises(IntegrityError):
+        client.post(
+            "/restaurant-applications",
+            headers=bearer(token_factory(user_id)),
+            json={"name": "Atomic Cafe"},
+        )
+
+    assert db_session.scalar(select(Restaurant.id)) is None
+    assert db_session.scalar(select(RestaurantMember.id)) is None
+
+    # Session remains usable after rollback and recognized active-owner constraint returns 409.
+    if db_session.get(Profile, user_id) is None:
+        add_profile(db_session, user_id)
+
+    def fail_active_owner_constraint(*args, **kwargs) -> None:
+        if any(isinstance(obj, RestaurantMember) for obj in db_session.new):
+            raise IntegrityError(
+                "INSERT restaurant_members",
+                {},
+                RuntimeError("UNIQUE constraint failed: uq_restaurant_members_active_owner_user"),
+            )
+        original_flush(*args, **kwargs)
+
+    monkeypatch.setattr(db_session, "flush", fail_active_owner_constraint)
+    conflict_response = client.post(
         "/restaurant-applications",
         headers=bearer(token_factory(user_id)),
-        json={"name": "Atomic Cafe"},
+        json={"name": "Atomic Cafe Conflict"},
     )
-
-    assert response.status_code == 409
+    assert conflict_response.status_code == 409
     assert db_session.scalar(select(Restaurant.id)) is None
     assert db_session.scalar(select(RestaurantMember.id)) is None
 
@@ -2076,11 +2095,13 @@ def test_order_rounds_fixed_five_percent_commission_half_up_and_preserves_snapsh
         "name": "Order Cafe",
         "slug": restaurant.slug,
         "vendor_type": "restaurant",
+        "logo_url": None,
     }
     assert order_data["items"] == [
         {
             "menu_item_id": str(menu_item.id),
             "item_name": "Original bowl",
+            "image_url": None,
             "unit_price": "0.50",
             "quantity": 1,
             "line_total": "0.50",
@@ -5846,6 +5867,9 @@ def test_restaurant_members_can_view_paid_order_safely(
         "id",
         "order_number",
         "restaurant_id",
+        "subtotal",
+        "commission_amount",
+        "restaurant_amount",
         "total_amount",
         "order_status",
         "payment_status",
@@ -6125,6 +6149,9 @@ def test_restaurant_members_can_mark_eligible_orders_ready(
         "id",
         "order_number",
         "restaurant_id",
+        "subtotal",
+        "commission_amount",
+        "restaurant_amount",
         "total_amount",
         "order_status",
         "payment_status",

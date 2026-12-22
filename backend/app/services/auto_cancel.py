@@ -19,6 +19,13 @@ from app.models import (
     RefundStatus,
 )
 from app.services.db_concurrency import run_with_concurrency_retry
+from app.services.notifications import (
+    RealtimeDispatchEnvelope,
+    capture_realtime_envelope,
+    dispatch_order_outbox_realtime_best_effort,
+    enqueue_order_cancelled_event,
+    session_factory_for_session,
+)
 from app.services.order_deadlines import acceptance_deadline, as_utc
 from app.services.refunds import amount_to_paise
 
@@ -170,10 +177,21 @@ def cancel_overdue_order_by_id(
                     next_attempt_at=current_time,
                 )
             )
+        cancelled_outbox = enqueue_order_cancelled_event(db, order, now=current_time)
+        cancelled_envelope = capture_realtime_envelope(cancelled_outbox)
         db.commit()
-        return "cancelled"
+        return ("cancelled", cancelled_envelope)
 
-    return run_with_concurrency_retry(db, _attempt)
+    outcome = run_with_concurrency_retry(db, _attempt)
+    if isinstance(outcome, tuple):
+        status_label, cancelled_envelope = outcome
+        dispatch_order_outbox_realtime_best_effort(
+            settings,
+            cancelled_envelope,
+            session_factory=session_factory_for_session(db),
+        )
+        return status_label
+    return outcome
 
 
 def process_due_order_cancellations(

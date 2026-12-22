@@ -166,7 +166,7 @@ describe('useOrderRealtime', () => {
       expect(onEvent).not.toHaveBeenCalled()
 
       act(() => {
-        vi.advanceTimersByTime(15_000)
+        vi.advanceTimersByTime(5_000)
       })
       expect(onEvent).toHaveBeenCalledTimes(1)
       expect(onEvent).toHaveBeenCalledWith(undefined)

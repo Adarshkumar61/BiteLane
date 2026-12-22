@@ -9,6 +9,8 @@ import {
 import { useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
+import { useOptionalAuth } from '@/auth/AuthContext'
+import { useCurrentProfile } from '@/hooks/useCurrentProfile'
 import {
   PUBLIC_DISCOVERY_GC_TIME_MS,
   PUBLIC_DISCOVERY_STALE_TIME_MS,
@@ -64,6 +66,14 @@ const roles = [
 
 export function LandingPage() {
   const location = useLocation()
+  const auth = useOptionalAuth()
+  const session = auth?.session ?? null
+  const profileQuery = useCurrentProfile({ enabled: Boolean(session?.user.id) })
+  const profile = profileQuery.data ?? null
+  const isVendorOrAdmin = Boolean(
+    session &&
+      (profile?.role === 'admin' || profile?.has_restaurant_access),
+  )
   const [searchTerm, setSearchTerm] = useState('')
   const [selectedVendorType, setSelectedVendorType] = useState<'all' | VendorType>('all')
   const restaurantsQuery = useQuery({
@@ -115,12 +125,23 @@ export function LandingPage() {
               <a href="#restaurants" className={buttonClassName('primary')}>
                 Browse restaurants
               </a>
-              <Link to="/orders" className={buttonClassName('ghost')}>
-                My orders
-              </Link>
-              <Link to="/partner/apply" className={buttonClassName('ghost')}>
-                Register your Shop / Restaurant
-              </Link>
+              {isVendorOrAdmin ? (
+                <Link
+                  to={profile?.role === 'admin' ? '/admin' : '/restaurants'}
+                  className={buttonClassName('ghost')}
+                >
+                  {profile?.role === 'admin' ? 'Admin dashboard' : 'Open Vendor Dashboard'}
+                </Link>
+              ) : (
+                <>
+                  <Link to="/orders" className={buttonClassName('ghost')}>
+                    My orders
+                  </Link>
+                  <Link to="/partner/apply" className={buttonClassName('ghost')}>
+                    Register your Shop / Restaurant
+                  </Link>
+                </>
+              )}
             </div>
           </div>
 
@@ -362,11 +383,22 @@ export function LandingPage() {
               Approved restaurant owners, managers, and staff manage menus, item availability,
               live incoming orders, and counter pickup verification from one workspace.
             </p>
-            <div className="mt-6">
-              <Link to="/partner/apply" className={buttonClassName('primary')}>
-                Register your Shop / Restaurant
-              </Link>
-            </div>
+            {!isVendorOrAdmin ? (
+              <div className="mt-6">
+                <Link to="/partner/apply" className={buttonClassName('primary')}>
+                  Register your Shop / Restaurant
+                </Link>
+              </div>
+            ) : (
+              <div className="mt-6">
+                <Link
+                  to={profile?.role === 'admin' ? '/admin' : '/restaurants'}
+                  className={buttonClassName('primary')}
+                >
+                  {profile?.role === 'admin' ? 'Admin dashboard' : 'Open Vendor Dashboard'}
+                </Link>
+              </div>
+            )}
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="rounded-3xl bg-sage p-6 text-paper">
