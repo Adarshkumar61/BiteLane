@@ -869,3 +869,554 @@ def test_migration_0019_service_role_retains_backend_access_postgres() -> None:
                 f"VALUES ('{uuid4()}', 'customer:{ids['cust_a']}', 'broadcast')"
             )
             conn.exec_driver_sql("RESET ROLE")
+
+
+# --- Step 3: Additional negative policy validation & postgres default-privileges tests ---
+
+
+_CUSTOMER_SELECT_VALID_USING = """
+    realtime.messages.extension = 'broadcast'
+    AND (SELECT auth.uid()) IS NOT NULL
+    AND realtime.topic() = ('customer:' || (SELECT auth.uid())::text)
+    AND EXISTS (
+        SELECT 1
+        FROM public.profiles AS p
+        WHERE p.id = (SELECT auth.uid())
+          AND (to_jsonb(p) ->> 'disabled_at') IS NULL
+    )
+"""
+
+
+def test_migration_0019_fails_preflight_on_non_select_command_and_with_check_policy_postgres() -> None:
+    """Test A (& Test C PG DDL check): Reject polcmd != 'r' (FOR ALL + WITH CHECK) and verify PG blocks WITH CHECK on SELECT."""
+    raw_url = _require_postgres_url()
+    cfg, script = _alembic_config_and_script()
+
+    with _isolated_supabase_schemas(raw_url) as (scoped_engine, _admin, pub_schema, _auth_schema, rt_schema):
+        with scoped_engine.begin() as conn:
+            _setup_pre_0019_with_broad_grants(conn, cfg, script, pub_schema)
+
+            # PostgreSQL 16 itself forbids WITH CHECK on FOR SELECT (ERROR: WITH CHECK cannot be applied to SELECT or DELETE),
+            # so a non-NULL polwithcheck with polcmd='r' is unreachable via valid DDL; 0019 keeps polwithcheck is None
+            # as defense-in-depth, while FOR ALL + WITH CHECK produces polcmd='*' + non-NULL polwithcheck.
+            with pytest.raises(ProgrammingError, match="WITH CHECK cannot be applied"):
+                with conn.begin_nested():
+                    conn.exec_driver_sql(
+                        f"""
+                        CREATE POLICY illegal_select_with_check
+                            ON "{rt_schema}".messages
+                            AS PERMISSIVE
+                            FOR SELECT
+                            TO authenticated
+                            USING (true)
+                            WITH CHECK (true)
+                        """
+                    )
+
+            conn.exec_driver_sql(
+                f'DROP POLICY bitelane_realtime_customer_select ON "{rt_schema}".messages'
+            )
+            conn.exec_driver_sql(
+                f"""
+                CREATE POLICY bitelane_realtime_customer_select
+                    ON "{rt_schema}".messages
+                    AS PERMISSIVE
+                    FOR ALL
+                    TO authenticated
+                    USING ({_CUSTOMER_SELECT_VALID_USING})
+                    WITH CHECK (true)
+                """
+            )
+            policy_meta = conn.execute(
+                text(
+                    """
+                    SELECT pol.polcmd::text AS polcmd,
+                           pol.polpermissive AS polpermissive,
+                           pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) AS polwithcheck
+                    FROM pg_catalog.pg_policy AS pol
+                    JOIN pg_catalog.pg_class AS c ON c.oid = pol.polrelid
+                    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'realtime'
+                      AND c.relname = 'messages'
+                      AND pol.polname = 'bitelane_realtime_customer_select'
+                    """
+                )
+            ).mappings().one()
+            assert policy_meta["polcmd"] == "*"
+            assert policy_meta["polpermissive"] is True
+            assert policy_meta["polwithcheck"] == "true"
+
+        with scoped_engine.connect() as conn:
+            trans = conn.begin()
+            conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+            with pytest.raises(RuntimeError, match=r"must use SELECT \('r'\)"):
+                _run_alembic_upgrade(
+                    conn,
+                    cfg,
+                    script,
+                    pub_schema=pub_schema,
+                    target_rev="0019_public_api_rls_hardening",
+                )
+            trans.rollback()
+
+        # Verify preflight did not mutate or repair the altered policy or advance Alembic revision.
+        with scoped_engine.begin() as conn:
+            assert (
+                conn.execute(text(f'SELECT version_num FROM "{pub_schema}".alembic_version')).scalar_one()
+                == "0018_catalog_seed_tracking"
+            )
+            polcmd_after = conn.execute(
+                text(
+                    """
+                    SELECT pol.polcmd::text
+                    FROM pg_catalog.pg_policy AS pol
+                    JOIN pg_catalog.pg_class AS c ON c.oid = pol.polrelid
+                    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'realtime'
+                      AND c.relname = 'messages'
+                      AND pol.polname = 'bitelane_realtime_customer_select'
+                    """
+                )
+            ).scalar_one()
+            assert polcmd_after == "*"
+
+
+def test_migration_0019_fails_preflight_on_restrictive_realtime_policy_postgres() -> None:
+    """Test B: Reject polpermissive = false (AS RESTRICTIVE) on managed realtime.messages policy."""
+    raw_url = _require_postgres_url()
+    cfg, script = _alembic_config_and_script()
+
+    with _isolated_supabase_schemas(raw_url) as (scoped_engine, _admin, pub_schema, _auth_schema, rt_schema):
+        with scoped_engine.begin() as conn:
+            _setup_pre_0019_with_broad_grants(conn, cfg, script, pub_schema)
+            conn.exec_driver_sql(
+                f'DROP POLICY bitelane_realtime_customer_select ON "{rt_schema}".messages'
+            )
+            conn.exec_driver_sql(
+                f"""
+                CREATE POLICY bitelane_realtime_customer_select
+                    ON "{rt_schema}".messages
+                    AS RESTRICTIVE
+                    FOR SELECT
+                    TO authenticated
+                    USING ({_CUSTOMER_SELECT_VALID_USING})
+                """
+            )
+            polpermissive_before = conn.execute(
+                text(
+                    """
+                    SELECT pol.polpermissive
+                    FROM pg_catalog.pg_policy AS pol
+                    JOIN pg_catalog.pg_class AS c ON c.oid = pol.polrelid
+                    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'realtime'
+                      AND c.relname = 'messages'
+                      AND pol.polname = 'bitelane_realtime_customer_select'
+                    """
+                )
+            ).scalar_one()
+            assert polpermissive_before is False
+
+        with scoped_engine.connect() as conn:
+            trans = conn.begin()
+            conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+            with pytest.raises(RuntimeError, match="must be AS PERMISSIVE"):
+                _run_alembic_upgrade(
+                    conn,
+                    cfg,
+                    script,
+                    pub_schema=pub_schema,
+                    target_rev="0019_public_api_rls_hardening",
+                )
+            trans.rollback()
+
+        with scoped_engine.begin() as conn:
+            assert (
+                conn.execute(text(f'SELECT version_num FROM "{pub_schema}".alembic_version')).scalar_one()
+                == "0018_catalog_seed_tracking"
+            )
+            polpermissive_after = conn.execute(
+                text(
+                    """
+                    SELECT pol.polpermissive
+                    FROM pg_catalog.pg_policy AS pol
+                    JOIN pg_catalog.pg_class AS c ON c.oid = pol.polrelid
+                    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'realtime'
+                      AND c.relname = 'messages'
+                      AND pol.polname = 'bitelane_realtime_customer_select'
+                    """
+                )
+            ).scalar_one()
+            assert polpermissive_after is False
+
+
+def test_migration_0019_fails_preflight_on_unexpected_public_table_policy_postgres() -> None:
+    """Test D: Reject unexpected pre-existing policy on ALL_RLS_TABLES before migration DDL runs."""
+    raw_url = _require_postgres_url()
+    cfg, script = _alembic_config_and_script()
+
+    with _isolated_supabase_schemas(raw_url) as (scoped_engine, _admin, pub_schema, _auth_schema, _rt_schema):
+        with scoped_engine.begin() as conn:
+            _setup_pre_0019_with_broad_grants(conn, cfg, script, pub_schema)
+            conn.exec_driver_sql(
+                f"""
+                CREATE POLICY unexpected_orders_public_read
+                    ON "{pub_schema}".orders
+                    AS PERMISSIVE
+                    FOR SELECT
+                    TO anon
+                    USING (true)
+                """
+            )
+            rls_before = conn.execute(
+                text(
+                    """
+                    SELECT c.relrowsecurity
+                    FROM pg_catalog.pg_class AS c
+                    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'orders'
+                    """
+                )
+            ).scalar_one()
+            assert rls_before is False
+
+        with scoped_engine.connect() as conn:
+            trans = conn.begin()
+            conn.exec_driver_sql(f'SET LOCAL search_path TO "{pub_schema}"')
+            with pytest.raises(
+                RuntimeError,
+                match=r"unexpected pre-existing policies found on public tables: orders\.unexpected_orders_public_read",
+            ):
+                _run_alembic_upgrade(
+                    conn,
+                    cfg,
+                    script,
+                    pub_schema=pub_schema,
+                    target_rev="0019_public_api_rls_hardening",
+                )
+            trans.rollback()
+
+        # Verify preflight failed BEFORE DDL: no RLS flip, no REVOKE, no version bump, policy untouched.
+        with scoped_engine.begin() as conn:
+            assert (
+                conn.execute(text(f'SELECT version_num FROM "{pub_schema}".alembic_version')).scalar_one()
+                == "0018_catalog_seed_tracking"
+            )
+            rls_after = conn.execute(
+                text(
+                    """
+                    SELECT c.relrowsecurity
+                    FROM pg_catalog.pg_class AS c
+                    JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = 'orders'
+                    """
+                )
+            ).scalar_one()
+            assert rls_after is False
+            assert (
+                conn.execute(
+                    text(
+                        f"SELECT has_table_privilege('anon', '\"{pub_schema}\".orders', 'SELECT')"
+                    )
+                ).scalar_one()
+                is True
+            )
+            policy_exists = conn.execute(
+                text(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_policy AS pol
+                        JOIN pg_catalog.pg_class AS c ON c.oid = pol.polrelid
+                        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public'
+                          AND c.relname = 'orders'
+                          AND pol.polname = 'unexpected_orders_public_read'
+                    )
+                    """
+                )
+            ).scalar_one()
+            assert policy_exists is True
+
+
+def test_migration_0019_postgres_and_current_user_default_privileges_postgres() -> None:
+    """Section 3: Exercise ALTER DEFAULT PRIVILEGES FOR ROLE postgres and current_user != 'postgres'."""
+    raw_url = _require_postgres_url()
+    db_url = _validated_database_url(raw_url)
+    cfg, script = _alembic_config_and_script()
+    unrelated_role = f"test_unrelated_acl_{uuid4().hex[:10]}"
+
+    outer_admin = create_engine(db_url, pool_pre_ping=True)
+    created_postgres_role = False
+    created_unrelated_role = False
+    current_exec_before = ""
+    granted_pg_membership = False
+
+    try:
+        with outer_admin.begin() as conn:
+            current_exec_before = str(conn.execute(text("SELECT current_user")).scalar_one())
+            has_pg = conn.execute(
+                text("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'postgres')")
+            ).scalar_one()
+            if not has_pg:
+                conn.exec_driver_sql(
+                    "CREATE ROLE postgres NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE"
+                )
+                created_postgres_role = True
+            if current_exec_before != "postgres":
+                conn.exec_driver_sql(f'GRANT postgres TO "{current_exec_before}"')
+                granted_pg_membership = True
+
+            conn.exec_driver_sql(
+                f'CREATE ROLE "{unrelated_role}" NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE'
+            )
+            created_unrelated_role = True
+            conn.exec_driver_sql(f'GRANT "{unrelated_role}" TO "{current_exec_before}"')
+
+        with _isolated_supabase_schemas(raw_url) as (scoped_engine, _admin_engine, pub_schema, auth_schema, rt_schema):
+            with scoped_engine.begin() as conn:
+                _setup_pre_0019_with_broad_grants(conn, cfg, script, pub_schema)
+
+                # Transfer isolated schema objects to non-superuser role `postgres` so 0019 runs purely as `postgres`.
+                conn.exec_driver_sql(f'ALTER SCHEMA "{pub_schema}" OWNER TO postgres')
+                conn.exec_driver_sql(f'GRANT USAGE, CREATE ON SCHEMA "{pub_schema}" TO "{unrelated_role}"')
+                conn.exec_driver_sql(f'GRANT USAGE ON SCHEMA "{auth_schema}" TO postgres')
+                conn.exec_driver_sql(f'GRANT USAGE ON SCHEMA "{rt_schema}" TO postgres')
+
+                for tbl in conn.execute(
+                    text(
+                        """
+                        SELECT c.relname::text
+                        FROM pg_catalog.pg_class AS c
+                        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+                        """
+                    )
+                ).scalars():
+                    conn.exec_driver_sql(f'ALTER TABLE "{pub_schema}"."{tbl}" OWNER TO postgres')
+                for seq in conn.execute(
+                    text(
+                        """
+                        SELECT c.relname::text
+                        FROM pg_catalog.pg_class AS c
+                        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public' AND c.relkind = 'S'
+                        """
+                    )
+                ).scalars():
+                    conn.exec_driver_sql(f'ALTER SEQUENCE "{pub_schema}"."{seq}" OWNER TO postgres')
+
+                # Pre-existing permissive default ACLs for postgres and unrelated default ACL for unrelated_role.
+                conn.exec_driver_sql("SET LOCAL ROLE postgres")
+                conn.exec_driver_sql(
+                    f'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA "{pub_schema}" '
+                    "GRANT ALL ON TABLES TO PUBLIC, anon, authenticated"
+                )
+                conn.exec_driver_sql(
+                    f'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA "{pub_schema}" '
+                    "GRANT ALL ON SEQUENCES TO PUBLIC, anon, authenticated"
+                )
+                conn.exec_driver_sql("RESET ROLE")
+
+                conn.exec_driver_sql(f'SET LOCAL ROLE "{unrelated_role}"')
+                conn.exec_driver_sql(
+                    f'ALTER DEFAULT PRIVILEGES FOR ROLE "{unrelated_role}" IN SCHEMA "{pub_schema}" '
+                    "GRANT SELECT ON TABLES TO anon"
+                )
+                conn.exec_driver_sql("RESET ROLE")
+
+                def _read_defacl() -> dict[tuple[str, str], list[str]]:
+                    return {
+                        (row["role_name"], row["objtype"]): list(row["acl_entries"])
+                        for row in conn.execute(
+                            text(
+                                """
+                                SELECT pg_catalog.pg_get_userbyid(d.defaclrole)::text AS role_name,
+                                       d.defaclobjtype::text AS objtype,
+                                       COALESCE(
+                                           ARRAY(SELECT a::text FROM unnest(d.defaclacl) AS a ORDER BY 1),
+                                           ARRAY[]::text[]
+                                       ) AS acl_entries
+                                FROM pg_catalog.pg_default_acl AS d
+                                INNER JOIN pg_catalog.pg_namespace AS n ON n.oid = d.defaclnamespace
+                                WHERE n.nspname = 'public'
+                                ORDER BY role_name, objtype
+                                """
+                            )
+                        ).mappings()
+                    }
+
+                defacl_before = _read_defacl()
+                for objtype in ("r", "S"):
+                    assert ("postgres", objtype) in defacl_before
+                    assert any(
+                        entry.startswith("anon=")
+                        for entry in defacl_before[("postgres", objtype)]
+                    )
+                    assert any(
+                        entry.startswith("authenticated=")
+                        for entry in defacl_before[("postgres", objtype)]
+                    )
+                    assert any(
+                        entry.startswith("=")
+                        for entry in defacl_before[("postgres", objtype)]
+                    )
+
+                # Execute migration 0019 specifically as role `postgres`.
+                conn.exec_driver_sql("SET LOCAL ROLE postgres")
+                applied = _run_alembic_upgrade(
+                    conn,
+                    cfg,
+                    script,
+                    pub_schema=pub_schema,
+                    target_rev="0019_public_api_rls_hardening",
+                )
+                assert applied == ["0019_public_api_rls_hardening"]
+                conn.exec_driver_sql("RESET ROLE")
+
+                # Inspect pg_default_acl: postgres entries are either deleted back to PostgreSQL's
+                # owner-only default or retain zero PUBLIC/anon/authenticated grants;
+                # unrelated_role entry must remain intact.
+                defacl_rows = _read_defacl()
+                for objtype in ("r", "S"):
+                    entries = defacl_rows.get(("postgres", objtype), [])
+                    assert not any(
+                        entry.startswith(("anon=", "authenticated=", "="))
+                        for entry in entries
+                    )
+                assert (unrelated_role, "r") in defacl_rows
+                assert any(
+                    entry.startswith("anon=r/") for entry in defacl_rows[(unrelated_role, "r")]
+                )
+
+                # Verify future objects created by `postgres` in pub_schema receive zero client privileges.
+                conn.exec_driver_sql("SET LOCAL ROLE postgres")
+                conn.exec_driver_sql(
+                    f'CREATE TABLE "{pub_schema}".future_pg_table (id serial PRIMARY KEY, secret text)'
+                )
+                conn.exec_driver_sql("RESET ROLE")
+
+                for role_name in ("public", "anon", "authenticated"):
+                    assert (
+                        conn.execute(
+                            text(
+                                f"SELECT has_table_privilege(:role_name, '\"{pub_schema}\".future_pg_table', 'SELECT')"
+                            ),
+                            {"role_name": role_name},
+                        ).scalar_one()
+                        is False
+                    )
+                    assert (
+                        conn.execute(
+                            text(
+                                f"SELECT has_sequence_privilege(:role_name, '\"{pub_schema}\".future_pg_table_id_seq', 'USAGE,SELECT')"
+                            ),
+                            {"role_name": role_name},
+                        ).scalar_one()
+                        is False
+                    )
+
+                # Verify runtime 42501 denial as anon and authenticated on the newly created future table.
+                for client_role in ("anon", "authenticated"):
+                    conn.exec_driver_sql(f"SET LOCAL ROLE {client_role}")
+                    with pytest.raises(ProgrammingError) as exc_info:
+                        with conn.begin_nested():
+                            conn.exec_driver_sql(f'SELECT * FROM "{pub_schema}".future_pg_table')
+                    assert getattr(exc_info.value.orig, "sqlstate", None) == "42501"
+                    conn.exec_driver_sql("RESET ROLE")
+
+                # Reclaim object ownership before schema teardown if postgres role will be dropped.
+                for tbl in conn.execute(
+                    text(
+                        """
+                        SELECT c.relname::text
+                        FROM pg_catalog.pg_class AS c
+                        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+                        """
+                    )
+                ).scalars():
+                    conn.exec_driver_sql(
+                        f'ALTER TABLE "{pub_schema}"."{tbl}" OWNER TO "{current_exec_before}"'
+                    )
+                for seq in conn.execute(
+                    text(
+                        """
+                        SELECT c.relname::text
+                        FROM pg_catalog.pg_class AS c
+                        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public' AND c.relkind = 'S'
+                        """
+                    )
+                ).scalars():
+                    conn.exec_driver_sql(
+                        f'ALTER SEQUENCE "{pub_schema}"."{seq}" OWNER TO "{current_exec_before}"'
+                    )
+                conn.exec_driver_sql(
+                    f'ALTER SCHEMA "{pub_schema}" OWNER TO "{current_exec_before}"'
+                )
+                conn.exec_driver_sql(
+                    f'REVOKE ALL ON SCHEMA "{pub_schema}" FROM "{unrelated_role}", postgres'
+                )
+
+        # Part B: Separately verify the `current_user != 'postgres'` default-privileges path
+        # while `postgres` role ALSO exists in the cluster.
+        if current_exec_before != "postgres":
+            with _isolated_supabase_schemas(raw_url) as (
+                scoped_engine_cu,
+                _admin_cu,
+                pub_schema_cu,
+                _auth_schema_cu,
+                _rt_schema_cu,
+            ):
+                with scoped_engine_cu.begin() as conn_cu:
+                    _setup_pre_0019_with_broad_grants(conn_cu, cfg, script, pub_schema_cu)
+                    conn_cu.exec_driver_sql(
+                        f'ALTER DEFAULT PRIVILEGES IN SCHEMA "{pub_schema_cu}" '
+                        "GRANT ALL ON TABLES TO PUBLIC, anon, authenticated"
+                    )
+                    conn_cu.exec_driver_sql(
+                        f'ALTER DEFAULT PRIVILEGES IN SCHEMA "{pub_schema_cu}" '
+                        "GRANT ALL ON SEQUENCES TO PUBLIC, anon, authenticated"
+                    )
+                    applied_cu = _run_alembic_upgrade(
+                        conn_cu,
+                        cfg,
+                        script,
+                        pub_schema=pub_schema_cu,
+                        target_rev="0019_public_api_rls_hardening",
+                    )
+                    assert applied_cu == ["0019_public_api_rls_hardening"]
+                    conn_cu.exec_driver_sql(
+                        f'CREATE TABLE "{pub_schema_cu}".future_cu_table (id serial PRIMARY KEY, note text)'
+                    )
+                    for role_name in ("public", "anon", "authenticated"):
+                        assert (
+                            conn_cu.execute(
+                                text(
+                                    f"SELECT has_table_privilege(:role_name, '\"{pub_schema_cu}\".future_cu_table', 'SELECT')"
+                                ),
+                                {"role_name": role_name},
+                            ).scalar_one()
+                            is False
+                        )
+                        assert (
+                            conn_cu.execute(
+                                text(
+                                    f"SELECT has_sequence_privilege(:role_name, '\"{pub_schema_cu}\".future_cu_table_id_seq', 'USAGE,SELECT')"
+                                ),
+                                {"role_name": role_name},
+                            ).scalar_one()
+                            is False
+                        )
+    finally:
+        with outer_admin.begin() as conn:
+            if created_unrelated_role:
+                conn.exec_driver_sql(f'REVOKE "{unrelated_role}" FROM "{current_exec_before}"')
+                conn.exec_driver_sql(f'DROP ROLE IF EXISTS "{unrelated_role}"')
+            if granted_pg_membership:
+                conn.exec_driver_sql(f'REVOKE postgres FROM "{current_exec_before}"')
+            if created_postgres_role:
+                conn.exec_driver_sql("DROP ROLE IF EXISTS postgres")
+        outer_admin.dispose()
