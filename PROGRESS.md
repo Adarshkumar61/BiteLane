@@ -1,8 +1,8 @@
 # BiteLane Implementation Progress (`PROGRESS.md`)
 
-**Date:** 2026-12-20 (updated 2026-12-22)  
-**Branch:** `feature/phase-k-pickup-bypass-hardening` (local uncommitted changes on top of `855fb6a`)  
-**Scope:** Security/lifecycle hardening, real-time menu & order updates, partner UX improvements, role UI separation, and Swiggy-comparison production gap review.
+**Date:** 2026-12-24  
+**Branch:** `main` (Phase K–M implementation and documentation changes merged; this file does not describe a local working-tree state)  
+**Scope:** Current implementation progress for security/lifecycle hardening, real-time menu and order updates, partner UX, pickup flows, and Phase M vendor earnings/manual payout hardening.
 
 ---
 
@@ -65,21 +65,22 @@
 
 ---
 
-## 3. Verification Status (Local Working Tree)
+## 3. Verification Status (Historical Phase L Snapshot)
 
-- **Backend unit/API suite (`pytest backend/tests --ignore=backend/tests/integration`):** `404 passed` (isolated SQLite, mocked Razorpay/Realtime/WebPush).
-- **Alembic heads (`alembic heads`):** Single head `0020_security_ux_lifecycle`.
-- **PostgreSQL integration suite (`pytest backend/tests/integration -q`):** Non-PostgreSQL checks passed; live PostgreSQL tests skipped (`s`) because `BITELANE_TEST_DATABASE_URL` was unset and Docker was not running.
-- **Frontend Vitest suite (`npm --prefix frontend test -- --run`):** `18` test files passed, `111` tests passed, `0` failed, `0` skipped.
-- **Frontend lint (`npm --prefix frontend run lint`):** `0` errors (`1` pre-existing warning on `Button.tsx`).
-- **Frontend TypeScript + Vite PWA build (`npm --prefix frontend run build`):** Passed cleanly (`dist/sw.js` generated).
-- **`git diff --check`:** Clean.
+The following is a historical snapshot from the Phase L work, not the current merged repository's complete test status:
+- **Backend unit/API suite:** `404 passed` (isolated SQLite, mocked Razorpay/Realtime/WebPush).
+- **Alembic heads:** Single head `0020_security_ux_lifecycle` at that historical checkpoint.
+- **PostgreSQL integration suite:** Live PostgreSQL tests were skipped at that checkpoint because `BITELANE_TEST_DATABASE_URL` was unset and Docker was not running.
+- **Frontend Vitest suite:** `18` test files passed, `111` tests passed, `0` failed, `0` skipped.
+- **Frontend lint:** `0` errors (`1` pre-existing warning on `Button.tsx`).
+- **Frontend TypeScript + Vite PWA build:** Passed at that historical checkpoint.
+- **`git diff --check`:** Clean at that historical checkpoint.
 
 ---
 
 ## 4. Remaining Production / Swiggy-Parity Roadmap Items
 
-1. **Hosted Render/Vercel Deployment & Live Verification (Pending):** Deploy `bitelane-api` + `bitelane-worker` on Render and the Vite PWA on Vercel with production secrets for Supabase `dzrnmzouodvgwxeqcmzd` (migrations `0017`–`0024` already applied and verified), configure CORS and Supabase Auth redirect URLs, and run live acceptance verification (non-financial flows first, then separately authorized live Razorpay verification).
+1. **Hosted Render/Vercel Deployment & Live Verification (Pending):** Deploy `bitelane-api` + `bitelane-worker` on Render and the Vite PWA on Vercel with production secrets for Supabase `dzrnmzouodvgwxeqcmzd` (migrations `0017`–`0024` already applied and verified, as previously reported). Configure CORS and Supabase Auth redirect URLs, then run live acceptance verification (non-financial flows first; live Razorpay verification requires separate authorization).
 2. **Manual Vendor Payout Operations (Current Policy):** BiteLane uses manual vendor payouts (`0022`–`0024` ledger, batch reservations, and UTR/RRN confirmation) rather than automated Razorpay Route / RazorpayX transfers.
 3. **Event-Driven Push Delivery & Escalation:** Replace fixed worker polling latency with PostgreSQL `LISTEN/NOTIFY` or a dedicated job queue, plus automated unaccepted-order escalation alerts before the 10-minute auto-cancel cutoff.
 4. **Vendor Capacity Controls, Variants & Customer Discovery:** Add temporary busy-mode pause windows (`paused_until`), prep-time ETAs, item variants/add-ons, dish-level search, post-pickup ratings, and GST/commission CSV exports.
