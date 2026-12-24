@@ -79,8 +79,8 @@
 
 ## 4. Remaining Production / Swiggy-Parity Roadmap Items
 
-1. **Live PostgreSQL & Staging Validation:** Run `backend/tests/integration` with `BITELANE_TEST_DATABASE_URL` (specifically `test_migration_0020_postgres.py` orphan triggers and extended `notification_outbox` constraint), apply `0017`–`0020` in sequence to staging with owner RLS prerequisite (`bitelane_realtime_menu_select`), and test `app.worker` + live VAPID push + Razorpay Test Mode webhooks end-to-end.
-2. **Automated Vendor Payouts & Settlements:** Integrate Razorpay Route / RazorpayX automated transfers, bank/IFSC penny-drop verification, verified KYC workflows, and negative-balance clawback handling (`settlement_mode` is currently `ledger_only`).
+1. **Hosted Render/Vercel Deployment & Live Verification (Pending):** Deploy `bitelane-api` + `bitelane-worker` on Render and the Vite PWA on Vercel with production secrets for Supabase `dzrnmzouodvgwxeqcmzd` (migrations `0017`–`0024` already applied and verified), configure CORS and Supabase Auth redirect URLs, and run live acceptance verification (non-financial flows first, then separately authorized live Razorpay verification).
+2. **Manual Vendor Payout Operations (Current Policy):** BiteLane uses manual vendor payouts (`0022`–`0024` ledger, batch reservations, and UTR/RRN confirmation) rather than automated Razorpay Route / RazorpayX transfers.
 3. **Event-Driven Push Delivery & Escalation:** Replace fixed worker polling latency with PostgreSQL `LISTEN/NOTIFY` or a dedicated job queue, plus automated unaccepted-order escalation alerts before the 10-minute auto-cancel cutoff.
 4. **Vendor Capacity Controls, Variants & Customer Discovery:** Add temporary busy-mode pause windows (`paused_until`), prep-time ETAs, item variants/add-ons, dish-level search, post-pickup ratings, and GST/commission CSV exports.
 
@@ -88,7 +88,7 @@
 
 ## 5. Phase M — Vendor Earnings, Manual Payouts & Hardening (`2026-12-24`)
 
-- **Migrations `0021`–`0024` (Local PostgreSQL 16 Verified; Production Rollout Pending):**
+- **Migrations `0021`–`0024` (Local PostgreSQL 16 & Production `dzrnmzouodvgwxeqcmzd` Verified):**
   - `0021_single_vendor_owner_lock`: Enforces at most one non-rejected owner membership per user via `is_active_owner` + `uq_restaurant_members_active_owner_user` and sync triggers.
   - `0022_vendor_earnings_and_payouts`: Adds `vendor_ledger_entries`, `payout_batches`, `payout_batch_items`, and `payout_audit_logs` with `RESTRICT` FKs, RLS enabled, and public privileges revoked.
   - `0023_payout_immutability_triggers`: Adds PostgreSQL `BEFORE UPDATE OR DELETE` immutability triggers (`SET search_path = ''`, `EXECUTE` revoked from `PUBLIC`/`anon`/`authenticated`) plus ORM `before_update` guard on `PayoutBatch`.
@@ -99,5 +99,5 @@
   - Added 5-minute future `paid_at` clock-skew tolerance validation in `confirm_payout_batch_payment` (`payouts.py`).
   - Surfaced `payoutsQuery.isError` + **Retry payouts** in `RestaurantEarningsPage.tsx`, stabilized `Idempotency-Key` per logical batch-creation attempt in `AdminPayoutsPage.tsx`, and added `min-w-0` / `break-words` / `break-all` wrapping for narrow viewports.
   - Fixed `frontend/src/lib/money.ts` (`MONEY_PATTERN` and `formatPaise`) so negative refund-adjustment amounts (e.g. `"-95.00"`) format cleanly as `"-₹95.00"` instead of throwing.
-- **Local Verification:** Backend non-integration (`416 passed`), local PostgreSQL 16 integration (`147 passed` on `bitelane-test-postgres`), frontend Vitest (`122 passed` across `20` files), `oxlint` (`0` errors), `tsc -b` + `vite build`, and headless Chrome CDP viewport checks (`320px`–`430px`, zero horizontal overflow, mocked local auth/API).
-- **Pending Production Prerequisites (`dzrnmzouodvgwxeqcmzd`, reported at `0016`):** Requires authorized read-only preflight, owner-authorized pre-creation of `bitelane_realtime_menu_select` on `realtime.messages` before `0017`, and operator-approved duplicate-owner resolution (`test-shop` / `test122`) before `0021`.
+- **Local Verification:** Backend non-integration (`418 passed`), local PostgreSQL 16 integration (`147 passed` on `bitelane-test-postgres`), frontend Vitest (`122 passed` across `20` files), `oxlint` (`0` errors), `tsc -b` + `vite build`, and headless Chrome CDP viewport checks (`320px`–`430px`, zero horizontal overflow, mocked local auth/API).
+- **Production Database (`dzrnmzouodvgwxeqcmzd`, `2026-12-24`):** Migrations `0017` through `0024` have been applied in order and verified (`public.alembic_version = '0024_prevent_paid_batch_item_reassignment'`, `bitelane_realtime_menu_select` active on `realtime.messages`, `0` duplicate owners, RLS enabled and `0023`/`0024` immutability triggers active). Live Render/Vercel deployment and live Razorpay acceptance testing remain **Pending**.
