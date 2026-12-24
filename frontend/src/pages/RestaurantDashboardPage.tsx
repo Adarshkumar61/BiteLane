@@ -108,6 +108,14 @@ export function RestaurantDashboardPage() {
                       >
                         Incoming orders
                       </Link>
+                      {restaurant.role !== 'staff' ? (
+                        <Link
+                          className={buttonClassName('secondary')}
+                          to={`/restaurants/${encodeURIComponent(restaurant.id)}/earnings`}
+                        >
+                          Earnings &amp; payouts
+                        </Link>
+                      ) : null}
                       <Link
                         className={buttonClassName('secondary')}
                         to={`/restaurants/${encodeURIComponent(restaurant.id)}`}

@@ -906,3 +906,179 @@ export async function fetchHealth(): Promise<HealthResponse> {
   }
   return (await response.json()) as HealthResponse
 }
+
+export function fetchVendorEarningsSummary(
+  restaurantId: string,
+  options?: { signal?: AbortSignal },
+): Promise<import('@/types').VendorEarningsSummary> {
+  return authenticatedRequest(
+    `/restaurants/${encodeURIComponent(restaurantId)}/earnings/summary`,
+    { signal: options?.signal },
+  )
+}
+
+export function fetchVendorEarningsLedger(
+  restaurantId: string,
+  options?: {
+    filter?: import('@/types').VendorLedgerFilter
+    limit?: number
+    offset?: number
+    signal?: AbortSignal
+  },
+): Promise<import('@/types').VendorLedgerHistoryResponse> {
+  const params = new URLSearchParams()
+  if (options?.filter) params.set('filter', options.filter)
+  if (options?.limit !== undefined) params.set('limit', String(options.limit))
+  if (options?.offset !== undefined) params.set('offset', String(options.offset))
+  const q = params.toString()
+  return authenticatedRequest(
+    `/restaurants/${encodeURIComponent(restaurantId)}/earnings/ledger${q ? `?${q}` : ''}`,
+    { signal: options?.signal },
+  )
+}
+
+export function fetchVendorPayouts(
+  restaurantId: string,
+  options?: { limit?: number; offset?: number; signal?: AbortSignal },
+): Promise<import('@/types').VendorPayoutBatchSummary[]> {
+  const params = new URLSearchParams()
+  if (options?.limit !== undefined) params.set('limit', String(options.limit))
+  if (options?.offset !== undefined) params.set('offset', String(options.offset))
+  const q = params.toString()
+  return authenticatedRequest(
+    `/restaurants/${encodeURIComponent(restaurantId)}/payouts${q ? `?${q}` : ''}`,
+    { signal: options?.signal },
+  )
+}
+
+export function fetchVendorPayoutDetail(
+  restaurantId: string,
+  batchId: string,
+  options?: { signal?: AbortSignal },
+): Promise<import('@/types').VendorPayoutBatchDetail> {
+  return authenticatedRequest(
+    `/restaurants/${encodeURIComponent(restaurantId)}/payouts/${encodeURIComponent(batchId)}`,
+    { signal: options?.signal },
+  )
+}
+
+export function fetchAdminPayoutOverview(options?: {
+  signal?: AbortSignal
+}): Promise<import('@/types').AdminPayoutOverview> {
+  return authenticatedRequest('/admin/payouts/overview', {
+    signal: options?.signal,
+  })
+}
+
+export function fetchAdminVendorPayoutPreview(
+  restaurantId: string,
+  options?: { signal?: AbortSignal },
+): Promise<import('@/types').AdminVendorPreviewResponse> {
+  return authenticatedRequest(
+    `/admin/payouts/vendors/${encodeURIComponent(restaurantId)}/preview`,
+    { signal: options?.signal },
+  )
+}
+
+export function createAdminPayoutBatch(
+  payload: {
+    restaurant_id: string
+    initial_status?: 'draft' | 'pending_payment'
+    admin_note?: string | null
+  },
+  idempotencyKey: string,
+): Promise<import('@/types').AdminPayoutBatchDetail> {
+  return authenticatedRequest('/admin/payouts/batches', {
+    method: 'POST',
+    headers: { 'Idempotency-Key': idempotencyKey },
+    body: JSON.stringify(payload),
+  })
+}
+
+export function fetchAdminPayoutBatches(options?: {
+  status?: import('@/types').PayoutBatchStatus
+  restaurantId?: string
+  limit?: number
+  offset?: number
+  signal?: AbortSignal
+}): Promise<import('@/types').AdminPayoutBatchSummary[]> {
+  const params = new URLSearchParams()
+  if (options?.status) params.set('status', options.status)
+  if (options?.restaurantId) params.set('restaurant_id', options.restaurantId)
+  if (options?.limit !== undefined) params.set('limit', String(options.limit))
+  if (options?.offset !== undefined) params.set('offset', String(options.offset))
+  const q = params.toString()
+  return authenticatedRequest(`/admin/payouts/batches${q ? `?${q}` : ''}`, {
+    signal: options?.signal,
+  })
+}
+
+export function fetchAdminPayoutBatchDetail(
+  batchId: string,
+  options?: { signal?: AbortSignal },
+): Promise<import('@/types').AdminPayoutBatchDetail> {
+  return authenticatedRequest(
+    `/admin/payouts/batches/${encodeURIComponent(batchId)}`,
+    { signal: options?.signal },
+  )
+}
+
+export function confirmAdminPayoutBatchPayment(
+  batchId: string,
+  payload: {
+    payment_method: import('@/types').PayoutPaymentMethod
+    payment_reference: string
+    paid_at: string
+    admin_note?: string | null
+  },
+): Promise<import('@/types').AdminPayoutBatchDetail> {
+  return authenticatedRequest(
+    `/admin/payouts/batches/${encodeURIComponent(batchId)}/confirm-payment`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function cancelAdminPayoutBatch(
+  batchId: string,
+  reason: string,
+): Promise<import('@/types').AdminPayoutBatchDetail> {
+  return authenticatedRequest(
+    `/admin/payouts/batches/${encodeURIComponent(batchId)}/cancel`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    },
+  )
+}
+
+export function failAdminPayoutBatch(
+  batchId: string,
+  reason: string,
+): Promise<import('@/types').AdminPayoutBatchDetail> {
+  return authenticatedRequest(
+    `/admin/payouts/batches/${encodeURIComponent(batchId)}/fail`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    },
+  )
+}
+
+export function fetchAdminPayoutAuditLogs(options?: {
+  restaurantId?: string
+  limit?: number
+  offset?: number
+  signal?: AbortSignal
+}): Promise<import('@/types').AdminPayoutAuditLogItem[]> {
+  const params = new URLSearchParams()
+  if (options?.restaurantId) params.set('restaurant_id', options.restaurantId)
+  if (options?.limit !== undefined) params.set('limit', String(options.limit))
+  if (options?.offset !== undefined) params.set('offset', String(options.offset))
+  const q = params.toString()
+  return authenticatedRequest(`/admin/payouts/audit-logs${q ? `?${q}` : ''}`, {
+    signal: options?.signal,
+  })
+}

@@ -45,7 +45,7 @@ def test_migration_0021_preflight_upgrade_triggers_and_downgrade_postgres(
         pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
 
     cfg, script = _alembic_config_and_script()
-    assert script.get_heads() == ["0021_single_vendor_owner_lock"]
+    assert script.get_heads() == ["0024_prevent_paid_batch_item_reassignment"]
     ordered = [
         rev.revision
         for rev in reversed(list(script.walk_revisions("base", "heads")))
@@ -61,6 +61,9 @@ def test_migration_0021_preflight_upgrade_triggers_and_downgrade_postgres(
         "0019_public_api_rls_hardening",
         "0020_security_ux_lifecycle",
         "0021_single_vendor_owner_lock",
+        "0022_vendor_earnings_and_payouts",
+        "0023_payout_immutability_triggers",
+        "0024_prevent_paid_batch_item_reassignment",
     ]
 
     with _isolated_supabase_schemas(raw_url) as (scoped_engine, _admin, pub_schema, auth_schema, _rt_schema):

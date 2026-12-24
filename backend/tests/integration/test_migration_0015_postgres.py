@@ -43,7 +43,7 @@ def test_migration_chain_fresh_0001_to_0015_isolated_schema() -> None:
         pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
 
     cfg, script = _alembic_config_and_script()
-    assert script.get_heads() == ["0021_single_vendor_owner_lock"]
+    assert script.get_heads() == ["0024_prevent_paid_batch_item_reassignment"]
     expected = [
         *_EXPECTED_MIGRATION_CHAIN,
         "0013_admin_audit_logs",

@@ -33,6 +33,7 @@ from app.services.notifications import (
     session_factory_for_session,
 )
 from app.services.order_deadlines import as_utc
+from app.services.payouts import record_refund_adjustment_if_eligible
 from app.services.razorpay_client import (
     RazorpayClient,
     RazorpayOutcomeUnknown,
@@ -369,6 +370,11 @@ def finalize_processed_refund(
     refund.next_attempt_at = None
     payment.status = PaymentStatus.REFUNDED.value
     order.payment_status = PaymentStatus.REFUNDED.value
+    record_refund_adjustment_if_eligible(
+        db,
+        refund.id,
+        source_event="refund.processed",
+    )
     return True, None
 
 

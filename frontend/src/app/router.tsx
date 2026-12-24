@@ -26,6 +26,11 @@ const AdminOrdersPage = lazy(() =>
     default: module.AdminOrdersPage,
   })),
 )
+const AdminPayoutsPage = lazy(() =>
+  import('@/pages/AdminPayoutsPage').then((module) => ({
+    default: module.AdminPayoutsPage,
+  })),
+)
 const AdminRefundsPage = lazy(() =>
   import('@/pages/AdminRefundsPage').then((module) => ({
     default: module.AdminRefundsPage,
@@ -75,6 +80,11 @@ const RestaurantApplicationPage = lazy(() =>
 const RestaurantDashboardPage = lazy(() =>
   import('@/pages/RestaurantDashboardPage').then((module) => ({
     default: module.RestaurantDashboardPage,
+  })),
+)
+const RestaurantEarningsPage = lazy(() =>
+  import('@/pages/RestaurantEarningsPage').then((module) => ({
+    default: module.RestaurantEarningsPage,
   })),
 )
 const RestaurantManagementPage = lazy(() =>
@@ -166,6 +176,14 @@ export function AppRouter() {
           }
         />
         <Route
+          path="/restaurants/:restaurantId/earnings"
+          element={
+            <ProtectedRoute allowedRole="customer" requireRestaurantAccess>
+              <RestaurantEarningsPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
           path="/admin"
           element={
             <ProtectedRoute allowedRole="admin">
@@ -194,6 +212,14 @@ export function AppRouter() {
           element={
             <ProtectedRoute allowedRole="admin">
               <AdminOrdersPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/admin/payouts"
+          element={
+            <ProtectedRoute allowedRole="admin">
+              <AdminPayoutsPage />
             </ProtectedRoute>
           }
         />

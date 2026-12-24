@@ -582,3 +582,12 @@ Then run read-only verification against the same staging project:
 - FastAPI `DATABASE_URL` still connects as `postgres` with `rolbypassrls = true`; never test business API requests using the browser anon/authenticated database roles.
 
 Migration 0019 is deliberately forward-only: its downgrade raises an explicit error rather than restoring the old grants that exposed business tables through the Data API. Use a separately reviewed forward migration for any recovery. Do not apply this migration to production without a separate rollout approval.
+
+## Phase M — Vendor Earnings, Manual Payouts & Immutability Triggers (`0021`–`0024`)
+
+- **Alembic Head:** `0024_prevent_paid_batch_item_reassignment (head)` (`0021_single_vendor_owner_lock` -> `0022_vendor_earnings_and_payouts` -> `0023_payout_immutability_triggers` -> `0024_prevent_paid_batch_item_reassignment`).
+- **Immutability & Concurrency:** PostgreSQL triggers enforce append-only `vendor_ledger_entries` and `payout_audit_logs`, immutable `paid` `payout_batches`, and `BEFORE INSERT OR UPDATE OR DELETE` protection on `payout_batch_items` against paid-batch insertion/reassignment/modification (`SET search_path = ''`, `EXECUTE` revoked from `PUBLIC`, `anon`, and `authenticated`). Superuser/table-owner DBAs remain outside trigger scope.
+- **Production Rollout Prerequisites (`dzrnmzouodvgwxeqcmzd`, reported at `0016`):**
+  1. Run read-only preflight SQL (`alembic_version`, `realtime.messages` RLS & policies, and `0021` duplicate non-rejected owners).
+  2. Have an owner-authorized Supabase SQL Editor session pre-create `bitelane_realtime_menu_select` on `realtime.messages` before `0017` (and ensure `bitelane_realtime_customer_select` and `bitelane_realtime_restaurant_select` exist before `0019`).
+  3. Obtain explicit operator approval and resolve duplicate non-rejected owners (e.g., `test-shop` / `test122`) while preserving `test-shop` orders and commissions before running `0021`–`0024`.

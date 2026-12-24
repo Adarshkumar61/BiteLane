@@ -364,7 +364,7 @@ def test_migration_chain_fresh_0001_to_0012_postgres() -> None:
         pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
 
     cfg, script = _alembic_config_and_script()
-    assert script.get_heads() == ["0021_single_vendor_owner_lock"]
+    assert script.get_heads() == ["0024_prevent_paid_batch_item_reassignment"]
     ordered = [
         rev.revision
         for rev in reversed(list(script.walk_revisions("base", "0012_google_oauth_profiles")))

@@ -31,6 +31,7 @@ const ADMIN_NAV_ITEMS: NavItem[] = [
   { to: '/admin/restaurant-applications', label: 'Restaurant applications' },
   { to: '/admin/restaurants', label: 'Restaurants' },
   { to: '/admin/orders', label: 'Orders and payments' },
+  { to: '/admin/payouts', label: 'Vendor payouts' },
   { to: '/admin/refunds', label: 'Refunds and settlements' },
   { to: '/admin/customers', label: 'Customers' },
   { to: '/admin/audit', label: 'Audit history' },
@@ -127,6 +128,14 @@ export function SiteHeader() {
                 to: `/restaurants/${encodeURIComponent(activeApprovedRestaurant.id)}/orders`,
                 label: 'Incoming orders',
               },
+              ...(activeApprovedRestaurant.role !== 'staff'
+                ? [
+                    {
+                      to: `/restaurants/${encodeURIComponent(activeApprovedRestaurant.id)}/earnings`,
+                      label: 'Earnings & payouts',
+                    },
+                  ]
+                : []),
               {
                 to: `/restaurants/${encodeURIComponent(activeApprovedRestaurant.id)}`,
                 label: 'Menu and restaurant management',

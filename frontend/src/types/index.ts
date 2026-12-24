@@ -614,3 +614,196 @@ export type AdminAuditResponse = {
   supported_sources: string[]
   unsupported_sources: string[]
 }
+
+export type VendorLedgerEntryType =
+  | 'order_earning'
+  | 'refund_adjustment'
+  | 'manual_adjustment'
+
+export type VendorLedgerFilter =
+  | 'all'
+  | 'earnings'
+  | 'pending'
+  | 'paid'
+  | 'adjustments'
+
+export type PayoutBatchStatus =
+  | 'draft'
+  | 'pending_payment'
+  | 'paid'
+  | 'failed'
+  | 'cancelled'
+
+export type PayoutPaymentMethod = 'upi' | 'bank_transfer'
+
+export type VendorEarningsSummary = {
+  restaurant_id: string
+  available_to_receive: string
+  pending_payout: string
+  total_earned: string
+  total_paid: string
+  total_gross_earned: string
+  total_commission_deducted: string
+  total_refund_adjustments: string
+  total_manual_adjustments: string
+  total_adjustments: string
+  blocked_amount: string
+  carry_forward_deficit: string
+  eligible_entry_count: number
+  eligible_order_count: number
+  last_payout_at: string | null
+  reconciliation_discrepancy: string
+  reconciliation_ok: boolean
+}
+
+export type VendorLedgerTransactionItem = {
+  id: string
+  entry_type: VendorLedgerEntryType
+  reference_label: string
+  order_id: string | null
+  order_number: string | null
+  refund_id: string | null
+  payout_batch_id: string | null
+  batch_reference: string | null
+  gross_amount: string
+  commission_amount: string
+  net_amount: string
+  status: string
+  explanation: string
+  reason: string | null
+  created_at: string
+}
+
+export type VendorLedgerHistoryResponse = {
+  items: VendorLedgerTransactionItem[]
+  total_count: number
+  has_more: boolean
+}
+
+export type VendorPayoutBatchSummary = {
+  id: string
+  batch_reference: string
+  status: PayoutBatchStatus
+  gross_amount: string
+  commission_amount: string
+  adjustment_amount: string
+  total_amount: string
+  currency: string
+  order_count: number
+  entry_count: number
+  payment_method: PayoutPaymentMethod | null
+  payment_reference: string | null
+  paid_at: string | null
+  failure_reason: string | null
+  created_at: string
+}
+
+export type VendorPayoutBatchOrderItem = {
+  ledger_entry_id: string
+  entry_type: VendorLedgerEntryType
+  order_id: string | null
+  order_number: string | null
+  refund_id: string | null
+  gross_amount: string
+  commission_amount: string
+  net_amount: string
+  reason: string | null
+  created_at: string
+}
+
+export type VendorPayoutBatchDetail = VendorPayoutBatchSummary & {
+  items: VendorPayoutBatchOrderItem[]
+}
+
+export type AdminVendorPayoutSummary = {
+  restaurant_id: string
+  restaurant_name: string
+  restaurant_slug: string
+  restaurant_status: RestaurantStatus
+  available_to_receive: string
+  pending_payout: string
+  total_earned: string
+  total_paid: string
+  total_refund_adjustments: string
+  total_manual_adjustments: string
+  blocked_amount: string
+  carry_forward_deficit: string
+  eligible_order_count: number
+  eligible_entry_count: number
+  last_payout_at: string | null
+  reconciliation_discrepancy: string
+  reconciliation_ok: boolean
+}
+
+export type AdminPayoutOverview = {
+  total_eligible_vendor_balance: string
+  total_pending_payouts: string
+  total_paid_out: string
+  total_refund_adjustments: string
+  total_carry_forward_deficit: string
+  eligible_vendor_count: number
+  reconciliation_discrepancy_count: number
+  vendors: AdminVendorPayoutSummary[]
+}
+
+export type AdminVendorPreviewEntry = {
+  ledger_entry_id: string
+  entry_type: VendorLedgerEntryType
+  order_id: string | null
+  order_number: string | null
+  refund_id: string | null
+  gross_amount: string
+  commission_amount: string
+  net_amount: string
+  description: string | null
+  reason: string | null
+  created_at: string
+}
+
+export type AdminVendorPreviewResponse = {
+  summary: AdminVendorPayoutSummary
+  entries: AdminVendorPreviewEntry[]
+}
+
+export type AdminPayoutBatchSummary = {
+  id: string
+  batch_reference: string
+  restaurant_id: string
+  restaurant_name: string | null
+  status: PayoutBatchStatus
+  gross_amount: string
+  commission_amount: string
+  adjustment_amount: string
+  total_amount: string
+  currency: string
+  order_count: number
+  entry_count: number
+  payment_method: PayoutPaymentMethod | null
+  payment_reference: string | null
+  paid_at: string | null
+  admin_note: string | null
+  failure_reason: string | null
+  created_by: string
+  confirmed_by: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type AdminPayoutAuditLogItem = {
+  id: string
+  payout_batch_id: string | null
+  restaurant_id: string
+  actor_id: string
+  action: string
+  previous_status: string | null
+  new_status: string | null
+  amount: string | null
+  payment_reference: string | null
+  reason: string | null
+  created_at: string
+}
+
+export type AdminPayoutBatchDetail = AdminPayoutBatchSummary & {
+  items: AdminVendorPreviewEntry[]
+  audit_logs: AdminPayoutAuditLogItem[]
+}

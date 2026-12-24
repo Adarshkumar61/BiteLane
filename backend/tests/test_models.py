@@ -64,6 +64,10 @@ EXPECTED_TABLES = {
     "notification_deliveries",
     "admin_audit_logs",
     "pickup_bypass_audit_logs",
+    "vendor_ledger_entries",
+    "payout_batches",
+    "payout_batch_items",
+    "payout_audit_logs",
 }
 
 

@@ -1469,3 +1469,364 @@ def _prevent_pickup_bypass_audit_update(_mapper, _connection, _target) -> None:
 @event.listens_for(PickupBypassAuditLog, "before_delete")
 def _prevent_pickup_bypass_audit_delete(_mapper, _connection, _target) -> None:
     raise ValueError("Pickup bypass audit records are immutable and cannot be deleted.")
+
+
+class VendorLedgerEntryType(str, Enum):
+    ORDER_EARNING = "order_earning"
+    REFUND_ADJUSTMENT = "refund_adjustment"
+    MANUAL_ADJUSTMENT = "manual_adjustment"
+
+
+class PayoutBatchStatus(str, Enum):
+    DRAFT = "draft"
+    PENDING_PAYMENT = "pending_payment"
+    PAID = "paid"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class PayoutPaymentMethod(str, Enum):
+    UPI = "upi"
+    BANK_TRANSFER = "bank_transfer"
+
+
+class VendorLedgerEntry(Base):
+    """Append-only authoritative vendor earnings and adjustment ledger."""
+
+    __tablename__ = "vendor_ledger_entries"
+    __table_args__ = (
+        CheckConstraint(
+            "entry_type IN ('order_earning', 'refund_adjustment', 'manual_adjustment')",
+            name="ck_vendor_ledger_entry_type",
+        ),
+        CheckConstraint("currency = 'INR'", name="ck_vendor_ledger_currency_inr"),
+        CheckConstraint(
+            "gross_amount - commission_amount = net_amount",
+            name="ck_vendor_ledger_net_equals_gross_minus_commission",
+        ),
+        CheckConstraint(
+            "(entry_type <> 'order_earning') OR ("
+            "order_id IS NOT NULL AND refund_id IS NULL "
+            "AND gross_amount >= 0 AND commission_amount >= 0 AND net_amount >= 0)",
+            name="ck_vendor_ledger_order_earning_shape",
+        ),
+        CheckConstraint(
+            "(entry_type <> 'refund_adjustment') OR ("
+            "order_id IS NOT NULL AND refund_id IS NOT NULL "
+            "AND gross_amount <= 0 AND commission_amount <= 0 AND net_amount <= 0 "
+            "AND reason IS NOT NULL AND length(trim(reason)) > 0)",
+            name="ck_vendor_ledger_refund_adjustment_shape",
+        ),
+        CheckConstraint(
+            "(entry_type <> 'manual_adjustment') OR ("
+            "net_amount <> 0 AND created_by IS NOT NULL "
+            "AND reason IS NOT NULL AND length(trim(reason)) > 0)",
+            name="ck_vendor_ledger_manual_adjustment_shape",
+        ),
+        CheckConstraint(
+            "length(source_event) > 0 AND length(source_event) <= 64",
+            name="ck_vendor_ledger_source_event_length",
+        ),
+        Index(
+            "uq_vendor_ledger_order_earning",
+            "order_id",
+            unique=True,
+            postgresql_where=text("entry_type = 'order_earning'"),
+            sqlite_where=text("entry_type = 'order_earning'"),
+        ),
+        Index(
+            "uq_vendor_ledger_refund_adjustment",
+            "refund_id",
+            unique=True,
+            postgresql_where=text("entry_type = 'refund_adjustment'"),
+            sqlite_where=text("entry_type = 'refund_adjustment'"),
+        ),
+        Index(
+            "ix_vendor_ledger_restaurant_created_at",
+            "restaurant_id",
+            "created_at",
+        ),
+        Index("ix_vendor_ledger_order_id", "order_id"),
+        Index("ix_vendor_ledger_refund_id", "refund_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    order_id: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("orders.id", ondelete="RESTRICT"),
+    )
+    refund_id: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("refunds.id", ondelete="RESTRICT"),
+    )
+    entry_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    gross_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    commission_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    net_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        nullable=False,
+        default="INR",
+        server_default="INR",
+    )
+    source_event: Mapped[str] = mapped_column(String(64), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(String(300))
+    reason: Mapped[Optional[str]] = mapped_column(String(500))
+    created_by: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="RESTRICT"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    restaurant: Mapped[Restaurant] = relationship()
+    order: Mapped[Optional[Order]] = relationship()
+    refund: Mapped[Optional[Refund]] = relationship()
+    creator: Mapped[Optional[Profile]] = relationship()
+
+
+@event.listens_for(VendorLedgerEntry, "before_update")
+def _prevent_vendor_ledger_update(_mapper, _connection, _target) -> None:
+    raise ValueError("Vendor ledger entries are append-only and cannot be updated.")
+
+
+@event.listens_for(VendorLedgerEntry, "before_delete")
+def _prevent_vendor_ledger_delete(_mapper, _connection, _target) -> None:
+    raise ValueError("Vendor ledger entries are append-only and cannot be deleted.")
+
+
+class PayoutBatch(TimestampMixin, Base):
+    """Manual vendor payout batch created by an administrator."""
+
+    __tablename__ = "payout_batches"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('draft', 'pending_payment', 'paid', 'failed', 'cancelled')",
+            name="ck_payout_batches_status",
+        ),
+        CheckConstraint("currency = 'INR'", name="ck_payout_batches_currency_inr"),
+        CheckConstraint("total_amount > 0", name="ck_payout_batches_total_positive"),
+        CheckConstraint("order_count >= 0", name="ck_payout_batches_order_count_nonnegative"),
+        CheckConstraint("entry_count > 0", name="ck_payout_batches_entry_count_positive"),
+        CheckConstraint(
+            "payment_method IS NULL OR payment_method IN ('upi', 'bank_transfer')",
+            name="ck_payout_batches_payment_method",
+        ),
+        CheckConstraint(
+            "(status <> 'paid') OR ("
+            "payment_method IS NOT NULL "
+            "AND payment_reference IS NOT NULL AND length(trim(payment_reference)) > 0 "
+            "AND paid_at IS NOT NULL AND confirmed_by IS NOT NULL)",
+            name="ck_payout_batches_paid_fields_required",
+        ),
+        CheckConstraint(
+            "length(batch_reference) > 0 AND length(batch_reference) <= 64",
+            name="ck_payout_batches_reference_length",
+        ),
+        CheckConstraint(
+            "length(idempotency_key) > 0 AND length(idempotency_key) <= 128",
+            name="ck_payout_batches_idempotency_length",
+        ),
+        UniqueConstraint("batch_reference", name="uq_payout_batches_batch_reference"),
+        UniqueConstraint("idempotency_key", name="uq_payout_batches_idempotency_key"),
+        Index(
+            "uq_payout_batches_payment_reference",
+            text("lower(payment_reference)"),
+            unique=True,
+            postgresql_where=text("payment_reference IS NOT NULL AND status = 'paid'"),
+            sqlite_where=text("payment_reference IS NOT NULL AND status = 'paid'"),
+        ),
+        Index("ix_payout_batches_restaurant_created_at", "restaurant_id", "created_at"),
+        Index("ix_payout_batches_status_created_at", "status", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    batch_reference: Mapped[str] = mapped_column(String(64), nullable=False)
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=PayoutBatchStatus.PENDING_PAYMENT.value,
+        server_default=PayoutBatchStatus.PENDING_PAYMENT.value,
+    )
+    gross_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    commission_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    adjustment_amount: Mapped[Decimal] = mapped_column(
+        Numeric(14, 2),
+        nullable=False,
+        default=Decimal("0.00"),
+        server_default="0.00",
+    )
+    total_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        nullable=False,
+        default="INR",
+        server_default="INR",
+    )
+    order_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    entry_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    payment_method: Mapped[Optional[str]] = mapped_column(String(24))
+    payment_reference: Mapped[Optional[str]] = mapped_column(String(128))
+    paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    admin_note: Mapped[Optional[str]] = mapped_column(String(500))
+    failure_reason: Mapped[Optional[str]] = mapped_column(String(500))
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_by: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    confirmed_by: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="RESTRICT"),
+    )
+
+    restaurant: Mapped[Restaurant] = relationship()
+    creator: Mapped[Profile] = relationship(foreign_keys=[created_by])
+    confirmer: Mapped[Optional[Profile]] = relationship(foreign_keys=[confirmed_by])
+    items: Mapped[list["PayoutBatchItem"]] = relationship(back_populates="batch")
+
+
+@event.listens_for(PayoutBatch, "before_update")
+def _prevent_paid_payout_batch_update(_mapper, _connection, target) -> None:
+    from sqlalchemy import inspect as sa_inspect
+
+    state = sa_inspect(target)
+    status_history = state.attrs.status.history
+    previous_status = status_history.deleted[0] if status_history.deleted else target.status
+    if previous_status == PayoutBatchStatus.PAID.value:
+        raise ValueError("Paid payout batch records are immutable and cannot be updated.")
+
+
+@event.listens_for(PayoutBatch, "before_delete")
+def _prevent_payout_batch_delete(_mapper, _connection, _target) -> None:
+    raise ValueError("Payout batch records cannot be deleted.")
+
+
+class PayoutBatchItem(Base):
+    """Links vendor ledger entries to at most one active or paid payout batch."""
+
+    __tablename__ = "payout_batch_items"
+    __table_args__ = (
+        UniqueConstraint(
+            "payout_batch_id",
+            "ledger_entry_id",
+            name="uq_payout_batch_items_batch_entry",
+        ),
+        Index(
+            "uq_payout_batch_items_active_ledger_entry",
+            "ledger_entry_id",
+            unique=True,
+            postgresql_where=text("is_active_reservation = true"),
+            sqlite_where=text("is_active_reservation = 1"),
+        ),
+        Index("ix_payout_batch_items_batch_id", "payout_batch_id"),
+        Index("ix_payout_batch_items_restaurant_id", "restaurant_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    payout_batch_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("payout_batches.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    ledger_entry_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("vendor_ledger_entries.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    is_active_reservation: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    batch: Mapped[PayoutBatch] = relationship(back_populates="items")
+    ledger_entry: Mapped[VendorLedgerEntry] = relationship()
+    restaurant: Mapped[Restaurant] = relationship()
+
+
+@event.listens_for(PayoutBatchItem, "before_delete")
+def _prevent_payout_batch_item_delete(_mapper, _connection, _target) -> None:
+    raise ValueError("Payout batch item records cannot be deleted.")
+
+
+class PayoutAuditLog(Base):
+    """Immutable audit trail for payout batch and ledger actions."""
+
+    __tablename__ = "payout_audit_logs"
+    __table_args__ = (
+        CheckConstraint(
+            "length(action) > 0 AND length(action) <= 64",
+            name="ck_payout_audit_logs_action_length",
+        ),
+        Index("ix_payout_audit_logs_batch_created_at", "payout_batch_id", "created_at"),
+        Index("ix_payout_audit_logs_restaurant_created_at", "restaurant_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    payout_batch_id: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("payout_batches.id", ondelete="RESTRICT"),
+    )
+    restaurant_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    actor_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    previous_status: Mapped[Optional[str]] = mapped_column(String(24))
+    new_status: Mapped[Optional[str]] = mapped_column(String(24))
+    amount: Mapped[Optional[Decimal]] = mapped_column(Numeric(14, 2))
+    payment_reference: Mapped[Optional[str]] = mapped_column(String(128))
+    reason: Mapped[Optional[str]] = mapped_column(String(500))
+    details_json: Mapped[Optional[str]] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    batch: Mapped[Optional[PayoutBatch]] = relationship()
+    restaurant: Mapped[Restaurant] = relationship()
+    actor: Mapped[Profile] = relationship()
+
+
+@event.listens_for(PayoutAuditLog, "before_update")
+def _prevent_payout_audit_update(_mapper, _connection, _target) -> None:
+    raise ValueError("Payout audit records are immutable and cannot be updated.")
+
+
+@event.listens_for(PayoutAuditLog, "before_delete")
+def _prevent_payout_audit_delete(_mapper, _connection, _target) -> None:
+    raise ValueError("Payout audit records are immutable and cannot be deleted.")

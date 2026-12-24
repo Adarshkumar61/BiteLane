@@ -44,6 +44,7 @@ from app.services.notifications import (
     session_factory_for_session,
 )
 from app.services.order_deadlines import acceptance_deadline
+from app.services.payouts import record_order_earning_if_eligible
 from app.services.pickup_verification import (
     PickupCodeCryptoError,
     as_utc,
@@ -764,6 +765,7 @@ def verify_restaurant_order_pickup(
             )
         )
         completed_outbox = enqueue_order_completed_event(db, order, now=now)
+        record_order_earning_if_eligible(db, order.id, source_event="order.completed")
         envelope = capture_realtime_envelope(completed_outbox)
         db.commit()
         return order, envelope
@@ -837,6 +839,7 @@ def complete_low_value_restaurant_order_pickup(
             )
         )
         completed_outbox = enqueue_order_completed_event(db, order, now=now)
+        record_order_earning_if_eligible(db, order.id, source_event="order.completed")
         envelope = capture_realtime_envelope(completed_outbox)
         db.commit()
         return order, envelope
@@ -934,6 +937,7 @@ def complete_restaurant_order_without_otp(
         )
         db.flush()
         completed_outbox = enqueue_order_completed_event(db, order, now=now)
+        record_order_earning_if_eligible(db, order.id, source_event="order.completed")
         envelope = capture_realtime_envelope(completed_outbox)
         db.commit()
         return order, envelope
