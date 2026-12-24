@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Callable
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -34,10 +34,14 @@ from app.models import (
     VendorLedgerEntryType,
 )
 from app.services.payouts import (
+    PayoutServiceError,
+    _has_verified_captured_payment,
     calculate_order_earning_amounts,
     compute_vendor_balance_summary,
+    create_payout_batch,
     record_order_earning_if_eligible,
     record_refund_adjustment_if_eligible,
+    sync_vendor_financial_ledger,
 )
 from tests.test_auth import add_profile, bearer, db_session, token_factory
 from tests.test_phase_l_hardening_ux import add_member_to_order, create_refund_eligible_order
@@ -486,3 +490,195 @@ def test_confirm_payment_paid_at_future_tolerance_validation(
         },
     )
     assert res_naive_past.status_code == 200, res_naive_past.text
+
+
+def test_phase_m_verified_payment_validation_for_earnings_and_sync(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    # 1. Missing provider_payment_id -> rejected on both direct credit and ledger sync.
+    o_no_pid, p_no_pid = _make_completed_order(db_session, total_amount=Decimal("100.00"))
+    p_no_pid.provider_payment_id = None
+    db_session.commit()
+    assert record_order_earning_if_eligible(db_session, o_no_pid.id) is None
+    sync_vendor_financial_ledger(db_session, restaurant_id=o_no_pid.restaurant_id)
+    assert (
+        db_session.scalar(
+            select(func.count(VendorLedgerEntry.id)).where(VendorLedgerEntry.order_id == o_no_pid.id)
+        )
+        == 0
+    )
+
+    # 2. Missing provider_order_id -> rejected.
+    o_no_oid, p_no_oid = _make_completed_order(db_session, total_amount=Decimal("100.00"))
+    p_no_oid.provider_order_id = "   "
+    db_session.commit()
+    assert record_order_earning_if_eligible(db_session, o_no_oid.id) is None
+
+    # 3. Payment/order amount mismatch -> rejected.
+    o_amt, p_amt = _make_completed_order(db_session, total_amount=Decimal("100.00"))
+    p_amt.amount = Decimal("90.00")
+    p_amt.provider_amount = Decimal("90.00")
+    db_session.commit()
+    assert record_order_earning_if_eligible(db_session, o_amt.id) is None
+
+    # 4. Provider amount mismatch -> rejected.
+    o_pamt, p_pamt = _make_completed_order(db_session, total_amount=Decimal("100.00"))
+    p_pamt.provider_amount = Decimal("95.00")
+    db_session.commit()
+    assert record_order_earning_if_eligible(db_session, o_pamt.id) is None
+
+    # 5. Wrong provider currency -> rejected.
+    o_curr, p_curr = _make_completed_order(db_session, total_amount=Decimal("100.00"))
+    p_curr.provider_currency = "USD"
+    db_session.commit()
+    assert record_order_earning_if_eligible(db_session, o_curr.id) is None
+
+    # 6. Unverified / pending payment -> rejected.
+    o_pend, p_pend = _make_completed_order(db_session, total_amount=Decimal("100.00"))
+    p_pend.status = PaymentStatus.PENDING.value
+    db_session.commit()
+    assert record_order_earning_if_eligible(db_session, o_pend.id) is None
+
+    # 7. Missing successful payment -> rejected.
+    o_none, p_none = _make_completed_order(db_session, total_amount=Decimal("100.00"))
+    db_session.delete(p_none)
+    db_session.commit()
+    assert record_order_earning_if_eligible(db_session, o_none.id) is None
+
+    # 8. Non-razorpay provider, wrong payment currency, and ambiguous multiple successful payments -> rejected.
+    o_valid, _p_valid = _make_completed_order(db_session, total_amount=Decimal("100.00"))
+    fake_bad_provider = SimpleNamespace(
+        provider="stripe",
+        provider_payment_id="pay_1",
+        provider_order_id="ord_1",
+        amount=Decimal("100.00"),
+        provider_amount=Decimal("100.00"),
+        currency="INR",
+        provider_currency="INR",
+    )
+    monkeypatch.setattr(db_session, "scalars", lambda *_a, **_k: SimpleNamespace(all=lambda: [fake_bad_provider]))
+    assert _has_verified_captured_payment(db_session, o_valid) is False
+
+    fake_bad_curr = SimpleNamespace(**{**fake_bad_provider.__dict__, "provider": "razorpay", "currency": "USD"})
+    monkeypatch.setattr(db_session, "scalars", lambda *_a, **_k: SimpleNamespace(all=lambda: [fake_bad_curr]))
+    assert _has_verified_captured_payment(db_session, o_valid) is False
+
+    fake_good = SimpleNamespace(**{**fake_bad_provider.__dict__, "provider": "razorpay"})
+    monkeypatch.setattr(db_session, "scalars", lambda *_a, **_k: SimpleNamespace(all=lambda: [fake_good, fake_good]))
+    assert _has_verified_captured_payment(db_session, o_valid) is False
+    monkeypatch.undo()
+
+    # 9. Valid captured Razorpay payment creates exactly one earning, idempotent across repeated syncs.
+    first_entry = record_order_earning_if_eligible(db_session, o_valid.id)
+    assert first_entry is not None
+    db_session.commit()
+    sync_vendor_financial_ledger(db_session, restaurant_id=o_valid.restaurant_id)
+    sync_vendor_financial_ledger(db_session, restaurant_id=o_valid.restaurant_id)
+    assert (
+        db_session.scalar(
+            select(func.count(VendorLedgerEntry.id)).where(VendorLedgerEntry.order_id == o_valid.id)
+        )
+        == 1
+    )
+
+
+def test_phase_m_reconciliation_discrepancy_blocks_batch_creation(
+    client: TestClient,
+    db_session: Session,
+    token_factory: Callable[..., str],
+) -> None:
+    o_paid, _ = _make_completed_order(db_session, total_amount=Decimal("200.00"))
+    admin_id = uuid4()
+    add_profile(db_session, admin_id, role=ProfileRole.ADMIN.value)
+    record_order_earning_if_eligible(db_session, o_paid.id)
+    db_session.commit()
+
+    # Clean reconciliation permits batch creation.
+    clean_res = client.post(
+        "/admin/payouts/batches",
+        headers={**bearer(token_factory(admin_id)), "Idempotency-Key": f"clean-{uuid4()}"},
+        json={"restaurant_id": str(o_paid.restaurant_id)},
+    )
+    assert clean_res.status_code == 201, clean_res.text
+    paid_batch_id = clean_res.json()["id"]
+
+    # Confirm payment so batch is paid.
+    assert (
+        client.post(
+            f"/admin/payouts/batches/{paid_batch_id}/confirm-payment",
+            headers=bearer(token_factory(admin_id)),
+            json={
+                "payment_method": "upi",
+                "payment_reference": "UTRRECON001",
+                "paid_at": datetime.now(timezone.utc).isoformat(),
+            },
+        ).status_code
+        == 200
+    )
+
+    # Now introduce a reconciliation discrepancy (a paid batch whose total_amount disagrees with its items)
+    # and credit a second eligible order.
+    o_avail, _ = _make_completed_order(
+        db_session,
+        total_amount=Decimal("300.00"),
+        restaurant_id=o_paid.restaurant_id,
+    )
+    record_order_earning_if_eligible(db_session, o_avail.id)
+    batch_obj = db_session.get(PayoutBatch, UUID(paid_batch_id))
+    assert batch_obj is not None
+    # Simulate an unbalanced ledger/batch discrepancy directly in DB (bypassing ORM listener for test setup).
+    db_session.execute(
+        PayoutBatch.__table__.update()
+        .where(PayoutBatch.id == batch_obj.id)
+        .values(total_amount=Decimal("100.00"))
+    )
+    db_session.commit()
+
+    summary = compute_vendor_balance_summary(db_session, o_paid.restaurant_id)
+    assert summary.reconciliation_ok is False
+    assert summary.reconciliation_discrepancy != Decimal("0.00")
+
+    # API call with crafted reconciliation_ok=True is rejected by strict schema (422)
+    # and normal API call cannot bypass server-side reconciliation check (409).
+    forged_res = client.post(
+        "/admin/payouts/batches",
+        headers={**bearer(token_factory(admin_id)), "Idempotency-Key": f"forged-{uuid4()}"},
+        json={
+            "restaurant_id": str(o_paid.restaurant_id),
+            "reconciliation_ok": True,
+        },
+    )
+    assert forged_res.status_code == 422
+
+    blocked_res = client.post(
+        "/admin/payouts/batches",
+        headers={**bearer(token_factory(admin_id)), "Idempotency-Key": f"blocked-{uuid4()}"},
+        json={"restaurant_id": str(o_paid.restaurant_id)},
+    )
+    assert blocked_res.status_code == 409
+    assert "reconciliation" in blocked_res.json()["detail"].lower()
+
+    # Direct service invocation is also blocked and creates no partial batch or reservation.
+    with pytest.raises(PayoutServiceError, match="reconciliation"):
+        create_payout_batch(
+            db_session,
+            restaurant_id=o_paid.restaurant_id,
+            admin_id=admin_id,
+            idempotency_key=f"blocked-svc-{uuid4()}",
+        )
+
+    assert (
+        db_session.scalar(
+            select(func.count(PayoutBatch.id)).where(PayoutBatch.restaurant_id == o_paid.restaurant_id)
+        )
+        == 1
+    )
+    assert (
+        db_session.scalar(
+            select(func.count(PayoutBatchItem.id)).where(PayoutBatchItem.restaurant_id == o_paid.restaurant_id)
+        )
+        == 1
+    )

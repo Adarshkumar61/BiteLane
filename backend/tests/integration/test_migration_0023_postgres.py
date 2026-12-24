@@ -278,6 +278,8 @@ def test_migration_0023_financial_immutability_enforcement_postgres() -> None:
                         provider_payment_id=f"pay_{oid.hex[:10]}",
                         amount=Decimal("200.00"),
                         currency="INR",
+                        provider_amount=Decimal("200.00"),
+                        provider_currency="INR",
                         status=PaymentStatus.SUCCESS.value,
                         idempotency_key=f"pk-{oid}",
                     )
@@ -493,6 +495,8 @@ def test_migration_0024_paid_batch_item_reassignment_and_downgrade_postgres(
                         provider_payment_id=f"pay_{oid.hex[:10]}",
                         amount=Decimal("200.00"),
                         currency="INR",
+                        provider_amount=Decimal("200.00"),
+                        provider_currency="INR",
                         status=PaymentStatus.SUCCESS.value,
                         idempotency_key=f"pk-{oid}",
                     )

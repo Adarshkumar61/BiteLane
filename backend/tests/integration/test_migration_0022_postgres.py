@@ -217,6 +217,8 @@ def test_concurrent_earnings_and_admin_batch_creation_postgres() -> None:
                     provider_payment_id=f"pay_{uuid4().hex[:10]}",
                     amount=Decimal("500.00"),
                     currency="INR",
+                    provider_amount=Decimal("500.00"),
+                    provider_currency="INR",
                     status=PaymentStatus.SUCCESS.value,
                     idempotency_key=f"pk-{uuid4()}",
                 )

@@ -94,6 +94,8 @@
   - `0023_payout_immutability_triggers`: Adds PostgreSQL `BEFORE UPDATE OR DELETE` immutability triggers (`SET search_path = ''`, `EXECUTE` revoked from `PUBLIC`/`anon`/`authenticated`) plus ORM `before_update` guard on `PayoutBatch`.
   - `0024_prevent_paid_batch_item_reassignment`: Upgrades `prevent_paid_payout_batch_item_mutation()` and `trg_payout_batch_items_paid_immutable` to `BEFORE INSERT OR UPDATE OR DELETE`, inspecting both `OLD.payout_batch_id` and `NEW.payout_batch_id` and rejecting missing parent batches.
 - **Hardening & Real-Browser Fixes:**
+  - Enforced full captured Razorpay payment integrity (`provider = 'razorpay'`, non-empty `provider_payment_id` and `provider_order_id`, positive `amount == order.total_amount`, `provider_amount == amount`, `currency == provider_currency == 'INR'`, and single successful payment) in `_has_verified_captured_payment` (`payouts.py`) for both `order.completed` and `ledger.sync`.
+  - Enforced server-side reconciliation (`summary.reconciliation_ok` and `reconciliation_discrepancy == 0.00`) inside `create_payout_batch` (`payouts.py`) under row locks before reserving entries or creating payout batches.
   - Added 5-minute future `paid_at` clock-skew tolerance validation in `confirm_payout_batch_payment` (`payouts.py`).
   - Surfaced `payoutsQuery.isError` + **Retry payouts** in `RestaurantEarningsPage.tsx`, stabilized `Idempotency-Key` per logical batch-creation attempt in `AdminPayoutsPage.tsx`, and added `min-w-0` / `break-words` / `break-all` wrapping for narrow viewports.
   - Fixed `frontend/src/lib/money.ts` (`MONEY_PATTERN` and `formatPaise`) so negative refund-adjustment amounts (e.g. `"-95.00"`) format cleanly as `"-₹95.00"` instead of throwing.

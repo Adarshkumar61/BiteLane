@@ -17,6 +17,7 @@ from app.models import (
     Order,
     OrderStatus,
     Payment,
+    PaymentProvider,
     PaymentStatus,
     PayoutAuditLog,
     PayoutBatch,
@@ -105,16 +106,37 @@ def calculate_refund_adjustment_amounts(
     return gross_rev, comm_rev, net_rev
 
 
-def _has_verified_captured_payment(db: Session, order_id: UUID) -> bool:
-    payment = db.scalar(
-        select(Payment.id)
+def _has_verified_captured_payment(db: Session, order: Order) -> bool:
+    """Verify exactly one captured Razorpay payment matches the order amount and INR currency."""
+    successful_payments = db.scalars(
+        select(Payment)
+        .execution_options(populate_existing=True)
         .where(
-            Payment.order_id == order_id,
+            Payment.order_id == order.id,
             Payment.status == PaymentStatus.SUCCESS.value,
         )
-        .limit(1)
-    )
-    return payment is not None
+        .order_by(Payment.id)
+        .with_for_update()
+    ).all()
+    if len(successful_payments) != 1:
+        return False
+
+    payment = successful_payments[0]
+    if payment.provider != PaymentProvider.RAZORPAY.value:
+        return False
+    if not (payment.provider_payment_id or "").strip():
+        return False
+    if not (payment.provider_order_id or "").strip():
+        return False
+    if payment.amount is None or payment.amount <= _ZERO:
+        return False
+    if payment.amount != order.total_amount:
+        return False
+    if payment.provider_amount is None or payment.provider_amount != payment.amount:
+        return False
+    if payment.currency != "INR" or payment.provider_currency != "INR":
+        return False
+    return True
 
 
 def _order_has_blocking_financial_state(db: Session, order: Order) -> bool:
@@ -147,7 +169,7 @@ def record_order_earning_if_eligible(
         return None
     if order.payment_status != PaymentStatus.SUCCESS.value:
         return None
-    if not _has_verified_captured_payment(db, order.id):
+    if not _has_verified_captured_payment(db, order):
         return None
 
     blocking_refund = db.scalar(
@@ -568,6 +590,12 @@ def create_payout_batch(
         restaurant_id,
         for_update=True,
     )
+    summary = compute_vendor_balance_summary(db, restaurant_id)
+    if not summary.reconciliation_ok or summary.reconciliation_discrepancy != _ZERO:
+        raise PayoutServiceError(
+            status.HTTP_409_CONFLICT,
+            "Vendor financial ledger reconciliation discrepancy detected. Resolve reconciliation before creating a payout batch.",
+        )
     if not eligible_entries:
         raise PayoutServiceError(
             status.HTTP_409_CONFLICT,
