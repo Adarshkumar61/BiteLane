@@ -9,9 +9,11 @@ from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 import httpx
+from fastapi import BackgroundTasks
 from pywebpush import WebPushException, webpush
-from sqlalchemy import delete, exists, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, exists, or_, select, update
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import (
@@ -28,6 +30,7 @@ from app.models import (
     Order,
     OrderStatus,
     PaymentStatus,
+    PickupVerification,
     Profile,
     PushSubscription,
     Restaurant,
@@ -37,6 +40,11 @@ from app.models import (
 )
 from app.services.db_concurrency import run_with_concurrency_retry
 from app.services.order_deadlines import as_utc
+from app.services.pickup_verification import (
+    PickupCodeCryptoError,
+    decrypt_pickup_code,
+    order_requires_pickup_otp,
+)
 from app.services.push_security import (
     PushCryptoError,
     PushEndpointValidationError,
@@ -88,6 +96,7 @@ class ClaimedNotificationJob:
     p256dh: str | None = None
     auth: str | None = None
     content_encoding: str | None = None
+    pickup_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -249,6 +258,17 @@ def _build_order_paid_payload(order: Order, event_id: UUID) -> dict[str, Any]:
     }
 
 
+def _build_order_accepted_payload(order: Order, event_id: UUID) -> dict[str, Any]:
+    return {
+        "event_id": str(event_id),
+        "event_type": NotificationEventType.ORDER_ACCEPTED.value,
+        "order_id": str(order.id),
+        "order_number": order.order_number,
+        "restaurant_id": str(order.restaurant_id),
+        "order_status": order.order_status,
+    }
+
+
 def _build_order_ready_payload(order: Order, event_id: UUID) -> dict[str, Any]:
     return {
         "event_id": str(event_id),
@@ -257,6 +277,7 @@ def _build_order_ready_payload(order: Order, event_id: UUID) -> dict[str, Any]:
         "order_number": order.order_number,
         "restaurant_id": str(order.restaurant_id),
         "order_status": OrderStatus.READY_FOR_PICKUP.value,
+        "pickup_otp_required": order_requires_pickup_otp(order.total_amount),
     }
 
 
@@ -268,6 +289,28 @@ def _build_order_completed_payload(order: Order, event_id: UUID) -> dict[str, An
         "order_number": order.order_number,
         "restaurant_id": str(order.restaurant_id),
         "order_status": OrderStatus.COMPLETED.value,
+    }
+
+
+def _build_order_rejected_payload(order: Order, event_id: UUID) -> dict[str, Any]:
+    return {
+        "event_id": str(event_id),
+        "event_type": NotificationEventType.ORDER_REJECTED.value,
+        "order_id": str(order.id),
+        "order_number": order.order_number,
+        "restaurant_id": str(order.restaurant_id),
+        "order_status": OrderStatus.REJECTED.value,
+    }
+
+
+def _build_order_cancelled_payload(order: Order, event_id: UUID) -> dict[str, Any]:
+    return {
+        "event_id": str(event_id),
+        "event_type": NotificationEventType.ORDER_CANCELLED.value,
+        "order_id": str(order.id),
+        "order_number": order.order_number,
+        "restaurant_id": str(order.restaurant_id),
+        "order_status": OrderStatus.CANCELLED.value,
     }
 
 
@@ -286,6 +329,22 @@ def _build_push_notification_body(job: ClaimedNotificationJob) -> tuple[str, int
         }
         return json.dumps(body, separators=(",", ":")), 300
 
+    if job.event_type in {
+        NotificationEventType.ORDER_ACCEPTED.value,
+        NotificationEventType.ORDER_PREPARING.value,
+    }:
+        body = {
+            "event_id": str(job.outbox_id),
+            "event_type": job.event_type,
+            "order_id": str(job.order_id),
+            "order_number": order_number,
+            "title": f"Order {order_number} is preparing",
+            "body": "The kitchen accepted your order and started preparing it.",
+            "url": f"/orders/{job.order_id}",
+            "tag": f"order-preparing-{job.order_id}",
+        }
+        return json.dumps(body, separators=(",", ":")), 1800
+
     if job.event_type == NotificationEventType.ORDER_COMPLETED.value:
         body = {
             "event_id": str(job.outbox_id),
@@ -299,13 +358,38 @@ def _build_push_notification_body(job: ClaimedNotificationJob) -> tuple[str, int
         }
         return json.dumps(body, separators=(",", ":")), 3600
 
+    if job.event_type in {
+        NotificationEventType.ORDER_REJECTED.value,
+        NotificationEventType.ORDER_CANCELLED.value,
+    }:
+        body = {
+            "event_id": str(job.outbox_id),
+            "event_type": job.event_type,
+            "order_id": str(job.order_id),
+            "order_number": order_number,
+            "title": f"Order {order_number} {job.event_type.split('.')[1]}",
+            "body": "Your payment refund has been initiated automatically.",
+            "url": f"/orders/{job.order_id}",
+            "tag": f"order-cancelled-{job.order_id}",
+        }
+        return json.dumps(body, separators=(",", ":")), 3600
+
+    otp_required = job.payload.get("pickup_otp_required")
+    if job.pickup_code:
+        ready_body_text = (
+            f"Pickup code: {job.pickup_code} · Show this 4-digit code at pickup."
+        )
+    elif otp_required is False:
+        ready_body_text = "Your order is ready for pickup. No OTP required."
+    else:
+        ready_body_text = "Open BiteLane to view your four-digit pickup code."
     body = {
         "event_id": str(job.outbox_id),
         "event_type": job.event_type,
         "order_id": str(job.order_id),
         "order_number": order_number,
         "title": f"Order {order_number} ready for pickup",
-        "body": "Open BiteLane to view your four-digit pickup code.",
+        "body": ready_body_text,
         "url": f"/orders/{job.order_id}",
         "tag": f"order-ready-{job.order_id}",
     }
@@ -500,6 +584,39 @@ def _active_customer_push_subscription_ids(db: Session, customer_id: UUID) -> li
     )
 
 
+def enqueue_order_accepted_event(
+    db: Session,
+    order: Order,
+    *,
+    now: datetime | None = None,
+) -> NotificationOutbox | None:
+    """Atomically record `order.accepted` outbox event and deliveries."""
+    if order.order_status not in {
+        OrderStatus.ACCEPTED.value,
+        OrderStatus.PREPARING.value,
+    }:
+        return None
+
+    dedup_key = f"{NotificationEventType.ORDER_ACCEPTED.value}:{order.id}"
+    existing = db.scalar(
+        select(NotificationOutbox).where(NotificationOutbox.dedup_key == dedup_key)
+    )
+    if existing is not None:
+        return existing
+
+    push_sub_ids = _active_customer_push_subscription_ids(db, order.customer_id)
+    return _enqueue_event_with_deliveries(
+        db,
+        event_type=NotificationEventType.ORDER_ACCEPTED,
+        dedup_key=dedup_key,
+        order=order,
+        topic=f"customer:{order.customer_id}",
+        payload_builder=_build_order_accepted_payload,
+        push_subscription_ids=push_sub_ids,
+        now=now or datetime.now(timezone.utc),
+    )
+
+
 def enqueue_order_completed_event(
     db: Session,
     order: Order,
@@ -530,6 +647,66 @@ def enqueue_order_completed_event(
     )
 
 
+def enqueue_order_rejected_event(
+    db: Session,
+    order: Order,
+    *,
+    now: datetime | None = None,
+) -> NotificationOutbox | None:
+    """Atomically record `order.rejected` outbox event and deliveries."""
+    if order.order_status != OrderStatus.REJECTED.value:
+        return None
+
+    dedup_key = f"{NotificationEventType.ORDER_REJECTED.value}:{order.id}"
+    existing = db.scalar(
+        select(NotificationOutbox).where(NotificationOutbox.dedup_key == dedup_key)
+    )
+    if existing is not None:
+        return existing
+
+    push_sub_ids = _active_customer_push_subscription_ids(db, order.customer_id)
+    return _enqueue_event_with_deliveries(
+        db,
+        event_type=NotificationEventType.ORDER_REJECTED,
+        dedup_key=dedup_key,
+        order=order,
+        topic=f"customer:{order.customer_id}",
+        payload_builder=_build_order_rejected_payload,
+        push_subscription_ids=push_sub_ids,
+        now=now or datetime.now(timezone.utc),
+    )
+
+
+def enqueue_order_cancelled_event(
+    db: Session,
+    order: Order,
+    *,
+    now: datetime | None = None,
+) -> NotificationOutbox | None:
+    """Atomically record `order.cancelled` outbox event and deliveries."""
+    if order.order_status != OrderStatus.CANCELLED.value:
+        return None
+
+    dedup_key = f"{NotificationEventType.ORDER_CANCELLED.value}:{order.id}"
+    existing = db.scalar(
+        select(NotificationOutbox).where(NotificationOutbox.dedup_key == dedup_key)
+    )
+    if existing is not None:
+        return existing
+
+    push_sub_ids = _active_customer_push_subscription_ids(db, order.customer_id)
+    return _enqueue_event_with_deliveries(
+        db,
+        event_type=NotificationEventType.ORDER_CANCELLED,
+        dedup_key=dedup_key,
+        order=order,
+        topic=f"customer:{order.customer_id}",
+        payload_builder=_build_order_cancelled_payload,
+        push_subscription_ids=push_sub_ids,
+        now=now or datetime.now(timezone.utc),
+    )
+
+
 def _check_delivery_relevance(
     db: Session,
     outbox: NotificationOutbox,
@@ -546,12 +723,27 @@ def _check_delivery_relevance(
             or order.payment_status != PaymentStatus.SUCCESS.value
         ):
             return "order_no_longer_pending"
+    elif outbox.event_type in {
+        NotificationEventType.ORDER_ACCEPTED.value,
+        NotificationEventType.ORDER_PREPARING.value,
+    }:
+        if order.order_status not in {
+            OrderStatus.ACCEPTED.value,
+            OrderStatus.PREPARING.value,
+        }:
+            return "order_no_longer_preparing"
     elif outbox.event_type == NotificationEventType.ORDER_READY_FOR_PICKUP.value:
         if order.order_status != OrderStatus.READY_FOR_PICKUP.value:
             return "order_no_longer_ready"
     elif outbox.event_type == NotificationEventType.ORDER_COMPLETED.value:
         if order.order_status != OrderStatus.COMPLETED.value:
             return "order_no_longer_completed"
+    elif outbox.event_type == NotificationEventType.ORDER_REJECTED.value:
+        if order.order_status != OrderStatus.REJECTED.value:
+            return "order_no_longer_rejected"
+    elif outbox.event_type == NotificationEventType.ORDER_CANCELLED.value:
+        if order.order_status != OrderStatus.CANCELLED.value:
+            return "order_no_longer_cancelled"
 
     if delivery.channel == NotificationChannel.PUSH.value:
         if sub is None or not sub.is_active:
@@ -587,8 +779,12 @@ def _check_delivery_relevance(
             if membership_id is None:
                 return "membership_revoked"
         elif outbox.event_type in {
+            NotificationEventType.ORDER_ACCEPTED.value,
+            NotificationEventType.ORDER_PREPARING.value,
             NotificationEventType.ORDER_READY_FOR_PICKUP.value,
             NotificationEventType.ORDER_COMPLETED.value,
+            NotificationEventType.ORDER_REJECTED.value,
+            NotificationEventType.ORDER_CANCELLED.value,
         }:
             if sub.user_id != outbox.customer_id:
                 return "recipient_mismatch"
@@ -734,6 +930,32 @@ def claim_due_notification_delivery(
                 db.commit()
                 return None, "dead_letter"
 
+        pickup_code: str | None = None
+        if (
+            delivery.channel == NotificationChannel.PUSH.value
+            and outbox.event_type == NotificationEventType.ORDER_READY_FOR_PICKUP.value
+            and order is not None
+            and order_requires_pickup_otp(order.total_amount)
+            and settings.pickup_code_secret
+        ):
+            verification = db.scalar(
+                select(PickupVerification).where(PickupVerification.order_id == order.id)
+            )
+            if (
+                verification is not None
+                and verification.redeemed_at is None
+                and verification.disabled_at is None
+                and as_utc(verification.expires_at) > current_time
+            ):
+                try:
+                    pickup_code = decrypt_pickup_code(
+                        order.id,
+                        verification.code_ciphertext,
+                        settings,
+                    )
+                except PickupCodeCryptoError:
+                    pickup_code = None
+
         payload = json.loads(outbox.payload_json)
         lease_token = uuid4()
         delivery.lease_token = lease_token
@@ -761,6 +983,7 @@ def claim_due_notification_delivery(
                 p256dh=decrypted_p256dh,
                 auth=decrypted_auth,
                 content_encoding=content_encoding,
+                pickup_code=pickup_code,
             ),
             "claimed",
         )
@@ -1272,3 +1495,220 @@ def prune_stale_notification_records(
             db.commit()
 
     return deleted_outbox, deleted_subs
+
+
+def broadcast_public_menu_event(
+    settings: Settings,
+    *,
+    restaurant_slug: str,
+    event_name: str,
+    item_id: UUID | None = None,
+    is_available: bool | None = None,
+    is_open_now: bool | None = None,
+    next_open_at: datetime | None = None,
+    broadcaster: RealtimeBroadcaster | None = None,
+) -> bool:
+    """Best-effort Realtime Broadcast for public menu availability and schedule changes."""
+    owns_client = broadcaster is None
+    client = broadcaster
+    if client is None:
+        if not settings.supabase_url or not settings.supabase_service_role_key:
+            return False
+        client = HttpSupabaseRealtimeBroadcaster(
+            supabase_url=settings.supabase_url,
+            service_role_key=settings.supabase_service_role_key,
+            timeout_seconds=min(settings.realtime_http_timeout_seconds, 2.5),
+        )
+
+    payload: dict[str, Any] = {
+        "event_id": str(uuid4()),
+        "restaurant_slug": restaurant_slug,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if item_id is not None:
+        payload["item_id"] = str(item_id)
+    if is_available is not None:
+        payload["is_available"] = is_available
+    if is_open_now is not None:
+        payload["is_open_now"] = is_open_now
+    if is_open_now is not None:
+        payload["next_open_at"] = (
+            next_open_at.isoformat() if next_open_at is not None else None
+        )
+
+    try:
+        status_code = client.broadcast(
+            topic=f"menu:{restaurant_slug}",
+            event=event_name,
+            payload=payload,
+        )
+        return 200 <= status_code < 300
+    except Exception as error:
+        logger.warning(
+            "Best-effort menu Realtime broadcast failed",
+            extra={
+                "restaurant_slug": restaurant_slug,
+                "event_name": event_name,
+                "error_type": type(error).__name__,
+            },
+        )
+        return False
+    finally:
+        if owns_client:
+            client.close()
+
+
+@dataclass(frozen=True)
+class RealtimeDispatchEnvelope:
+    outbox_id: UUID
+    topic: str
+    event_type: str
+    payload_json: str
+
+
+def capture_realtime_envelope(
+    outbox: NotificationOutbox | None,
+) -> RealtimeDispatchEnvelope | None:
+    if outbox is None:
+        return None
+    return RealtimeDispatchEnvelope(
+        outbox_id=outbox.id,
+        topic=outbox.topic,
+        event_type=outbox.event_type,
+        payload_json=outbox.payload_json,
+    )
+
+
+def session_factory_for_session(db: Session) -> sessionmaker | None:
+    bind = db.get_bind()
+    if isinstance(bind, Engine):
+        return sessionmaker(
+            bind=bind,
+            autoflush=False,
+            autocommit=False,
+            future=True,
+        )
+    return None
+
+
+def _mark_realtime_delivery_sent_best_effort(
+    session_factory: sessionmaker | None,
+    *,
+    outbox_id: UUID,
+    status_code: int,
+) -> None:
+    if session_factory is None:
+        return
+    try:
+        with session_factory() as db:
+            db.execute(
+                update(NotificationDelivery)
+                .where(
+                    NotificationDelivery.outbox_id == outbox_id,
+                    NotificationDelivery.channel == NotificationChannel.REALTIME.value,
+                    NotificationDelivery.status == NotificationDeliveryStatus.PENDING.value,
+                    NotificationDelivery.lease_token.is_(None),
+                )
+                .values(
+                    status=NotificationDeliveryStatus.SENT.value,
+                    sent_at=datetime.now(timezone.utc),
+                    last_http_status=status_code,
+                    last_error_code=None,
+                    next_attempt_at=None,
+                )
+            )
+            db.commit()
+    except Exception:
+        return
+
+
+def dispatch_order_outbox_realtime_best_effort(
+    settings: Settings,
+    outbox: NotificationOutbox | RealtimeDispatchEnvelope | None,
+    *,
+    broadcaster: RealtimeBroadcaster | None = None,
+    session_factory: sessionmaker | None = None,
+) -> bool:
+    """Broadcast a committed order NotificationOutbox event immediately over Supabase Realtime."""
+    if outbox is None:
+        return False
+    envelope = (
+        outbox
+        if isinstance(outbox, RealtimeDispatchEnvelope)
+        else capture_realtime_envelope(outbox)
+    )
+    if envelope is None:
+        return False
+    owns_client = broadcaster is None
+    client = broadcaster
+    if client is None:
+        if not settings.supabase_url or not settings.supabase_service_role_key:
+            return False
+        client = HttpSupabaseRealtimeBroadcaster(
+            supabase_url=settings.supabase_url,
+            service_role_key=settings.supabase_service_role_key,
+            timeout_seconds=min(settings.realtime_http_timeout_seconds, 1.5),
+        )
+    try:
+        payload = json.loads(envelope.payload_json)
+        status_code = client.broadcast(
+            topic=envelope.topic,
+            event=envelope.event_type,
+            payload=payload,
+        )
+        succeeded = 200 <= status_code < 300
+        if succeeded:
+            _mark_realtime_delivery_sent_best_effort(
+                session_factory,
+                outbox_id=envelope.outbox_id,
+                status_code=status_code,
+            )
+        return succeeded
+    except Exception as error:
+        logger.warning(
+            "Best-effort order Realtime broadcast failed",
+            extra={
+                "outbox_id": str(envelope.outbox_id),
+                "event_type": envelope.event_type,
+                "error_type": type(error).__name__,
+            },
+        )
+        return False
+    finally:
+        if owns_client:
+            client.close()
+
+
+def schedule_order_outbox_realtime_best_effort(
+    background_tasks: BackgroundTasks | None,
+    settings: Settings,
+    outbox: NotificationOutbox | RealtimeDispatchEnvelope | None,
+    *,
+    broadcaster: RealtimeBroadcaster | None = None,
+    session_factory: sessionmaker | None = None,
+) -> bool:
+    """Schedule post-commit Realtime broadcast via FastAPI BackgroundTasks when available."""
+    if outbox is None:
+        return False
+    envelope = (
+        outbox
+        if isinstance(outbox, RealtimeDispatchEnvelope)
+        else capture_realtime_envelope(outbox)
+    )
+    if envelope is None:
+        return False
+    if background_tasks is not None:
+        background_tasks.add_task(
+            dispatch_order_outbox_realtime_best_effort,
+            settings,
+            envelope,
+            broadcaster=broadcaster,
+            session_factory=session_factory,
+        )
+        return True
+    return dispatch_order_outbox_realtime_best_effort(
+        settings,
+        envelope,
+        broadcaster=broadcaster,
+        session_factory=session_factory,
+    )

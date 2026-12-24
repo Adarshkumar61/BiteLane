@@ -36,12 +36,15 @@ from app.models import (
     Restaurant,
     RestaurantStatus,
 )
+from app.models.business import OrderItem as _OrderItemModel
 from app.services.order_deadlines import acceptance_deadline
 from app.services.pickup_verification import (
     PickupCodeCryptoError,
     as_utc,
     decrypt_pickup_code,
+    order_requires_pickup_otp,
 )
+from app.services.restaurant_schedule import evaluate_restaurant_schedule
 from app.services.rate_limit import (
     client_ip_from_request,
     pickup_code_read_rate_limiter,
@@ -56,6 +59,7 @@ _IDEMPOTENCY_CONFLICT = (
 _MENU_UNAVAILABLE = (
     "One or more items are unavailable for this restaurant. Review your cart."
 )
+CAMPUS_FIXED_PICKUP_LOCATION = "Main Gate"
 
 
 class OrderItemCreate(BaseModel):
@@ -85,16 +89,21 @@ class OrderCreate(BaseModel):
         return trimmed
 
     @model_validator(mode="after")
-    def reject_duplicate_items(self) -> "OrderCreate":
+    def validate_order_create(self) -> "OrderCreate":
         item_ids = [item.menu_item_id for item in self.items]
         if len(item_ids) != len(set(item_ids)):
             raise ValueError("Each menu item may appear once; combine its quantity.")
+        # Always enforce the fixed Campus pickup point on the server rather than
+        # trusting any alternative client-supplied campus spot.
+        if self.order_location_type == OrderLocationType.CAMPUS:
+            self.customer_location = CAMPUS_FIXED_PICKUP_LOCATION
         return self
 
 
 class OrderItemSnapshotResponse(BaseModel):
     menu_item_id: Optional[UUID]
     item_name: str
+    image_url: Optional[str] = None
     unit_price: Decimal
     quantity: int
     line_total: Decimal
@@ -103,6 +112,8 @@ class OrderItemSnapshotResponse(BaseModel):
 class OrderRestaurantResponse(BaseModel):
     name: str
     slug: str
+    vendor_type: str = "restaurant"
+    logo_url: Optional[str] = None
 
 
 class OrderRefundResponse(BaseModel):
@@ -140,6 +151,7 @@ class OrderResponse(BaseModel):
     pickup_code_redeemed_at: Optional[datetime] = None
     pickup_code_disabled: bool = False
     pickup_code_reissued_at: Optional[datetime] = None
+    pickup_otp_required: bool = True
 
 
 class CustomerPickupCodeResponse(BaseModel):
@@ -151,6 +163,7 @@ class CustomerPickupCodeResponse(BaseModel):
     redeemed_at: Optional[datetime]
     disabled: bool = False
     reissued_at: Optional[datetime] = None
+    pickup_otp_required: bool = True
 
 
 def _payload_hash(order_request: OrderCreate) -> str:
@@ -188,7 +201,7 @@ def _load_order(
         select(Order)
         .options(
             joinedload(Order.restaurant),
-            selectinload(Order.items),
+            selectinload(Order.items).selectinload(_OrderItemModel.menu_item),
             selectinload(Order.refunds),
             selectinload(Order.pickup_verification),
         )
@@ -210,7 +223,7 @@ def _find_idempotent_order(
         select(Order)
         .options(
             joinedload(Order.restaurant),
-            selectinload(Order.items),
+            selectinload(Order.items).selectinload(_OrderItemModel.menu_item),
             selectinload(Order.refunds),
             selectinload(Order.pickup_verification),
         )
@@ -297,6 +310,8 @@ def _order_response(order: Order, settings: Settings) -> OrderResponse:
         restaurant=OrderRestaurantResponse(
             name=order.restaurant.name,
             slug=order.restaurant.slug,
+            vendor_type=order.restaurant.vendor_type,
+            logo_url=order.restaurant.logo_url,
         ),
         subtotal=order.subtotal,
         commission_amount=order.commission_amount,
@@ -316,6 +331,7 @@ def _order_response(order: Order, settings: Settings) -> OrderResponse:
             OrderItemSnapshotResponse(
                 menu_item_id=item.menu_item_id,
                 item_name=item.item_name,
+                image_url=item.menu_item.image_url if item.menu_item is not None else None,
                 unit_price=item.unit_price,
                 quantity=item.quantity,
                 line_total=item.line_total,
@@ -346,6 +362,7 @@ def _order_response(order: Order, settings: Settings) -> OrderResponse:
         pickup_code_redeemed_at=pickup_code_redeemed_at,
         pickup_code_disabled=pickup_code_disabled,
         pickup_code_reissued_at=pickup_code_reissued_at,
+        pickup_otp_required=order_requires_pickup_otp(order.total_amount),
     )
 
 
@@ -401,6 +418,25 @@ def create_order(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Restaurant not found or not accepting orders.",
+        )
+
+    schedule_status = evaluate_restaurant_schedule(
+        is_closed=restaurant.is_closed,
+        opening_time=restaurant.opening_time,
+        closing_time=restaurant.closing_time,
+        closed_days=restaurant.closed_days,
+        timezone_name=restaurant.timezone,
+    )
+    if not schedule_status.is_open_now:
+        detail = (
+            f"This vendor is currently closed. Opens at "
+            f"{schedule_status.next_open_at.strftime('%d %b, %I:%M %p')} ({schedule_status.timezone})."
+            if schedule_status.next_open_at is not None
+            else "This vendor is currently closed and not accepting orders."
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=detail,
         )
 
     requested_ids = [item.menu_item_id for item in order_request.items]
@@ -546,7 +582,7 @@ def list_my_orders(
         select(Order)
         .options(
             joinedload(Order.restaurant),
-            selectinload(Order.items),
+            selectinload(Order.items).selectinload(_OrderItemModel.menu_item),
             selectinload(Order.refunds),
             selectinload(Order.pickup_verification),
         )
@@ -618,4 +654,5 @@ def get_my_order_pickup_code(
         redeemed_at=redeemed_at,
         disabled=disabled,
         reissued_at=reissued_at,
+        pickup_otp_required=order_requires_pickup_otp(order.total_amount),
     )

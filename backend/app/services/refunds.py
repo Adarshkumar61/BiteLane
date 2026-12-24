@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import status
+from fastapi import BackgroundTasks, status
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -26,7 +26,14 @@ from app.models import (
 )
 from app.services.admin_audit import record_admin_audit_event
 from app.services.db_concurrency import run_with_concurrency_retry
+from app.services.notifications import (
+    capture_realtime_envelope,
+    enqueue_order_rejected_event,
+    schedule_order_outbox_realtime_best_effort,
+    session_factory_for_session,
+)
 from app.services.order_deadlines import as_utc
+from app.services.payouts import record_refund_adjustment_if_eligible
 from app.services.razorpay_client import (
     RazorpayClient,
     RazorpayOutcomeUnknown,
@@ -363,6 +370,11 @@ def finalize_processed_refund(
     refund.next_attempt_at = None
     payment.status = PaymentStatus.REFUNDED.value
     order.payment_status = PaymentStatus.REFUNDED.value
+    record_refund_adjustment_if_eligible(
+        db,
+        refund.id,
+        source_event="refund.processed",
+    )
     return True, None
 
 
@@ -685,6 +697,7 @@ def initiate_full_refund(
     pending_acceptance_only: bool = False,
     require_verified_capture: bool = False,
     source: RefundSource = RefundSource.RESTAURANT_REJECTION,
+    background_tasks: BackgroundTasks | None = None,
 ) -> RefundOperationResult:
     settings = get_settings()
     now = datetime.now(timezone.utc)
@@ -809,12 +822,16 @@ def initiate_full_refund(
         lease_expires_at=now + timedelta(seconds=settings.worker_lease_seconds),
     )
     db.add(refund)
+    rejected_envelope = None
     try:
         db.flush()
         refund_id = refund.id
         provider_payment_id = payment.provider_payment_id
         amount = refund.amount
         idempotency_key = refund.provider_idempotency_key
+        if order.order_status == OrderStatus.REJECTED.value:
+            rejected_outbox = enqueue_order_rejected_event(db, order, now=now)
+            rejected_envelope = capture_realtime_envelope(rejected_outbox)
         if source == RefundSource.ADMIN_MANUAL:
             record_admin_audit_event(
                 db,
@@ -840,6 +857,13 @@ def initiate_full_refund(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Refund could not be started.",
         ) from None
+
+    schedule_order_outbox_realtime_best_effort(
+        background_tasks,
+        settings,
+        rejected_envelope,
+        session_factory=session_factory_for_session(db),
+    )
 
     return _send_refund_request(
         db,

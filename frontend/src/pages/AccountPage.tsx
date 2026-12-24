@@ -192,7 +192,7 @@ export function AccountPage() {
           <p className="mt-6 text-sm text-red-700" role="alert">
             {profileQuery.error.message || 'Could not load your account.'}
           </p>
-        ) : profile?.role === 'customer' ? (
+        ) : profile?.role === 'customer' && activeOrPendingVendors.length === 0 ? (
           <section className="mt-10 rounded-2xl border border-line bg-card p-6">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
@@ -256,13 +256,15 @@ export function AccountPage() {
           {submitting ? 'Signing out…' : 'Sign out'}
         </Button>
 
-        {profile?.role === 'customer' ? (
-          <p className="mt-8 border-t border-line pt-4 text-xs text-ink-muted">
-            Own a campus shop, restaurant, or street food stall?{' '}
-            <Link className="font-medium text-ink underline hover:text-chili" to="/partner/apply">
-              Partner with us →
-            </Link>
-          </p>
+        {profile?.role === 'customer' && activeOrPendingVendors.length === 0 ? (
+          <div className="mt-8 border-t border-line pt-4">
+            <p className="text-xs text-ink-muted">
+              Own a shop, restaurant, or street food stall?{' '}
+              <Link className="font-medium text-ink underline hover:text-chili" to="/partner/apply">
+                Register your Shop / Restaurant (Partner with us →)
+              </Link>
+            </p>
+          </div>
         ) : null}
       </Container>
     </AppShell>

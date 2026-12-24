@@ -164,6 +164,8 @@ class Settings(BaseSettings):
     pickup_code_max_attempts: int = Field(default=5, ge=1, le=20)
     pickup_code_lockout_minutes: int = Field(default=15, ge=1, le=120)
     pickup_verify_rate_limit_max: int = Field(default=20, ge=1, le=200)
+    pickup_bypass_rate_limit_max: int = Field(default=5, ge=1, le=60)
+    pickup_bypass_rate_limit_window_seconds: int = Field(default=60, ge=10, le=3600)
     pickup_code_read_rate_limit_max: int = Field(default=30, ge=1, le=300)
     pickup_code_reissue_rate_limit_max: int = Field(default=3, ge=1, le=30)
     pickup_code_reissue_rate_limit_window_seconds: int = Field(

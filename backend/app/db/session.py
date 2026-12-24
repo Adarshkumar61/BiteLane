@@ -28,6 +28,29 @@ def _build_connect_args(database_url: str) -> dict[str, object]:
     return connect_args
 
 
+def _build_engine_kwargs(database_url: str) -> dict[str, object]:
+    """Configure pooling and pre-ping appropriate for PostgreSQL hosts."""
+    kwargs: dict[str, object] = {
+        "connect_args": _build_connect_args(database_url),
+        "pool_pre_ping": True,
+        "future": True,
+    }
+    try:
+        parsed = make_url(database_url)
+    except Exception:
+        return kwargs
+    if parsed.get_backend_name() == "postgresql":
+        kwargs.update(
+            {
+                "pool_size": 5,
+                "max_overflow": 10,
+                "pool_timeout": 30,
+                "pool_recycle": 1800,
+            }
+        )
+    return kwargs
+
+
 def get_engine() -> Engine:
     """Create the SQLAlchemy engine when DATABASE_URL is configured."""
     global _engine, _SessionLocal
@@ -41,9 +64,7 @@ def get_engine() -> Engine:
     if _engine is None:
         _engine = create_engine(
             settings.database_url,
-            connect_args=_build_connect_args(settings.database_url),
-            pool_pre_ping=True,
-            future=True,
+            **_build_engine_kwargs(settings.database_url),
         )
         _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False, future=True)
 

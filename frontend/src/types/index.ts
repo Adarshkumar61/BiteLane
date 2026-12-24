@@ -34,6 +34,10 @@ export type RestaurantApplication = {
   description: string | null
   address: string | null
   phone: string | null
+  owner_full_name?: string | null
+  fssai_number?: string | null
+  pan_number?: string | null
+  gst_number?: string | null
   status: RestaurantStatus
   created_at: string
   updated_at: string
@@ -45,6 +49,10 @@ export type RestaurantApplicationInput = {
   description: string | null
   address: string | null
   phone: string | null
+  owner_full_name?: string | null
+  fssai_number?: string | null
+  pan_number?: string | null
+  gst_number?: string | null
 }
 
 export type RestaurantMembership = {
@@ -69,6 +77,8 @@ export type RestaurantDashboardSummary = {
   completed_count: number
   total_menu_items: number
   available_menu_items: number
+  today_net_income?: string | number | null
+  lifetime_net_income?: string | number | null
 }
 
 export type RestaurantProfile = {
@@ -81,6 +91,13 @@ export type RestaurantProfile = {
   phone: string | null
   logo_url: string | null
   status: RestaurantStatus
+  is_closed?: boolean
+  opening_time?: string | null
+  closing_time?: string | null
+  closed_days?: string[]
+  timezone?: string
+  is_open_now?: boolean
+  next_open_at?: string | null
   created_at: string
   updated_at: string
 }
@@ -90,6 +107,11 @@ export type RestaurantProfileUpdate = {
   description?: string | null
   address?: string | null
   phone?: string | null
+  is_closed?: boolean
+  opening_time?: string | null
+  closing_time?: string | null
+  closed_days?: string[]
+  timezone?: string
 }
 
 export type MenuCategory = {
@@ -130,7 +152,9 @@ export type RestaurantMenuItemCreate = {
   category_id: string | null
 }
 
-export type RestaurantMenuItemUpdate = Partial<RestaurantMenuItemCreate>
+export type RestaurantMenuItemUpdate = Partial<RestaurantMenuItemCreate> & {
+  is_available?: boolean
+}
 
 export type PublicRestaurant = {
   name: string
@@ -139,6 +163,23 @@ export type PublicRestaurant = {
   description: string | null
   address: string | null
   logo_url: string | null
+  is_closed?: boolean
+  opening_time?: string | null
+  closing_time?: string | null
+  closed_days?: string[]
+  timezone?: string
+  is_open_now?: boolean
+  next_open_at?: string | null
+}
+
+export type MenuRealtimeEventPayload = {
+  event_id?: string
+  restaurant_slug?: string
+  item_id?: string | null
+  is_available?: boolean | null
+  is_open_now?: boolean | null
+  next_open_at?: string | null
+  updated_at?: string
 }
 
 export type PublicMenuItem = {
@@ -228,6 +269,7 @@ export type OrderCreateRequest = {
 export type OrderItemSnapshot = {
   menu_item_id: string | null
   item_name: string
+  image_url?: string | null
   unit_price: string
   quantity: number
   line_total: string
@@ -254,6 +296,8 @@ export type CustomerOrder = {
   restaurant: {
     name: string
     slug: string
+    vendor_type?: VendorType
+    logo_url?: string | null
   }
   subtotal: string
   commission_amount: string
@@ -276,6 +320,7 @@ export type CustomerOrder = {
   pickup_code_redeemed_at?: string | null
   pickup_code_disabled?: boolean
   pickup_code_reissued_at?: string | null
+  pickup_otp_required?: boolean
 }
 
 export type CustomerPickupCode = {
@@ -287,6 +332,7 @@ export type CustomerPickupCode = {
   redeemed_at: string | null
   disabled?: boolean
   reissued_at?: string | null
+  pickup_otp_required?: boolean
 }
 
 export type RestaurantOrderItem = {
@@ -300,6 +346,9 @@ export type RestaurantOrder = {
   id: string
   order_number: string
   restaurant_id: string
+  subtotal?: string | null
+  commission_amount?: string | null
+  restaurant_amount?: string | null
   total_amount: string
   order_status: OrderStatus
   payment_status: PaymentStatus
@@ -319,6 +368,7 @@ export type RestaurantOrder = {
   pickup_reissued_at?: string | null
   pickup_reissue_count?: number
   pickup_bypassed_at?: string | null
+  pickup_otp_required?: boolean
   items: RestaurantOrderItem[]
 }
 
@@ -350,7 +400,14 @@ export type PushSubscriptionSummary = {
 
 export type OrderRealtimeEventPayload = {
   event_id: string
-  event_type: 'order.paid' | 'order.ready_for_pickup' | 'order.completed'
+  event_type:
+    | 'order.paid'
+    | 'order.accepted'
+    | 'order.preparing'
+    | 'order.ready_for_pickup'
+    | 'order.completed'
+    | 'order.rejected'
+    | 'order.cancelled'
   order_id: string
   order_number: string
   restaurant_id: string
@@ -556,4 +613,197 @@ export type AdminAuditResponse = {
   historical_gap_notice?: string
   supported_sources: string[]
   unsupported_sources: string[]
+}
+
+export type VendorLedgerEntryType =
+  | 'order_earning'
+  | 'refund_adjustment'
+  | 'manual_adjustment'
+
+export type VendorLedgerFilter =
+  | 'all'
+  | 'earnings'
+  | 'pending'
+  | 'paid'
+  | 'adjustments'
+
+export type PayoutBatchStatus =
+  | 'draft'
+  | 'pending_payment'
+  | 'paid'
+  | 'failed'
+  | 'cancelled'
+
+export type PayoutPaymentMethod = 'upi' | 'bank_transfer'
+
+export type VendorEarningsSummary = {
+  restaurant_id: string
+  available_to_receive: string
+  pending_payout: string
+  total_earned: string
+  total_paid: string
+  total_gross_earned: string
+  total_commission_deducted: string
+  total_refund_adjustments: string
+  total_manual_adjustments: string
+  total_adjustments: string
+  blocked_amount: string
+  carry_forward_deficit: string
+  eligible_entry_count: number
+  eligible_order_count: number
+  last_payout_at: string | null
+  reconciliation_discrepancy: string
+  reconciliation_ok: boolean
+}
+
+export type VendorLedgerTransactionItem = {
+  id: string
+  entry_type: VendorLedgerEntryType
+  reference_label: string
+  order_id: string | null
+  order_number: string | null
+  refund_id: string | null
+  payout_batch_id: string | null
+  batch_reference: string | null
+  gross_amount: string
+  commission_amount: string
+  net_amount: string
+  status: string
+  explanation: string
+  reason: string | null
+  created_at: string
+}
+
+export type VendorLedgerHistoryResponse = {
+  items: VendorLedgerTransactionItem[]
+  total_count: number
+  has_more: boolean
+}
+
+export type VendorPayoutBatchSummary = {
+  id: string
+  batch_reference: string
+  status: PayoutBatchStatus
+  gross_amount: string
+  commission_amount: string
+  adjustment_amount: string
+  total_amount: string
+  currency: string
+  order_count: number
+  entry_count: number
+  payment_method: PayoutPaymentMethod | null
+  payment_reference: string | null
+  paid_at: string | null
+  failure_reason: string | null
+  created_at: string
+}
+
+export type VendorPayoutBatchOrderItem = {
+  ledger_entry_id: string
+  entry_type: VendorLedgerEntryType
+  order_id: string | null
+  order_number: string | null
+  refund_id: string | null
+  gross_amount: string
+  commission_amount: string
+  net_amount: string
+  reason: string | null
+  created_at: string
+}
+
+export type VendorPayoutBatchDetail = VendorPayoutBatchSummary & {
+  items: VendorPayoutBatchOrderItem[]
+}
+
+export type AdminVendorPayoutSummary = {
+  restaurant_id: string
+  restaurant_name: string
+  restaurant_slug: string
+  restaurant_status: RestaurantStatus
+  available_to_receive: string
+  pending_payout: string
+  total_earned: string
+  total_paid: string
+  total_refund_adjustments: string
+  total_manual_adjustments: string
+  blocked_amount: string
+  carry_forward_deficit: string
+  eligible_order_count: number
+  eligible_entry_count: number
+  last_payout_at: string | null
+  reconciliation_discrepancy: string
+  reconciliation_ok: boolean
+}
+
+export type AdminPayoutOverview = {
+  total_eligible_vendor_balance: string
+  total_pending_payouts: string
+  total_paid_out: string
+  total_refund_adjustments: string
+  total_carry_forward_deficit: string
+  eligible_vendor_count: number
+  reconciliation_discrepancy_count: number
+  vendors: AdminVendorPayoutSummary[]
+}
+
+export type AdminVendorPreviewEntry = {
+  ledger_entry_id: string
+  entry_type: VendorLedgerEntryType
+  order_id: string | null
+  order_number: string | null
+  refund_id: string | null
+  gross_amount: string
+  commission_amount: string
+  net_amount: string
+  description: string | null
+  reason: string | null
+  created_at: string
+}
+
+export type AdminVendorPreviewResponse = {
+  summary: AdminVendorPayoutSummary
+  entries: AdminVendorPreviewEntry[]
+}
+
+export type AdminPayoutBatchSummary = {
+  id: string
+  batch_reference: string
+  restaurant_id: string
+  restaurant_name: string | null
+  status: PayoutBatchStatus
+  gross_amount: string
+  commission_amount: string
+  adjustment_amount: string
+  total_amount: string
+  currency: string
+  order_count: number
+  entry_count: number
+  payment_method: PayoutPaymentMethod | null
+  payment_reference: string | null
+  paid_at: string | null
+  admin_note: string | null
+  failure_reason: string | null
+  created_by: string
+  confirmed_by: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type AdminPayoutAuditLogItem = {
+  id: string
+  payout_batch_id: string | null
+  restaurant_id: string
+  actor_id: string
+  action: string
+  previous_status: string | null
+  new_status: string | null
+  amount: string | null
+  payment_reference: string | null
+  reason: string | null
+  created_at: string
+}
+
+export type AdminPayoutBatchDetail = AdminPayoutBatchSummary & {
+  items: AdminVendorPreviewEntry[]
+  audit_logs: AdminPayoutAuditLogItem[]
 }

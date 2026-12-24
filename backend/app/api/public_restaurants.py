@@ -1,15 +1,20 @@
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.headers import set_public_cache_headers
 from app.db.session import get_db
 from app.models import MenuCategory, MenuItem, Restaurant, RestaurantStatus, VendorType
+from app.services.restaurant_schedule import (
+    DEFAULT_CAMPUS_TIMEZONE,
+    evaluate_restaurant_schedule,
+)
 
 router = APIRouter(prefix="/public/restaurants", tags=["public-restaurants"])
 
@@ -21,6 +26,13 @@ class PublicRestaurantSummary(BaseModel):
     description: Optional[str]
     address: Optional[str]
     logo_url: Optional[str]
+    is_closed: bool = False
+    opening_time: Optional[str] = None
+    closing_time: Optional[str] = None
+    closed_days: list[str] = Field(default_factory=list)
+    timezone: str = DEFAULT_CAMPUS_TIMEZONE
+    is_open_now: bool = True
+    next_open_at: Optional[datetime] = None
 
 
 class PublicMenuItem(BaseModel):
@@ -44,6 +56,32 @@ class PublicRestaurantDetail(BaseModel):
     uncategorized_items: list[PublicMenuItem]
 
 
+def _public_restaurant_summary(restaurant: Restaurant, *, now: datetime) -> PublicRestaurantSummary:
+    schedule = evaluate_restaurant_schedule(
+        is_closed=restaurant.is_closed,
+        opening_time=restaurant.opening_time,
+        closing_time=restaurant.closing_time,
+        closed_days=restaurant.closed_days,
+        timezone_name=restaurant.timezone,
+        now=now,
+    )
+    return PublicRestaurantSummary(
+        name=restaurant.name,
+        slug=restaurant.slug,
+        vendor_type=restaurant.vendor_type,
+        description=restaurant.description,
+        address=restaurant.address,
+        logo_url=restaurant.logo_url,
+        is_closed=schedule.is_closed,
+        opening_time=schedule.opening_time,
+        closing_time=schedule.closing_time,
+        closed_days=schedule.closed_days,
+        timezone=schedule.timezone,
+        is_open_now=schedule.is_open_now,
+        next_open_at=schedule.next_open_at,
+    )
+
+
 @router.get("", response_model=list[PublicRestaurantSummary])
 def list_public_restaurants(
     response: Response,
@@ -53,14 +91,9 @@ def list_public_restaurants(
     db: Session = Depends(get_db),
 ) -> list[PublicRestaurantSummary]:
     set_public_cache_headers(response, max_age_seconds=30, stale_while_revalidate_seconds=180)
-    statement = select(
-        Restaurant.name,
-        Restaurant.slug,
-        Restaurant.vendor_type,
-        Restaurant.description,
-        Restaurant.address,
-        Restaurant.logo_url,
-    ).where(Restaurant.status == RestaurantStatus.APPROVED.value)
+    statement = select(Restaurant).where(
+        Restaurant.status == RestaurantStatus.APPROVED.value
+    )
     if vendor_type is not None:
         statement = statement.where(Restaurant.vendor_type == vendor_type.value)
     statement = (
@@ -72,16 +105,10 @@ def list_public_restaurants(
         .offset(offset)
         .limit(limit)
     )
+    now = datetime.now(timezone.utc)
     return [
-        PublicRestaurantSummary(
-            name=name,
-            slug=slug,
-            vendor_type=row_vendor_type,
-            description=description,
-            address=address,
-            logo_url=logo_url,
-        )
-        for name, slug, row_vendor_type, description, address, logo_url in db.execute(statement)
+        _public_restaurant_summary(restaurant, now=now)
+        for restaurant in db.scalars(statement).all()
     ]
 
 
@@ -154,15 +181,9 @@ def read_public_restaurant(
         )
         for category in categories
     ]
+    now = datetime.now(timezone.utc)
     return PublicRestaurantDetail(
-        restaurant=PublicRestaurantSummary(
-            name=restaurant.name,
-            slug=restaurant.slug,
-            vendor_type=restaurant.vendor_type,
-            description=restaurant.description,
-            address=restaurant.address,
-            logo_url=restaurant.logo_url,
-        ),
+        restaurant=_public_restaurant_summary(restaurant, now=now),
         categories=public_categories,
         uncategorized_items=uncategorized_items,
     )

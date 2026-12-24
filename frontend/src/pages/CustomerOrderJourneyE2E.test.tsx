@@ -347,7 +347,7 @@ describe('Phase J end-to-end customer order journey (mocked Razorpay)', () => {
     )
 
     expect(await screen.findByText('Hostel Tuck Shop')).toBeInTheDocument()
-    await user.click(screen.getByRole('tab', { name: /Campus Shops \(1\)/i }))
+    await user.click(screen.getByRole('tab', { name: /^Shops \(1\)/i }))
     await user.click(screen.getByRole('link', { name: /View menu & order/i }))
 
     expect(await screen.findByText('Hot Prepared Masala Maggi')).toBeInTheDocument()
@@ -373,10 +373,10 @@ describe('Phase J end-to-end customer order journey (mocked Razorpay)', () => {
       screen.getByText('Select Campus or Outside Campus to enter your pickup location.'),
     ).toBeInTheDocument()
     await user.click(screen.getByRole('radio', { name: 'Campus' }))
-    fireEvent.change(
-      screen.getByLabelText('Where inside campus should the restaurant meet you?'),
-      { target: { value: 'Hostel 4 Gate' } },
-    )
+    expect(screen.getByText('Campus pickup point: Main Gate')).toBeInTheDocument()
+    expect(
+      within(screen.getByTestId('campus-location-panel')).queryByRole('textbox'),
+    ).not.toBeInTheDocument()
     fireEvent.change(screen.getByLabelText('Special instructions (optional)'), {
       target: { value: 'Extra masala packet' },
     })
@@ -389,7 +389,7 @@ describe('Phase J end-to-end customer order journey (mocked Razorpay)', () => {
         restaurant_slug: 'hostel-tuck-shop',
         items: [{ menu_item_id: 'item-maggi', quantity: 2 }],
         order_location_type: 'campus',
-        customer_location: 'Hostel 4 Gate',
+        customer_location: 'Main Gate',
         special_instructions: 'Extra masala packet',
       },
       expect.any(String),
@@ -502,13 +502,12 @@ describe('Phase J end-to-end customer order journey (mocked Razorpay)', () => {
 
     expect(await screen.findByRole('heading', { name: 'BL-E2E01' })).toBeInTheDocument()
     expect(screen.getAllByText('CAMPUS').length).toBeGreaterThanOrEqual(1)
-    expect(screen.getAllByText('Hostel 4 Gate').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getAllByText('Main Gate').length).toBeGreaterThanOrEqual(1)
     expect(screen.getByText('Customer note: Extra masala packet')).toBeInTheDocument()
     expect(screen.queryByText('+919876543210')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Force Complete/i })).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: 'Accept order' }))
-    await user.click(await screen.findByRole('button', { name: 'Mark preparing' }))
     await user.click(await screen.findByRole('button', { name: 'Mark ready for pickup' }))
     expect(await screen.findByLabelText('Four-digit pickup code')).toBeInTheDocument()
 
@@ -533,7 +532,7 @@ describe('Phase J end-to-end customer order journey (mocked Razorpay)', () => {
 
     expect(await screen.findByText('4729')).toBeInTheDocument()
     expect(screen.getByText('Campus pickup')).toBeInTheDocument()
-    expect(screen.getByText('Hostel 4 Gate')).toBeInTheDocument()
+    expect(screen.getByText('Main Gate')).toBeInTheDocument()
     customerReadyView.unmount()
 
     // 4. Staff verifies pickup code (reject wrong code first, then verify 4729).

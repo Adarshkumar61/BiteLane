@@ -211,6 +211,17 @@ export function AdminDashboardPage() {
                   </p>
                 </Link>
                 <Link
+                  to="/admin/payouts"
+                  className="rounded-2xl border border-line bg-card p-5 transition hover:border-ink/40"
+                >
+                  <h3 className="font-display text-lg font-semibold">
+                    Vendor payouts
+                  </h3>
+                  <p className="mt-1 text-sm text-ink-muted">
+                    Review eligible vendor balances, create payout batches, and confirm UPI/bank transfers.
+                  </p>
+                </Link>
+                <Link
                   to="/admin/refunds"
                   className="rounded-2xl border border-line bg-card p-5 transition hover:border-ink/40"
                 >

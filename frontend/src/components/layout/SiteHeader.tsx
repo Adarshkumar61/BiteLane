@@ -7,8 +7,9 @@ import { buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { Skeleton } from '@/components/ui/Skeleton'
 import { useCurrentProfile } from '@/hooks/useCurrentProfile'
-import { ApiError, fetchMyRestaurants } from '@/lib/api'
+import { ApiError, fetchMyRestaurantSummaries, fetchMyRestaurants } from '@/lib/api'
 import { cn } from '@/lib/cn'
+import { formatRupees } from '@/lib/money'
 import { useCartStore } from '@/stores/cart-store'
 import { useUiStore } from '@/stores/ui-store'
 
@@ -30,6 +31,7 @@ const ADMIN_NAV_ITEMS: NavItem[] = [
   { to: '/admin/restaurant-applications', label: 'Restaurant applications' },
   { to: '/admin/restaurants', label: 'Restaurants' },
   { to: '/admin/orders', label: 'Orders and payments' },
+  { to: '/admin/payouts', label: 'Vendor payouts' },
   { to: '/admin/refunds', label: 'Refunds and settlements' },
   { to: '/admin/customers', label: 'Customers' },
   { to: '/admin/audit', label: 'Audit history' },
@@ -66,7 +68,9 @@ export function SiteHeader() {
     session &&
       profileQuery.isError &&
       profileQuery.error instanceof ApiError &&
-      profileQuery.error.status === 401,
+      (profileQuery.error.status === 401 ||
+        (profileQuery.error.status === 403 &&
+          /not provisioned|disabled|suspended/i.test(profileQuery.error.message))),
   )
   const hasProfileLoadError = Boolean(session && profileQuery.isError && !isSessionRejected)
   const isAdmin = Boolean(session && profile?.role === 'admin')
@@ -76,14 +80,35 @@ export function SiteHeader() {
 
   const restaurantsQuery = useQuery({
     queryKey: ['restaurants', session?.user.id ?? 'anonymous', 'mine'],
-    queryFn: ({ signal }) => fetchMyRestaurants({ signal }),
-    enabled: Boolean(session?.user.id && hasRestaurantAccess && !isAuthFlowRoute),
+    queryFn: async ({ signal }) => (await fetchMyRestaurants({ signal })) ?? [],
+    enabled: Boolean(
+      session?.user.id &&
+        hasRestaurantAccess &&
+        !isAuthFlowRoute &&
+        typeof fetchMyRestaurants === 'function',
+    ),
+    staleTime: PROFILE_QUERY_STALE_TIME_MS,
+    retry: false,
+  })
+
+  const summariesQuery = useQuery({
+    queryKey: ['restaurants', session?.user.id ?? 'anonymous', 'summary'],
+    queryFn: async ({ signal }) =>
+      (await fetchMyRestaurantSummaries({ signal })) ?? [],
+    enabled: Boolean(
+      session?.user.id &&
+        hasRestaurantAccess &&
+        !isAuthFlowRoute &&
+        typeof fetchMyRestaurantSummaries === 'function',
+    ),
     staleTime: PROFILE_QUERY_STALE_TIME_MS,
     retry: false,
   })
 
   const activeApprovedRestaurant =
     restaurantsQuery.data?.find((entry) => entry.status === 'approved') ?? null
+  const primarySummary =
+    summariesQuery.data?.find((entry) => entry.status === 'approved') ?? null
 
   const customerNavItems: NavItem[] = [
     { to: '/#restaurants', label: 'Discover restaurants' },
@@ -103,6 +128,14 @@ export function SiteHeader() {
                 to: `/restaurants/${encodeURIComponent(activeApprovedRestaurant.id)}/orders`,
                 label: 'Incoming orders',
               },
+              ...(activeApprovedRestaurant.role !== 'staff'
+                ? [
+                    {
+                      to: `/restaurants/${encodeURIComponent(activeApprovedRestaurant.id)}/earnings`,
+                      label: 'Earnings & payouts',
+                    },
+                  ]
+                : []),
               {
                 to: `/restaurants/${encodeURIComponent(activeApprovedRestaurant.id)}`,
                 label: 'Menu and restaurant management',
@@ -123,9 +156,8 @@ export function SiteHeader() {
       ? ADMIN_NAV_ITEMS.slice(0, 4)
       : hasRestaurantAccess
         ? [
-            { to: '/#restaurants', label: 'Discover restaurants' },
-            { to: '/orders', label: 'My orders' },
             { to: '/restaurants', label: 'Restaurant dashboard', exact: true },
+            { to: '/#restaurants', label: 'Discover restaurants' },
           ]
         : customerNavItems
 
@@ -141,32 +173,44 @@ export function SiteHeader() {
     ? []
     : isAdmin
       ? [...ADMIN_NAV_ITEMS, { to: '/app', label: 'Account', exact: true }]
-      : [
-          ...customerNavItems,
-          { to: '/cart', label: `Cart (${cartItemCount})` },
-          ...restaurantWorkspaceItems,
-          ...(session && !isSessionRejected
-            ? [
-                { to: '/app', label: 'Account', exact: true },
-                ...(hasProfileLoadError
-                  ? [{ to: '/login', label: 'Sign in', exact: true }]
-                  : []),
-              ]
-            : [{ to: '/login', label: 'Sign in', exact: true }]),
-        ]
+      : hasRestaurantAccess
+        ? [
+            ...restaurantWorkspaceItems,
+            { to: '/#restaurants', label: 'Discover restaurants' },
+            ...(session && !isSessionRejected
+              ? [
+                  { to: '/app', label: 'Account', exact: true },
+                  ...(hasProfileLoadError
+                    ? [{ to: '/login', label: 'Sign in', exact: true }]
+                    : []),
+                ]
+              : [{ to: '/login', label: 'Sign in', exact: true }]),
+          ]
+        : [
+            ...customerNavItems,
+            { to: '/cart', label: `Cart (${cartItemCount})` },
+            ...(session && !isSessionRejected
+              ? [
+                  { to: '/app', label: 'Account', exact: true },
+                  ...(hasProfileLoadError
+                    ? [{ to: '/login', label: 'Sign in', exact: true }]
+                    : []),
+                ]
+              : [{ to: '/login', label: 'Sign in', exact: true }]),
+          ]
 
   return (
     <header className="sticky top-0 z-40 border-b border-line/80 bg-paper/95 backdrop-blur">
-      <Container className="flex items-center justify-between gap-3 py-3.5">
+      <Container className="flex items-center justify-between gap-2 py-3 sm:gap-3 sm:py-3.5">
         <Link
           to={isAdmin ? '/admin' : '/'}
-          className="flex shrink-0 items-center gap-2 text-ink"
+          className="flex min-w-0 shrink-0 items-center gap-1.5 text-ink sm:gap-2"
           onClick={() => setMobileNavOpen(false)}
         >
-          <span className="flex h-9 w-9 items-center justify-center rounded-full bg-chili text-white">
-            <UtensilsCrossed size={18} aria-hidden />
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-chili text-white sm:h-9 sm:w-9">
+            <UtensilsCrossed size={16} className="sm:h-[18px] sm:w-[18px]" aria-hidden />
           </span>
-          <span className="font-display text-xl font-semibold tracking-tight">
+          <span className="font-display text-lg font-semibold tracking-tight sm:text-xl">
             BiteLane
           </span>
         </Link>
@@ -201,26 +245,40 @@ export function SiteHeader() {
           )}
         </nav>
 
-        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-          {!roleLoading && !isAdmin ? (
+        <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+          {!roleLoading &&
+          hasRestaurantAccess &&
+          primarySummary &&
+          primarySummary.today_net_income != null &&
+          primarySummary.lifetime_net_income != null ? (
+            <div className="hidden items-center gap-2 text-xs lg:flex">
+              <span className="rounded-full border border-sage/35 bg-sage/10 px-2.5 py-1 font-semibold text-ink">
+                Today: {formatRupees(primarySummary.today_net_income)}
+              </span>
+              <span className="rounded-full border border-line bg-card px-2.5 py-1 font-semibold text-ink">
+                Lifetime: {formatRupees(primarySummary.lifetime_net_income)}
+              </span>
+            </div>
+          ) : null}
+          {!roleLoading && !isAdmin && !hasRestaurantAccess ? (
             <Link
               to="/cart"
               className={buttonClassName(
                 'ghost',
-                'relative min-h-11 min-w-11 px-2.5 py-0 sm:w-auto sm:pr-4 sm:pl-3',
+                'relative min-h-10 min-w-10 px-2 py-0 sm:min-h-11 sm:w-auto sm:pr-4 sm:pl-3',
               )}
               aria-label={`Cart, ${cartItemCount} items`}
             >
               <ShoppingCart size={18} aria-hidden />
               <span className="hidden sm:inline">Cart</span>
-              <span className="absolute -top-1 -right-1 min-w-5 rounded-full bg-chili px-1 text-center text-[11px] leading-5 text-white">
+              <span className="absolute -top-0.5 -right-0.5 min-w-4 rounded-full bg-chili px-1 text-center text-[10px] leading-4 text-white sm:-top-1 sm:-right-1 sm:min-w-5 sm:text-[11px] sm:leading-5">
                 {cartItemCount}
               </span>
             </Link>
           ) : null}
 
           {roleLoading ? (
-            <Skeleton className="h-10 w-24 rounded-full" />
+            <Skeleton className="h-10 w-20 rounded-full sm:w-24" />
           ) : session && !isSessionRejected ? (
             <>
               {hasProfileLoadError ? (
@@ -243,7 +301,7 @@ export function SiteHeader() {
                 }}
                 className={buttonClassName(
                   'ghost',
-                  'min-h-11 px-3 py-2 text-xs sm:px-4 sm:text-sm',
+                  'min-h-10 px-2.5 py-1.5 text-xs sm:min-h-11 sm:px-4 sm:py-2 sm:text-sm',
                 )}
               >
                 Account
@@ -254,7 +312,7 @@ export function SiteHeader() {
               to="/login"
               className={buttonClassName(
                 'primary',
-                'min-h-11 px-3.5 py-2 text-xs sm:px-4 sm:text-sm',
+                'min-h-10 px-2.5 py-1.5 text-xs sm:min-h-11 sm:px-4 sm:py-2 sm:text-sm',
               )}
             >
               Sign in
@@ -263,7 +321,7 @@ export function SiteHeader() {
 
           <button
             type="button"
-            className="inline-flex h-11 w-11 items-center justify-center rounded-full text-ink md:hidden"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-full text-ink sm:h-11 sm:w-11 md:hidden"
             aria-expanded={mobileNavOpen}
             aria-controls="mobile-nav"
             onClick={() => setMobileNavOpen(!mobileNavOpen)}
@@ -310,7 +368,7 @@ export function SiteHeader() {
       {mobileNavOpen ? (
         <nav
           id="mobile-nav"
-          className="border-t border-line bg-paper px-5 py-4 md:hidden"
+          className="border-t border-line bg-paper px-4 py-3 md:hidden"
           aria-label="Mobile"
         >
           {roleLoading ? (

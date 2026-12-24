@@ -1,7 +1,8 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { WifiOff } from 'lucide-react'
 import { useLocation } from 'react-router-dom'
 import { StickyCartBar } from '@/components/cart/StickyCartBar'
+import { StickyActiveOrderBar } from '@/components/orders/StickyActiveOrderBar'
 import { SiteFooter } from '@/components/layout/SiteFooter'
 import { SiteHeader } from '@/components/layout/SiteHeader'
 import { Container } from '@/components/ui/Container'
@@ -20,14 +21,19 @@ export function AppShell({ children }: { children: ReactNode }) {
     cartItemCount,
   )
 
+  const [hasStickyActiveOrderBar, setHasStickyActiveOrderBar] = useState(false)
+
+  const bottomPaddingClass =
+    hasStickyCartBar && hasStickyActiveOrderBar
+      ? 'pb-[calc(10rem+env(safe-area-inset-bottom))] sm:pb-[calc(11rem+env(safe-area-inset-bottom))]'
+      : hasStickyCartBar
+        ? 'pb-[calc(7.5rem+env(safe-area-inset-bottom))] sm:pb-[calc(5.5rem+env(safe-area-inset-bottom))]'
+        : hasStickyActiveOrderBar
+          ? 'pb-[calc(6rem+env(safe-area-inset-bottom))] sm:pb-[calc(6.5rem+env(safe-area-inset-bottom))]'
+          : 'pb-[calc(5.5rem+env(safe-area-inset-bottom))]'
+
   return (
-    <div
-      className={
-        hasStickyCartBar
-          ? 'flex min-h-svh flex-col pb-24 sm:pb-20'
-          : 'flex min-h-svh flex-col'
-      }
-    >
+    <div className={`flex min-h-svh flex-col ${bottomPaddingClass}`}>
       <SiteHeader />
       {!isOnline ? (
         <div
@@ -45,6 +51,10 @@ export function AppShell({ children }: { children: ReactNode }) {
       ) : null}
       <main className="flex-1">{children}</main>
       <SiteFooter />
+      <StickyActiveOrderBar
+        elevatedAboveCart={hasStickyCartBar}
+        onVisibilityChange={setHasStickyActiveOrderBar}
+      />
       <StickyCartBar />
     </div>
   )

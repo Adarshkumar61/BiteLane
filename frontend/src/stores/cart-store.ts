@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware'
 import type { OrderLocationType } from '@/types'
 
 export const MAX_ITEM_QUANTITY = 20
+export const CAMPUS_FIXED_PICKUP_LOCATION = 'Main Gate'
 
 export type CartLine = {
   menuItemId: string
@@ -65,7 +66,10 @@ export function buildCartCheckoutFingerprint(params: {
     restaurantSlug: params.restaurantSlug ?? '',
     items: normalizedItems,
     orderLocationType: params.orderLocationType ?? '',
-    customerLocation: params.customerLocation.trim(),
+    customerLocation:
+      params.orderLocationType === 'campus'
+        ? CAMPUS_FIXED_PICKUP_LOCATION
+        : params.customerLocation.trim(),
     specialInstructions: params.specialInstructions.trim(),
   })
 }
@@ -205,9 +209,11 @@ function sanitizePersistedCart(persistedState: unknown): PersistedCart {
       ownerId: typeof prevCheckout?.ownerId === 'string' ? prevCheckout.ownerId : null,
       orderLocationType,
       customerLocation:
-        typeof prevCheckout?.customerLocation === 'string'
-          ? prevCheckout.customerLocation
-          : '',
+        orderLocationType === 'campus'
+          ? CAMPUS_FIXED_PICKUP_LOCATION
+          : typeof prevCheckout?.customerLocation === 'string'
+            ? prevCheckout.customerLocation
+            : '',
       specialInstructions:
         typeof prevCheckout?.specialInstructions === 'string'
           ? prevCheckout.specialInstructions
@@ -396,18 +402,26 @@ export const useCartStore = create<CartStore>()(
       clearPreviousOrder: () => set({ previousOrder: null }),
       setCheckoutProgress: (progress) =>
         set((state) => {
+          const nextLocationType =
+            'orderLocationType' in progress
+              ? (progress.orderLocationType ?? null)
+              : state.checkout.orderLocationType
+          const normalizedProgress: Partial<CheckoutProgress> =
+            nextLocationType === 'campus'
+              ? { ...progress, customerLocation: CAMPUS_FIXED_PICKUP_LOCATION }
+              : progress
           const touchesOrderMetadata =
-            'orderIdempotencyKey' in progress ||
-            'orderId' in progress ||
-            'paymentIdempotencyKey' in progress ||
-            'paymentId' in progress
+            'orderIdempotencyKey' in normalizedProgress ||
+            'orderId' in normalizedProgress ||
+            'paymentIdempotencyKey' in normalizedProgress ||
+            'paymentId' in normalizedProgress
           const changesDraftPayload =
-            ('orderLocationType' in progress &&
-              progress.orderLocationType !== state.checkout.orderLocationType) ||
-            ('customerLocation' in progress &&
-              progress.customerLocation !== state.checkout.customerLocation) ||
-            ('specialInstructions' in progress &&
-              progress.specialInstructions !== state.checkout.specialInstructions)
+            ('orderLocationType' in normalizedProgress &&
+              normalizedProgress.orderLocationType !== state.checkout.orderLocationType) ||
+            ('customerLocation' in normalizedProgress &&
+              normalizedProgress.customerLocation !== state.checkout.customerLocation) ||
+            ('specialInstructions' in normalizedProgress &&
+              normalizedProgress.specialInstructions !== state.checkout.specialInstructions)
 
           if (!touchesOrderMetadata && changesDraftPayload) {
             const { nextCheckout, nextPreviousOrder } = detachBoundOrder(
@@ -415,13 +429,16 @@ export const useCartStore = create<CartStore>()(
               state.previousOrder,
             )
             return {
-              checkout: { ...nextCheckout, ...progress },
+              checkout: { ...nextCheckout, ...normalizedProgress },
               previousOrder: nextPreviousOrder,
             }
           }
           return {
-            checkout: { ...state.checkout, ...progress },
-            previousOrder: 'orderId' in progress && progress.orderId ? null : state.previousOrder,
+            checkout: { ...state.checkout, ...normalizedProgress },
+            previousOrder:
+              'orderId' in normalizedProgress && normalizedProgress.orderId
+                ? null
+                : state.previousOrder,
           }
         }),
       setCheckoutOwner: (ownerId) =>

@@ -9,6 +9,8 @@ import {
 import { useEffect, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
+import { useOptionalAuth } from '@/auth/AuthContext'
+import { useCurrentProfile } from '@/hooks/useCurrentProfile'
 import {
   PUBLIC_DISCOVERY_GC_TIME_MS,
   PUBLIC_DISCOVERY_STALE_TIME_MS,
@@ -18,12 +20,13 @@ import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { RestaurantCardGridSkeleton } from '@/components/ui/Skeleton'
 import { fetchPublicRestaurants } from '@/lib/api'
+import { getVendorAvailabilityLabel } from '@/lib/restaurant-schedule'
 import { getVendorTypeLabel } from '@/lib/vendor-types'
 import type { VendorType } from '@/types'
 
 const DISCOVERY_TABS: readonly { value: 'all' | VendorType; label: string }[] = [
   { value: 'all', label: 'All kitchens' },
-  { value: 'shop', label: 'Campus Shops' },
+  { value: 'shop', label: 'Shops' },
   { value: 'restaurant', label: 'Restaurants' },
   { value: 'street_food', label: 'Street Food' },
 ]
@@ -63,6 +66,14 @@ const roles = [
 
 export function LandingPage() {
   const location = useLocation()
+  const auth = useOptionalAuth()
+  const session = auth?.session ?? null
+  const profileQuery = useCurrentProfile({ enabled: Boolean(session?.user.id) })
+  const profile = profileQuery.data ?? null
+  const isVendorOrAdmin = Boolean(
+    session &&
+      (profile?.role === 'admin' || profile?.has_restaurant_access),
+  )
   const [searchTerm, setSearchTerm] = useState('')
   const [selectedVendorType, setSelectedVendorType] = useState<'all' | VendorType>('all')
   const restaurantsQuery = useQuery({
@@ -114,9 +125,23 @@ export function LandingPage() {
               <a href="#restaurants" className={buttonClassName('primary')}>
                 Browse restaurants
               </a>
-              <Link to="/orders" className={buttonClassName('ghost')}>
-                My orders
-              </Link>
+              {isVendorOrAdmin ? (
+                <Link
+                  to={profile?.role === 'admin' ? '/admin' : '/restaurants'}
+                  className={buttonClassName('ghost')}
+                >
+                  {profile?.role === 'admin' ? 'Admin dashboard' : 'Open Vendor Dashboard'}
+                </Link>
+              ) : (
+                <>
+                  <Link to="/orders" className={buttonClassName('ghost')}>
+                    My orders
+                  </Link>
+                  <Link to="/partner/apply" className={buttonClassName('ghost')}>
+                    Register your Shop / Restaurant
+                  </Link>
+                </>
+              )}
             </div>
           </div>
 
@@ -242,7 +267,9 @@ export function LandingPage() {
             </div>
           ) : (
             <ul className="mt-8 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-              {visibleRestaurants.map((restaurant) => (
+              {visibleRestaurants.map((restaurant) => {
+                const availability = getVendorAvailabilityLabel(restaurant)
+                return (
                 <li
                   className="flex flex-col rounded-2xl border border-line bg-card p-6 transition duration-150 hover:border-ink/25 hover:shadow-xs"
                   key={restaurant.slug}
@@ -271,11 +298,20 @@ export function LandingPage() {
                         <span className="inline-block rounded-full border border-line bg-paper px-2.5 py-0.5 text-[11px] font-semibold text-ink">
                           {getVendorTypeLabel(restaurant.vendor_type)}
                         </span>
-                        <span className="inline-block rounded-full border border-sage/30 bg-sage/10 px-2.5 py-0.5 text-[11px] font-semibold text-sage">
-                          Accepting pickup orders
+                        <span
+                          className={`inline-block rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                            availability.isOpen
+                              ? 'border-sage/30 bg-sage/10 text-sage'
+                              : 'border-red-200 bg-red-50 text-red-700'
+                          }`}
+                        >
+                          {availability.badgeText}
                         </span>
                       </div>
                       <h3 className="mt-1.5 font-display text-xl font-semibold">{restaurant.name}</h3>
+                      {availability.detailText ? (
+                        <p className="mt-1 text-xs text-ink-muted">{availability.detailText}</p>
+                      ) : null}
                     </div>
                   </div>
                   {restaurant.description ? (
@@ -293,7 +329,8 @@ export function LandingPage() {
                     View menu &amp; order
                   </Link>
                 </li>
-              ))}
+                )
+              })}
             </ul>
           )}
         </Container>
@@ -346,6 +383,22 @@ export function LandingPage() {
               Approved restaurant owners, managers, and staff manage menus, item availability,
               live incoming orders, and counter pickup verification from one workspace.
             </p>
+            {!isVendorOrAdmin ? (
+              <div className="mt-6">
+                <Link to="/partner/apply" className={buttonClassName('primary')}>
+                  Register your Shop / Restaurant
+                </Link>
+              </div>
+            ) : (
+              <div className="mt-6">
+                <Link
+                  to={profile?.role === 'admin' ? '/admin' : '/restaurants'}
+                  className={buttonClassName('primary')}
+                >
+                  {profile?.role === 'admin' ? 'Admin dashboard' : 'Open Vendor Dashboard'}
+                </Link>
+              </div>
+            )}
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="rounded-3xl bg-sage p-6 text-paper">

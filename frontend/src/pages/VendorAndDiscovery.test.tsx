@@ -77,8 +77,9 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
     useCartStore.getState().clearCart()
   })
 
-  it('lets partner select Campus Shop, Restaurant, or Street Food before filling application form', async () => {
+  it('lets partner select Shop, Restaurant, or Street Food before filling application form', async () => {
     const user = userEvent.setup()
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([])
     vi.mocked(createRestaurantApplication).mockResolvedValueOnce({
       id: 'app-shop-1',
       name: 'Hostel 4 Tuck Shop',
@@ -103,7 +104,8 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
     )
 
     expect(screen.queryByRole('button', { name: 'Submit application' })).not.toBeInTheDocument()
-    await user.click(screen.getByRole('radio', { name: /Campus Shop/i }))
+    expect(screen.queryByText(/Campus Shop/i)).not.toBeInTheDocument()
+    await user.click(screen.getByRole('radio', { name: /Shop.*Snacks, packaged items/i }))
 
     const nameInput = await screen.findByLabelText(/Restaurant or shop name/i)
     await user.type(nameInput, 'Hostel 4 Tuck Shop')
@@ -119,11 +121,50 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
       })
     })
     expect(
-      await screen.findByText('Your application was submitted and is pending review.'),
+      await screen.findByText('Application verification is in process.'),
     ).toBeInTheDocument()
+    expect(
+      screen.getByText('Your application was submitted and is pending review.'),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Submit application' }),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Vendor type')).not.toBeInTheDocument()
   })
 
-  it('filters customer discovery into Campus Shops, Restaurants, and Street Food tabs', async () => {
+  it('blocks registering a second shop when account already owns a pending or approved vendor', async () => {
+    vi.mocked(fetchMyRestaurants).mockResolvedValueOnce([
+      {
+        id: 'rest-1',
+        name: 'Existing Campus Shop',
+        vendor_type: 'shop',
+        status: 'approved',
+        role: 'owner',
+      },
+    ])
+
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider value={makeAuthValue(makeSession('owner-1'))}>
+          <MemoryRouter initialEntries={['/partner/apply']}>
+            <RestaurantApplicationPage />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(
+      await screen.findByText(/Existing Campus Shop is already registered on this account/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Only one shop or restaurant registration is allowed per account.'),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Submit application' }),
+    ).not.toBeInTheDocument()
+  })
+
+  it('filters customer discovery into Shops, Restaurants, and Street Food tabs without Campus Shop wording', async () => {
     const user = userEvent.setup()
     const vendors: PublicRestaurant[] = [
       {
@@ -167,7 +208,8 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
     expect(screen.getByText('Campus Bistro')).toBeInTheDocument()
     expect(screen.getByText('Raju Chaat Tapri')).toBeInTheDocument()
 
-    await user.click(screen.getByRole('tab', { name: /Campus Shops \(1\)/i }))
+    expect(screen.queryByText(/Campus Shops?/i)).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: /^Shops \(1\)/i }))
     expect(screen.getByText('Mart Nine')).toBeInTheDocument()
     expect(screen.queryByText('Campus Bistro')).not.toBeInTheDocument()
     expect(screen.queryByText('Raju Chaat Tapri')).not.toBeInTheDocument()
@@ -242,13 +284,30 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
     fireEvent.click(outOfStockBtn)
     expect(useCartStore.getState().items).toEqual([])
 
-    const img = container.querySelector('img')
-    expect(img).not.toBeNull()
-    expect(img).toHaveAttribute('loading', 'lazy')
-    expect(img).toHaveAttribute('decoding', 'async')
-    fireEvent.error(img as Element)
+    const images = container.querySelectorAll('img')
+    expect(images).toHaveLength(2)
+    expect(images[0]).toHaveAttribute('loading', 'lazy')
+    expect(images[0]).toHaveAttribute('decoding', 'async')
+    expect(images[0]).toHaveClass('aspect-square', 'object-cover')
+    expect(images[0]).toHaveAttribute('src', 'https://broken.invalid/maggi.jpg')
+    expect(images[1]).toHaveAttribute('src', '/catalog/masala-chai.webp')
+    fireEvent.error(images[0])
     await waitFor(() => {
-      expect(container.querySelector('img')).toBeNull()
+      expect(container.querySelectorAll('img')[0]).toHaveAttribute(
+        'src',
+        '/catalog/masala-maggi.webp',
+      )
+    })
+    fireEvent.error(container.querySelectorAll('img')[0])
+    await waitFor(() => {
+      expect(container.querySelectorAll('img')[0]).toHaveAttribute(
+        'src',
+        '/images/defaults/maggi-noodles.svg',
+      )
+    })
+    fireEvent.error(container.querySelectorAll('img')[0])
+    await waitFor(() => {
+      expect(container.querySelectorAll('img')).toHaveLength(1)
     })
   })
 

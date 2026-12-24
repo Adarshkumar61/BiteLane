@@ -32,13 +32,13 @@ describe('useCartStore persistence and migration', () => {
       { menuItemId: 'item-1', quantity: 2 },
       { menuItemId: 'item-2', quantity: 1 },
     ])
-    // Modifying the cart detaches bound order/payment keys while preserving editable location and recording previousOrder.
+    // Modifying the cart detaches bound order/payment keys while preserving editable Outside location or fixed Campus Main Gate.
     expect(useCartStore.getState().checkout.orderId).toBeNull()
     expect(useCartStore.getState().checkout.orderIdempotencyKey).toBeNull()
     expect(useCartStore.getState().checkout.paymentId).toBeNull()
     expect(useCartStore.getState().checkout.paymentIdempotencyKey).toBeNull()
     expect(useCartStore.getState().checkout.orderLocationType).toBe('campus')
-    expect(useCartStore.getState().checkout.customerLocation).toBe('Library Courtyard')
+    expect(useCartStore.getState().checkout.customerLocation).toBe('Main Gate')
     expect(useCartStore.getState().previousOrder).toEqual({
       ownerId: 'user-1',
       orderId: 'order-1',

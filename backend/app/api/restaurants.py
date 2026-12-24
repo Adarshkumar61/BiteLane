@@ -1,28 +1,42 @@
-from datetime import datetime
+from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Optional
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.headers import set_no_store_headers
-from app.api.order_filters import paid_restaurant_order_clause
+from app.api.order_filters import paid_restaurant_order_clause, verified_successful_payment
 from app.auth.dependencies import (
     get_approved_restaurant_member,
     get_current_profile,
 )
+from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.models import (
     MenuItem,
     Order,
     OrderStatus,
+    PaymentStatus,
     Profile,
+    Refund,
     Restaurant,
     RestaurantMember,
+    RestaurantMemberRole,
     RestaurantStatus,
+)
+from app.services.notifications import broadcast_public_menu_event
+from app.services.restaurant_schedule import (
+    DEFAULT_CAMPUS_TIMEZONE,
+    evaluate_restaurant_schedule,
+    normalize_closed_days,
+    parse_schedule_time,
+    validate_timezone_name,
 )
 
 router = APIRouter(prefix="/restaurants", tags=["restaurants"])
@@ -50,6 +64,8 @@ class RestaurantDashboardSummary(BaseModel):
     completed_count: int = 0
     total_menu_items: int = 0
     available_menu_items: int = 0
+    today_net_income: Optional[Decimal] = None
+    lifetime_net_income: Optional[Decimal] = None
 
 
 class RestaurantProfileResponse(BaseModel):
@@ -64,6 +80,13 @@ class RestaurantProfileResponse(BaseModel):
     phone: Optional[str]
     logo_url: Optional[str]
     status: str
+    is_closed: bool = False
+    opening_time: Optional[str] = None
+    closing_time: Optional[str] = None
+    closed_days: list[str] = Field(default_factory=list)
+    timezone: str = DEFAULT_CAMPUS_TIMEZONE
+    is_open_now: bool = True
+    next_open_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
 
@@ -75,6 +98,64 @@ class RestaurantProfileUpdate(BaseModel):
     description: Optional[str] = None
     address: Optional[str] = None
     phone: Optional[str] = Field(default=None, max_length=32)
+    is_closed: Optional[bool] = None
+    opening_time: Optional[str] = Field(default=None, max_length=16)
+    closing_time: Optional[str] = Field(default=None, max_length=16)
+    closed_days: Optional[list[str]] = Field(default=None, max_length=7)
+    timezone: Optional[str] = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("opening_time", "closing_time")
+    @classmethod
+    def _validate_schedule_time_format(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        parsed = parse_schedule_time(value)
+        return parsed.strftime("%H:%M") if parsed is not None else None
+
+    @field_validator("closed_days")
+    @classmethod
+    def _validate_closed_days(cls, value: Optional[list[str]]) -> Optional[list[str]]:
+        if value is None:
+            return None
+        return normalize_closed_days(value)
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return validate_timezone_name(value)
+
+
+def _profile_response(restaurant: Restaurant) -> RestaurantProfileResponse:
+    schedule = evaluate_restaurant_schedule(
+        is_closed=restaurant.is_closed,
+        opening_time=restaurant.opening_time,
+        closing_time=restaurant.closing_time,
+        closed_days=restaurant.closed_days,
+        timezone_name=restaurant.timezone,
+        now=datetime.now(timezone.utc),
+    )
+    return RestaurantProfileResponse(
+        id=restaurant.id,
+        name=restaurant.name,
+        slug=restaurant.slug,
+        vendor_type=restaurant.vendor_type,
+        description=restaurant.description,
+        address=restaurant.address,
+        phone=restaurant.phone,
+        logo_url=restaurant.logo_url,
+        status=restaurant.status,
+        is_closed=schedule.is_closed,
+        opening_time=schedule.opening_time,
+        closing_time=schedule.closing_time,
+        closed_days=schedule.closed_days,
+        timezone=schedule.timezone,
+        is_open_now=schedule.is_open_now,
+        next_open_at=schedule.next_open_at,
+        created_at=restaurant.created_at,
+        updated_at=restaurant.updated_at,
+    )
 
 
 @router.get("/mine", response_model=list[RestaurantMembershipResponse])
@@ -125,9 +206,16 @@ def list_my_restaurant_summaries(
         for restaurant, _role in memberships
         if restaurant.status == RestaurantStatus.APPROVED.value
     ]
+    financial_approved_ids = {
+        restaurant.id
+        for restaurant, role in memberships
+        if restaurant.status == RestaurantStatus.APPROVED.value
+        and role in {RestaurantMemberRole.OWNER.value, RestaurantMemberRole.MANAGER.value}
+    }
 
     order_counts: dict[tuple[UUID, str], int] = {}
     menu_counts: dict[UUID, tuple[int, int]] = {}
+    income_totals: dict[UUID, tuple[Decimal, Decimal]] = {}
 
     if approved_ids:
         for rest_id, order_status, count in db.execute(
@@ -154,9 +242,62 @@ def list_my_restaurant_summaries(
         ):
             menu_counts[rest_id] = (int(total_items), int(available_items))
 
+        if financial_approved_ids:
+            ist_now = datetime.now(ZoneInfo(DEFAULT_CAMPUS_TIMEZONE))
+            today_start_utc = ist_now.replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ).astimezone(timezone.utc)
+            if db.bind is not None and db.bind.dialect.name == "sqlite":
+                today_start_utc = today_start_utc.replace(tzinfo=None)
+            refund_exists = select(Refund.id).where(Refund.order_id == Order.id).exists()
+            for rest_id, today_total, lifetime_total in db.execute(
+                select(
+                    Order.restaurant_id,
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    func.coalesce(Order.paid_at, Order.created_at)
+                                    >= today_start_utc,
+                                    Order.restaurant_amount,
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ),
+                    func.coalesce(func.sum(Order.restaurant_amount), 0),
+                )
+                .where(
+                    Order.restaurant_id.in_(financial_approved_ids),
+                    Order.payment_status == PaymentStatus.SUCCESS.value,
+                    verified_successful_payment,
+                    Order.order_status.notin_(
+                        (
+                            OrderStatus.CANCELLED.value,
+                            OrderStatus.REJECTED.value,
+                            OrderStatus.EXPIRED.value,
+                        )
+                    ),
+                    ~refund_exists,
+                )
+                .group_by(Order.restaurant_id)
+            ):
+                income_totals[rest_id] = (
+                    Decimal(str(today_total or "0.00")),
+                    Decimal(str(lifetime_total or "0.00")),
+                )
+
     summaries: list[RestaurantDashboardSummary] = []
     for restaurant, role in memberships:
         total_items, available_items = menu_counts.get(restaurant.id, (0, 0))
+        can_view_financials = role in {
+            RestaurantMemberRole.OWNER.value,
+            RestaurantMemberRole.MANAGER.value,
+        }
+        today_income, lifetime_income = income_totals.get(
+            restaurant.id, (Decimal("0.00"), Decimal("0.00"))
+        )
         summaries.append(
             RestaurantDashboardSummary(
                 id=restaurant.id,
@@ -182,6 +323,8 @@ def list_my_restaurant_summaries(
                 ),
                 total_menu_items=total_items,
                 available_menu_items=available_items,
+                today_net_income=today_income if can_view_financials else None,
+                lifetime_net_income=lifetime_income if can_view_financials else None,
             )
         )
     return summaries
@@ -196,7 +339,7 @@ def read_restaurant_profile(
     response: Response,
     _membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
-) -> Restaurant:
+) -> RestaurantProfileResponse:
     set_no_store_headers(response)
     restaurant = db.get(Restaurant, restaurant_id)
     if restaurant is None:
@@ -204,7 +347,7 @@ def read_restaurant_profile(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Restaurant not found.",
         )
-    return restaurant
+    return _profile_response(restaurant)
 
 
 @router.patch(
@@ -216,7 +359,8 @@ def update_restaurant_profile(
     changes: RestaurantProfileUpdate,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
-) -> Restaurant:
+    settings: Settings = Depends(get_settings),
+) -> RestaurantProfileResponse:
     fields = changes.model_dump(exclude_unset=True)
     if not fields:
         raise HTTPException(
@@ -238,6 +382,12 @@ def update_restaurant_profile(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the restaurant owner can change its name.",
         )
+    for non_nullable_schedule_field in ("is_closed", "closed_days", "timezone"):
+        if non_nullable_schedule_field in fields and fields[non_nullable_schedule_field] is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"{non_nullable_schedule_field} cannot be null.",
+            )
 
     restaurant = db.get(Restaurant, restaurant_id)
     if restaurant is None:
@@ -245,8 +395,35 @@ def update_restaurant_profile(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Restaurant not found.",
         )
+
+    next_opening = (
+        parse_schedule_time(fields["opening_time"])
+        if "opening_time" in fields
+        else restaurant.opening_time
+    )
+    next_closing = (
+        parse_schedule_time(fields["closing_time"])
+        if "closing_time" in fields
+        else restaurant.closing_time
+    )
+    if (next_opening is None) != (next_closing is None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Both opening_time and closing_time must be set together, or both cleared.",
+        )
+    if next_opening is not None and next_opening == next_closing:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Opening time and closing time must be different.",
+        )
+
     for field, value in fields.items():
-        setattr(restaurant, field, value)
+        if field == "opening_time":
+            restaurant.opening_time = next_opening
+        elif field == "closing_time":
+            restaurant.closing_time = next_closing
+        else:
+            setattr(restaurant, field, value)
 
     try:
         db.commit()
@@ -260,4 +437,16 @@ def update_restaurant_profile(
     except SQLAlchemyError:
         db.rollback()
         raise
-    return restaurant
+    response_payload = _profile_response(restaurant)
+    if restaurant.status == RestaurantStatus.APPROVED.value and any(
+        key in fields
+        for key in ("is_closed", "opening_time", "closing_time", "closed_days", "timezone")
+    ):
+        broadcast_public_menu_event(
+            settings,
+            restaurant_slug=restaurant.slug,
+            event_name="menu.updated",
+            is_open_now=response_payload.is_open_now,
+            next_open_at=response_payload.next_open_at,
+        )
+    return response_payload

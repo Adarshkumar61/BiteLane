@@ -11,19 +11,19 @@ export type VendorTypeOption = {
 export const VENDOR_TYPE_OPTIONS: readonly VendorTypeOption[] = [
   {
     value: 'shop',
-    label: 'Campus Shop',
-    shortLabel: 'Campus Shop',
-    tagline: 'Snacks, packaged items, chai/Maggi & daily essentials',
+    label: 'Shop',
+    shortLabel: 'Shop',
+    tagline: 'Snacks, packaged items, chai/Maggi, fruits & daily essentials',
     description:
-      'Auto-preloads Beverages, Maggi & Chai, Chips, Biscuits, Soaps, and Other categories.',
+      'Auto-preloads Beverages, Maggi & Chai, Chips, Biscuits, Daily Essentials, Fruits & Fresh, and Other (start Out of Stock until activated).',
   },
   {
     value: 'restaurant',
-    label: 'Restaurant / Cafe',
+    label: 'Restaurant & Cafe',
     shortLabel: 'Restaurant',
-    tagline: 'Full meals, starters, rice & beverages',
+    tagline: 'Coffee, starters, pizzas, main course, breads, rice & combos',
     description:
-      'Auto-creates Starters, Main Course, Breads & Rice, Combos, pre-seeded Beverages, and Other.',
+      'Auto-creates Cafe & Coffee, Starters, Main Course, Breads & Rice, Combos, Beverages, and Other (start Out of Stock until activated).',
   },
   {
     value: 'street_food',
@@ -31,12 +31,12 @@ export const VENDOR_TYPE_OPTIONS: readonly VendorTypeOption[] = [
     shortLabel: 'Street Food',
     tagline: 'Chaat, momos, rolls & fast street snacks',
     description:
-      'Auto-creates Chaat & Snacks, Momos & Rolls, Fast Food, and Other categories for your own menu.',
+      'Auto-populates Momos & Rolls, Chaat & Snacks, Fast Food, and Other categories (start Out of Stock until activated).',
   },
 ]
 
 export const VENDOR_TYPE_LABELS: Record<VendorType, string> = {
-  shop: 'Campus Shop',
+  shop: 'Shop',
   restaurant: 'Restaurant',
   street_food: 'Street Food',
 }

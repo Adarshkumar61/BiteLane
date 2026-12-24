@@ -121,6 +121,8 @@ describe('Customer UI/UX upgrades: ADD stepper, sticky cart bar, thumbnails, and
 
     const cartBar = screen.getByRole('region', { name: 'Cart summary' })
     expect(cartBar).toHaveTextContent(/1 item · ₹40\.00/)
+    expect(cartBar.className).toContain('safe-area-inset-bottom')
+    expect(cartBar.parentElement?.className).toContain('pb-[calc(7.5rem+env(safe-area-inset-bottom))]')
 
     const incBtn = screen.getByRole('button', {
       name: 'Increase quantity of Hot Prepared Masala Maggi',
@@ -164,7 +166,7 @@ describe('Customer UI/UX upgrades: ADD stepper, sticky cart bar, thumbnails, and
     )
   })
 
-  it('shows skeleton during thumbnail load and category-mapped visual fallbacks across all 6 product groups', () => {
+  it('shows skeleton during thumbnail load, switches to curated local default images on error, and falls back to icon if default fails', () => {
     const { container, rerender } = render(
       <ItemThumbnail
         imageUrl="https://cdn.example.com/maggi.jpg"
@@ -173,7 +175,7 @@ describe('Customer UI/UX upgrades: ADD stepper, sticky cart bar, thumbnails, and
       />,
     )
 
-    // Loading skeleton present before image load; disappears after load; fallback SVG appears on error.
+    // Loading skeleton present before custom image load; disappears after load.
     expect(container.querySelector('.animate-pulse')).not.toBeNull()
     const img = container.querySelector('img')!
     expect(img).toHaveAttribute('loading', 'lazy')
@@ -181,12 +183,37 @@ describe('Customer UI/UX upgrades: ADD stepper, sticky cart bar, thumbnails, and
     fireEvent.load(img)
     expect(container.querySelector('.animate-pulse')).toBeNull()
 
+    // Broken custom URL falls back cleanly to local bundled product photo -> category SVG fallback -> Lucide icon.
     fireEvent.error(img)
+    const bundledPhoto = container.querySelector('img')!
+    expect(bundledPhoto).not.toBeNull()
+    expect(bundledPhoto).toHaveAttribute('src', '/catalog/masala-maggi.webp')
+
+    fireEvent.error(bundledPhoto)
+    const defaultSvg = container.querySelector('img')!
+    expect(defaultSvg).toHaveAttribute('src', '/images/defaults/maggi-noodles.svg')
+
+    // Tertiary error on local default SVG safely renders Lucide icon fallback without infinite loop.
+    fireEvent.error(defaultSvg)
     expect(container.querySelector('img')).toBeNull()
     expect(container.querySelector('svg')).not.toBeNull()
 
-    // Distinct category fallback badges across all 6 categories.
-    const cases: Array<[string, string, string]> = [
+    // Curated local default image paths match across product groups when imageUrl is null.
+    const defaultPathCases: Array<[string, string, string]> = [
+      ['Biscuits & Chocolates', 'Britannia Good Day', '/catalog/biscuit-pack.webp'],
+      ['Maggi, Chai & Hot Snacks', 'Hot Prepared Masala Maggi', '/catalog/masala-maggi.webp'],
+      ['Maggi, Chai & Hot Snacks', 'Masala Chai', '/catalog/masala-chai.webp'],
+      ['Chaat & Snacks', 'Pani Puri Chaat', '/catalog/pani-puri.webp'],
+      ['Soaps & Daily Essentials', 'Dettol Soap', '/catalog/bath-soap.webp'],
+      ['Beverages', 'Diet Coke Can', '/catalog/diet-coke.webp'],
+    ]
+    for (const [categoryName, itemName, expectedSrc] of defaultPathCases) {
+      rerender(<ItemThumbnail imageUrl={null} categoryName={categoryName} itemName={itemName} />)
+      expect(container.querySelector('img')).toHaveAttribute('src', expectedSrc)
+    }
+
+    // Icon badge styling still matches when both photo default and SVG default error.
+    const iconCases: Array<[string, string, string]> = [
       ['Biscuits & Chocolates', 'Britannia Good Day', 'bg-yellow-50'],
       ['Maggi, Chai & Hot Snacks', 'Hot Prepared Masala Maggi', 'bg-orange-50'],
       ['Maggi, Chai & Hot Snacks', 'Masala Chai', 'bg-amber-50'],
@@ -194,8 +221,13 @@ describe('Customer UI/UX upgrades: ADD stepper, sticky cart bar, thumbnails, and
       ['Soaps & Daily Essentials', 'Dettol Soap', 'bg-sage/10'],
       ['Beverages', 'Diet Coke Can', 'bg-sky-50'],
     ]
-    for (const [categoryName, itemName, expectedClass] of cases) {
+    for (const [categoryName, itemName, expectedClass] of iconCases) {
       rerender(<ItemThumbnail imageUrl={null} categoryName={categoryName} itemName={itemName} />)
+      // 1st error switches from /catalog/*.webp to /images/defaults/*.svg fallback
+      fireEvent.error(container.querySelector('img')!)
+      expect(container.querySelector('img')?.getAttribute('src')).toMatch(/^\/images\/defaults\//)
+      // 2nd error falls back to Lucide icon badge
+      fireEvent.error(container.querySelector('img')!)
       expect(container.firstElementChild?.className).toContain(expectedClass)
       expect(container.querySelector('svg')).not.toBeNull()
     }

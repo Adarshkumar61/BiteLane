@@ -4,7 +4,7 @@ import logging
 from typing import NoReturn, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -35,19 +35,27 @@ from app.models import (
 )
 from app.services.db_concurrency import run_with_concurrency_retry
 from app.services.notifications import (
+    RealtimeDispatchEnvelope,
+    capture_realtime_envelope,
+    enqueue_order_accepted_event,
     enqueue_order_completed_event,
     enqueue_order_ready_event,
+    schedule_order_outbox_realtime_best_effort,
+    session_factory_for_session,
 )
 from app.services.order_deadlines import acceptance_deadline
+from app.services.payouts import record_order_earning_if_eligible
 from app.services.pickup_verification import (
     PickupCodeCryptoError,
     as_utc,
     create_pickup_verification,
+    order_requires_pickup_otp,
     reissue_pickup_verification,
     verify_pickup_code_hash,
 )
 from app.services.rate_limit import (
     client_ip_from_request,
+    pickup_bypass_rate_limiter,
     pickup_reissue_rate_limiter,
     pickup_verify_rate_limiter,
 )
@@ -78,6 +86,9 @@ class RestaurantOrderResponse(BaseModel):
     id: UUID
     order_number: str
     restaurant_id: UUID
+    subtotal: Optional[Decimal] = None
+    commission_amount: Optional[Decimal] = None
+    restaurant_amount: Optional[Decimal] = None
     total_amount: Decimal
     order_status: str
     payment_status: str
@@ -97,7 +108,12 @@ class RestaurantOrderResponse(BaseModel):
     pickup_reissued_at: Optional[datetime] = None
     pickup_reissue_count: int = 0
     pickup_bypassed_at: Optional[datetime] = None
+    pickup_otp_required: bool = True
     items: list[RestaurantOrderItemResponse]
+
+
+class RestaurantOrderDirectCompleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
 class RestaurantOrderPickupBypassRequest(BaseModel):
@@ -153,9 +169,18 @@ def _set_no_store_headers(response: Response) -> None:
     response.headers["Pragma"] = "no-cache"
 
 
+def _has_financial_access(membership: RestaurantMember) -> bool:
+    return membership.role in {
+        RestaurantMemberRole.OWNER.value,
+        RestaurantMemberRole.MANAGER.value,
+    }
+
+
 def _order_response(
     order: Order,
     settings: Settings | None = None,
+    *,
+    include_financials: bool = True,
 ) -> RestaurantOrderResponse:
     verification = order.pickup_verification
     resolved_settings = settings or get_settings()
@@ -163,6 +188,9 @@ def _order_response(
         id=order.id,
         order_number=order.order_number,
         restaurant_id=order.restaurant_id,
+        subtotal=order.subtotal if include_financials else None,
+        commission_amount=order.commission_amount if include_financials else None,
+        restaurant_amount=order.restaurant_amount if include_financials else None,
         total_amount=order.total_amount,
         order_status=order.order_status,
         payment_status=order.payment_status,
@@ -200,6 +228,7 @@ def _order_response(
             if order.pickup_bypass_audit_log is not None
             else None
         ),
+        pickup_otp_required=order_requires_pickup_otp(order.total_amount),
         items=[
             RestaurantOrderItemResponse(
                 item_name=item.item_name,
@@ -344,6 +373,7 @@ def _transition_order(
     old_status: OrderStatus | tuple[OrderStatus, ...],
     new_status: OrderStatus,
     settings: Settings | None = None,
+    background_tasks: BackgroundTasks | None = None,
 ) -> RestaurantOrderResponse:
     if new_status == OrderStatus.COMPLETED:
         raise ValueError(
@@ -383,33 +413,34 @@ def _transition_order(
                 )
 
         if new_status == OrderStatus.READY_FOR_PICKUP:
-            if settings is None:
-                raise RuntimeError("Settings are required to generate a pickup code.")
-            existing_verification = db.scalar(
-                select(PickupVerification)
-                .execution_options(populate_existing=True)
-                .where(PickupVerification.order_id == order.id)
-                .with_for_update()
-            )
-            if existing_verification is not None:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Pickup verification has already been generated for this order.",
+            if order_requires_pickup_otp(order.total_amount):
+                if settings is None:
+                    raise RuntimeError("Settings are required to generate a pickup code.")
+                existing_verification = db.scalar(
+                    select(PickupVerification)
+                    .execution_options(populate_existing=True)
+                    .where(PickupVerification.order_id == order.id)
+                    .with_for_update()
                 )
-            try:
-                create_pickup_verification(
-                    db,
-                    order_id=order.id,
-                    settings=settings,
-                    actor_id=membership.user_id,
-                    now=datetime.now(timezone.utc),
-                )
-            except PickupCodeCryptoError as error:
-                db.rollback()
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Pickup verification is temporarily unavailable.",
-                ) from error
+                if existing_verification is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Pickup verification has already been generated for this order.",
+                    )
+                try:
+                    create_pickup_verification(
+                        db,
+                        order_id=order.id,
+                        settings=settings,
+                        actor_id=membership.user_id,
+                        now=datetime.now(timezone.utc),
+                    )
+                except PickupCodeCryptoError as error:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Pickup verification is temporarily unavailable.",
+                    ) from error
 
         previous_status = order.order_status
         order.order_status = new_status.value
@@ -421,8 +452,12 @@ def _transition_order(
                 changed_by=membership.user_id,
             )
         )
-        if new_status == OrderStatus.READY_FOR_PICKUP:
-            enqueue_order_ready_event(db, order)
+        outbox = None
+        if new_status in {OrderStatus.ACCEPTED, OrderStatus.PREPARING}:
+            outbox = enqueue_order_accepted_event(db, order)
+        elif new_status == OrderStatus.READY_FOR_PICKUP:
+            outbox = enqueue_order_ready_event(db, order)
+        envelope = capture_realtime_envelope(outbox)
         try:
             db.commit()
         except IntegrityError:
@@ -431,16 +466,23 @@ def _transition_order(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This order cannot be changed from its current state.",
             ) from None
-        return order
+        return order, envelope
 
     try:
-        committed_order = run_with_concurrency_retry(db, _attempt)
+        committed_order, realtime_envelope = run_with_concurrency_retry(db, _attempt)
     except SQLAlchemyError:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The order could not be updated.",
         ) from None
+
+    schedule_order_outbox_realtime_best_effort(
+        background_tasks,
+        settings or get_settings(),
+        realtime_envelope,
+        session_factory=session_factory_for_session(db),
+    )
 
     order = db.scalar(
         select(Order)
@@ -456,7 +498,11 @@ def _transition_order(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The order status is temporarily unavailable.",
         )
-    return _order_response(order, settings)
+    return _order_response(
+        order,
+        settings,
+        include_financials=_has_financial_access(membership),
+    )
 
 
 def _raise_refund_service_error(error: RefundServiceError) -> NoReturn:
@@ -473,7 +519,7 @@ def list_restaurant_orders(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     order_status: Optional[OrderStatus] = Query(default=None),
-    _membership: RestaurantMember = Depends(get_approved_restaurant_member),
+    membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> list[RestaurantOrderResponse]:
@@ -489,7 +535,11 @@ def list_restaurant_orders(
         .limit(limit)
         .offset(offset)
     ).all()
-    return [_order_response(order, settings) for order in orders]
+    include_financials = _has_financial_access(membership)
+    return [
+        _order_response(order, settings, include_financials=include_financials)
+        for order in orders
+    ]
 
 
 @router.get("/{order_id}", response_model=RestaurantOrderResponse)
@@ -497,7 +547,7 @@ def get_restaurant_order(
     restaurant_id: UUID,
     order_id: UUID,
     response: Response,
-    _membership: RestaurantMember = Depends(get_approved_restaurant_member),
+    membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> RestaurantOrderResponse:
@@ -510,7 +560,11 @@ def get_restaurant_order(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Order not found.",
         )
-    return _order_response(order, settings)
+    return _order_response(
+        order,
+        settings,
+        include_financials=_has_financial_access(membership),
+    )
 
 
 @router.post("/{order_id}/accept", response_model=RestaurantOrderResponse)
@@ -518,6 +572,7 @@ def accept_restaurant_order(
     restaurant_id: UUID,
     order_id: UUID,
     response: Response,
+    background_tasks: BackgroundTasks,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -531,6 +586,7 @@ def accept_restaurant_order(
         old_status=OrderStatus.PENDING_ACCEPTANCE,
         new_status=OrderStatus.ACCEPTED,
         settings=settings,
+        background_tasks=background_tasks,
     )
 
 
@@ -539,6 +595,7 @@ def start_restaurant_order_preparation(
     restaurant_id: UUID,
     order_id: UUID,
     response: Response,
+    background_tasks: BackgroundTasks,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
 ) -> RestaurantOrderResponse:
@@ -550,6 +607,7 @@ def start_restaurant_order_preparation(
         membership=membership,
         old_status=OrderStatus.ACCEPTED,
         new_status=OrderStatus.PREPARING,
+        background_tasks=background_tasks,
     )
 
 
@@ -558,6 +616,7 @@ def mark_restaurant_order_ready(
     restaurant_id: UUID,
     order_id: UUID,
     response: Response,
+    background_tasks: BackgroundTasks,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -574,6 +633,7 @@ def mark_restaurant_order_ready(
         ),
         new_status=OrderStatus.READY_FOR_PICKUP,
         settings=settings,
+        background_tasks=background_tasks,
     )
 
 
@@ -587,6 +647,7 @@ def verify_restaurant_order_pickup(
     payload: RestaurantOrderPickupVerifyRequest,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -602,6 +663,11 @@ def verify_restaurant_order_pickup(
     def _attempt() -> Order:
         order = _locked_order_for_restaurant(db, restaurant_id, order_id)
         _assert_completion_eligible(db, order, action_label="pickup verification")
+        if not order_requires_pickup_otp(order.total_amount):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup OTP is not required for orders of ₹49 or below; use standard pickup completion.",
+            )
 
         verification = db.scalar(
             select(PickupVerification)
@@ -698,12 +764,14 @@ def verify_restaurant_order_pickup(
                 changed_by=membership.user_id,
             )
         )
-        enqueue_order_completed_event(db, order, now=now)
+        completed_outbox = enqueue_order_completed_event(db, order, now=now)
+        record_order_earning_if_eligible(db, order.id, source_event="order.completed")
+        envelope = capture_realtime_envelope(completed_outbox)
         db.commit()
-        return order
+        return order, envelope
 
     try:
-        committed_order = run_with_concurrency_retry(db, _attempt)
+        committed_order, realtime_envelope = run_with_concurrency_retry(db, _attempt)
     except SQLAlchemyError:
         db.rollback()
         raise HTTPException(
@@ -711,12 +779,96 @@ def verify_restaurant_order_pickup(
             detail="The order pickup could not be verified.",
         ) from None
 
+    schedule_order_outbox_realtime_best_effort(
+        background_tasks,
+        settings,
+        realtime_envelope,
+        session_factory=session_factory_for_session(db),
+    )
+
     order = _reload_restaurant_order(
         db,
         order_id=committed_order.id,
         restaurant_id=restaurant_id,
     )
-    return _order_response(order)
+    return _order_response(
+        order,
+        include_financials=_has_financial_access(membership),
+    )
+
+
+@router.post(
+    "/{order_id}/complete-pickup",
+    response_model=RestaurantOrderResponse,
+)
+def complete_low_value_restaurant_order_pickup(
+    restaurant_id: UUID,
+    order_id: UUID,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    _payload: Optional[RestaurantOrderDirectCompleteRequest] = Body(default=None),
+    membership: RestaurantMember = Depends(get_approved_restaurant_member),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> RestaurantOrderResponse:
+    """Complete eligible pickup orders of ₹49 or below without asking for or accepting an OTP."""
+    _set_no_store_headers(response)
+    if membership.role not in _BYPASS_ALLOWED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Restaurant owner, manager, or staff access required.",
+        )
+
+    def _attempt() -> tuple[Order, RealtimeDispatchEnvelope | None]:
+        order = _locked_order_for_restaurant(db, restaurant_id, order_id)
+        _assert_completion_eligible(db, order, action_label="pickup completion")
+        if order_requires_pickup_otp(order.total_amount):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup OTP verification or audited bypass is required for orders above ₹49.",
+            )
+
+        now = datetime.now(timezone.utc)
+        order.order_status = OrderStatus.COMPLETED.value
+        db.add(
+            OrderStatusHistory(
+                order_id=order.id,
+                old_status=OrderStatus.READY_FOR_PICKUP.value,
+                new_status=OrderStatus.COMPLETED.value,
+                changed_by=membership.user_id,
+            )
+        )
+        completed_outbox = enqueue_order_completed_event(db, order, now=now)
+        record_order_earning_if_eligible(db, order.id, source_event="order.completed")
+        envelope = capture_realtime_envelope(completed_outbox)
+        db.commit()
+        return order, envelope
+
+    try:
+        committed_order, realtime_envelope = run_with_concurrency_retry(db, _attempt)
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The order pickup could not be completed.",
+        ) from None
+
+    schedule_order_outbox_realtime_best_effort(
+        background_tasks,
+        settings,
+        realtime_envelope,
+        session_factory=session_factory_for_session(db),
+    )
+
+    order = _reload_restaurant_order(
+        db,
+        order_id=committed_order.id,
+        restaurant_id=restaurant_id,
+    )
+    return _order_response(
+        order,
+        include_financials=_has_financial_access(membership),
+    )
 
 
 @router.post(
@@ -727,9 +879,12 @@ def complete_restaurant_order_without_otp(
     restaurant_id: UUID,
     order_id: UUID,
     payload: RestaurantOrderPickupBypassRequest,
+    request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> RestaurantOrderResponse:
     _set_no_store_headers(response)
     if membership.role not in _BYPASS_ALLOWED_ROLES:
@@ -737,6 +892,12 @@ def complete_restaurant_order_without_otp(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Restaurant owner, manager, or staff access required.",
         )
+    pickup_bypass_rate_limiter.check(
+        f"pickup-bypass:{membership.user_id}:{restaurant_id}:{client_ip_from_request(request)}",
+        max_requests=settings.pickup_bypass_rate_limit_max,
+        window_seconds=settings.pickup_bypass_rate_limit_window_seconds,
+        detail="Too many pickup bypass requests. Please wait before trying again.",
+    )
 
     reason = payload.reason.strip()
     if not reason:
@@ -748,6 +909,11 @@ def complete_restaurant_order_without_otp(
     def _attempt() -> Order:
         order = _locked_order_for_restaurant(db, restaurant_id, order_id)
         _assert_completion_eligible(db, order, action_label="pickup completion")
+        if not order_requires_pickup_otp(order.total_amount):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Orders of ₹49 or below do not require OTP bypass; use standard pickup completion.",
+            )
 
         now = datetime.now(timezone.utc)
         order.order_status = OrderStatus.COMPLETED.value
@@ -770,18 +936,27 @@ def complete_restaurant_order_without_otp(
             )
         )
         db.flush()
-        enqueue_order_completed_event(db, order, now=now)
+        completed_outbox = enqueue_order_completed_event(db, order, now=now)
+        record_order_earning_if_eligible(db, order.id, source_event="order.completed")
+        envelope = capture_realtime_envelope(completed_outbox)
         db.commit()
-        return order
+        return order, envelope
 
     try:
-        committed_order = run_with_concurrency_retry(db, _attempt)
+        committed_order, realtime_envelope = run_with_concurrency_retry(db, _attempt)
     except SQLAlchemyError:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The order could not be completed without OTP.",
         ) from None
+
+    schedule_order_outbox_realtime_best_effort(
+        background_tasks,
+        settings,
+        realtime_envelope,
+        session_factory=session_factory_for_session(db),
+    )
 
     logger.info(
         "Order completed without OTP via authorized bypass",
@@ -798,7 +973,10 @@ def complete_restaurant_order_without_otp(
         order_id=committed_order.id,
         restaurant_id=restaurant_id,
     )
-    return _order_response(order)
+    return _order_response(
+        order,
+        include_financials=_has_financial_access(membership),
+    )
 
 
 @router.post(
@@ -835,6 +1013,11 @@ def reissue_restaurant_order_pickup_code(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Pickup codes can only be reissued while an order is ready for pickup.",
+            )
+        if not order_requires_pickup_otp(order.total_amount):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Pickup OTP is not used for orders of ₹49 or below.",
             )
 
         verification = db.scalar(
@@ -918,7 +1101,11 @@ def reissue_restaurant_order_pickup_code(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The order status is temporarily unavailable.",
         )
-    return _order_response(order, settings)
+    return _order_response(
+        order,
+        settings,
+        include_financials=_has_financial_access(membership),
+    )
 
 
 @router.post(
@@ -930,6 +1117,7 @@ def reject_restaurant_order(
     order_id: UUID,
     rejection: RestaurantOrderRejectRequest,
     response: Response,
+    background_tasks: BackgroundTasks,
     membership: RestaurantMember = Depends(get_approved_restaurant_member),
     db: Session = Depends(get_db),
     razorpay: RazorpayClient = Depends(get_razorpay_client),
@@ -945,6 +1133,7 @@ def reject_restaurant_order(
             restaurant_id=restaurant_id,
             pending_acceptance_only=True,
             require_verified_capture=True,
+            background_tasks=background_tasks,
         )
     except RefundServiceError as error:
         _raise_refund_service_error(error)
@@ -967,4 +1156,7 @@ def reject_restaurant_order(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="The order status is temporarily unavailable.",
         )
-    return _order_response(order)
+    return _order_response(
+        order,
+        include_financials=_has_financial_access(membership),
+    )

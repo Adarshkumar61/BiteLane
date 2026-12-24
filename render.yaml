@@ -1,0 +1,117 @@
+# Render Blueprint for BiteLane API + dedicated background worker.
+# Set all secret environment variables (sync: false) separately in Render for
+# staging vs. production environments. Never run app.worker inside uvicorn.
+
+services:
+  - type: web
+    name: bitelane-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*"
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.10.11
+      - key: APP_NAME
+        value: BiteLane
+      - key: APP_VERSION
+        value: 0.1.0
+      - key: APP_ENV
+        sync: false
+      - key: LOG_LEVEL
+        value: INFO
+      - key: CORS_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: PICKUP_CODE_SECRET
+        sync: false
+      - key: PUSH_SUBSCRIPTION_ENCRYPTION_KEY
+        sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
+      - key: PUSH_ALLOWED_HOST_PATTERNS
+        value: fcm.googleapis.com,android.googleapis.com,updates.push.services.mozilla.com,push.services.mozilla.com,web.push.apple.com,.push.apple.com,.notify.windows.com,push.api.opera.com
+      - key: ORDER_ACCEPTANCE_TIMEOUT_SECONDS
+        value: "300"
+
+  - type: worker
+    name: bitelane-worker
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.worker
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.10.11
+      - key: APP_NAME
+        value: BiteLane
+      - key: APP_VERSION
+        value: 0.1.0
+      - key: APP_ENV
+        sync: false
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: PICKUP_CODE_SECRET
+        sync: false
+      - key: PUSH_SUBSCRIPTION_ENCRYPTION_KEY
+        sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
+      - key: PUSH_ALLOWED_HOST_PATTERNS
+        value: fcm.googleapis.com,android.googleapis.com,updates.push.services.mozilla.com,push.services.mozilla.com,web.push.apple.com,.push.apple.com,.notify.windows.com,push.api.opera.com
+      - key: ORDER_ACCEPTANCE_TIMEOUT_SECONDS
+        value: "300"
+      - key: WORKER_POLL_INTERVAL_SECONDS
+        value: "1.0"
+      - key: WORKER_BATCH_SIZE
+        value: "25"
+      - key: WORKER_LEASE_SECONDS
+        value: "60"
+      - key: REFUND_RETRY_MAX_ATTEMPTS
+        value: "5"
+      - key: NOTIFICATION_BATCH_SIZE
+        value: "50"
+      - key: NOTIFICATION_LEASE_SECONDS
+        value: "30"
+      - key: NOTIFICATION_RETRY_MAX_ATTEMPTS
+        value: "6"
+      - key: NOTIFICATION_RETRY_BASE_DELAY_SECONDS
+        value: "5"
+      - key: NOTIFICATION_RETRY_MAX_DELAY_SECONDS
+        value: "300"
+      - key: NOTIFICATION_RETENTION_DAYS
+        value: "30"
+      - key: PUSH_REVOKED_RETENTION_DAYS
+        value: "90"

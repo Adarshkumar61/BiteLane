@@ -11,11 +11,12 @@ import { useOrderRealtime } from '@/hooks/useOrderRealtime'
 import { useRepeatingOrderAlert } from '@/hooks/useRepeatingOrderAlert'
 import {
   acceptRestaurantOrder,
+  completeRestaurantOrderPickup,
   completeRestaurantOrderWithoutOtp,
+  fetchMyRestaurantSummaries,
   fetchMyRestaurants,
   fetchRestaurant,
   fetchRestaurantOrders,
-  prepareRestaurantOrder,
   readyRestaurantOrder,
   reissueRestaurantOrderPickupCode,
   rejectRestaurantOrder,
@@ -26,11 +27,11 @@ import type { OrderStatus, RestaurantOrder } from '@/types'
 
 type OrderAction =
   | { kind: 'accept'; orderId: string }
-  | { kind: 'preparing'; orderId: string }
   | { kind: 'ready'; orderId: string }
   | { kind: 'reissue'; orderId: string }
   | { kind: 'reject'; orderId: string; reason: string }
   | { kind: 'verify-pickup'; orderId: string; pickupCode: string }
+  | { kind: 'complete-pickup'; orderId: string }
   | { kind: 'complete-without-otp'; orderId: string; reason: string }
 
 function formatStatusLabel(status: OrderStatus): string {
@@ -121,7 +122,23 @@ export function RestaurantOrdersPage() {
     void queryClient.invalidateQueries({
       queryKey: ['restaurant', userId, restaurantId, 'orders'],
     })
+    void queryClient.invalidateQueries({
+      queryKey: ['restaurants', userId, 'summary'],
+    })
   }, [queryClient, restaurantId, userId])
+
+  const summariesQuery = useQuery({
+    queryKey: ['restaurants', userId, 'summary'],
+    queryFn: async ({ signal }) =>
+      (await fetchMyRestaurantSummaries({ signal })) ?? [],
+    enabled: Boolean(
+      approved &&
+        session?.user.id &&
+        typeof fetchMyRestaurantSummaries === 'function',
+    ),
+    retry: false,
+  })
+  const currentSummary = summariesQuery.data?.find((entry) => entry.id === restaurantId)
 
   const realtimeState = useOrderRealtime({
     topic: approved && restaurantId ? `restaurant:${restaurantId}` : null,
@@ -149,8 +166,6 @@ export function RestaurantOrdersPage() {
       switch (action.kind) {
         case 'accept':
           return acceptRestaurantOrder(restaurantId, action.orderId)
-        case 'preparing':
-          return prepareRestaurantOrder(restaurantId, action.orderId)
         case 'ready':
           return readyRestaurantOrder(restaurantId, action.orderId)
         case 'reissue':
@@ -163,6 +178,8 @@ export function RestaurantOrdersPage() {
             action.orderId,
             action.pickupCode,
           )
+        case 'complete-pickup':
+          return completeRestaurantOrderPickup(restaurantId, action.orderId)
         case 'complete-without-otp':
           return completeRestaurantOrderWithoutOtp(
             restaurantId,
@@ -172,7 +189,7 @@ export function RestaurantOrdersPage() {
       }
     },
     onMutate: async (action) => {
-      if (action.kind !== 'accept' && action.kind !== 'preparing') {
+      if (action.kind !== 'accept') {
         return undefined
       }
       const ordersPrefix = ['restaurant', userId, restaurantId, 'orders'] as const
@@ -180,14 +197,12 @@ export function RestaurantOrdersPage() {
       const previousQueries = queryClient.getQueriesData<RestaurantOrder[]>({
         queryKey: ordersPrefix,
       })
-      const optimisticStatus: OrderStatus =
-        action.kind === 'accept' ? 'accepted' : 'preparing'
       queryClient.setQueriesData<RestaurantOrder[]>(
         { queryKey: ordersPrefix },
         (current) =>
           current?.map((entry) =>
             entry.id === action.orderId
-              ? { ...entry, order_status: optimisticStatus }
+              ? { ...entry, order_status: 'accepted' as OrderStatus }
               : entry,
           ),
       )
@@ -216,6 +231,13 @@ export function RestaurantOrdersPage() {
         setActionMessage(
           `Order ${updatedOrder.order_number} pickup verified and marked completed.`,
         )
+      } else if (action.kind === 'complete-pickup') {
+        setPickupCodeInput('')
+        setBypassingOrderId(null)
+        setBypassReason('')
+        setActionMessage(
+          `Order ${updatedOrder.order_number} completed without OTP (₹49 or below).`,
+        )
       } else if (action.kind === 'complete-without-otp') {
         setPickupCodeInput('')
         setBypassingOrderId(null)
@@ -235,14 +257,22 @@ export function RestaurantOrdersPage() {
           `A replacement pickup code was issued for order ${updatedOrder.order_number}. Ask the customer for their new four-digit code.`,
         )
       } else if (action.kind === 'ready') {
+        const otpRequiredForReady =
+          updatedOrder.pickup_otp_required ??
+          Number(updatedOrder.total_amount) > 49
         setActionMessage(
-          `Order ${updatedOrder.order_number} is ready for pickup. Ask the customer for their four-digit pickup code.`,
+          otpRequiredForReady
+            ? `Order ${updatedOrder.order_number} is ready for pickup. Ask the customer for their four-digit pickup code.`
+            : `Order ${updatedOrder.order_number} is ready for pickup. No pickup OTP is required for orders of ₹49 or below.`,
         )
       } else {
         setActionMessage(
           `Order ${updatedOrder.order_number} updated to ${formatStatusLabel(updatedOrder.order_status)}.`,
         )
       }
+      void queryClient.invalidateQueries({
+        queryKey: ['restaurants', userId, 'summary'],
+      })
     },
     onError: (_error, action, context) => {
       if (context?.previousQueries) {
@@ -250,14 +280,8 @@ export function RestaurantOrdersPage() {
           queryClient.setQueryData(queryKey, data)
         }
       }
-      if (
-        action.kind === 'verify-pickup' ||
-        action.kind === 'complete-without-otp' ||
-        action.kind === 'reissue'
-      ) {
-        void queryClient.invalidateQueries({
-          queryKey: ['restaurant', userId, restaurantId, 'orders'],
-        })
+      if (action.kind === 'verify-pickup') {
+        setPickupCodeInput('')
       }
     },
   })
@@ -312,6 +336,9 @@ export function RestaurantOrdersPage() {
     ? new Date(activeOrder.pickup_expires_at).getTime()
     : null
   const isPickupExpired = Boolean(activeExpiresAt && activeExpiresAt <= nowMs)
+  const requiresPickupOtp = activeOrder
+    ? (activeOrder.pickup_otp_required ?? Number(activeOrder.total_amount) > 49)
+    : false
 
   return (
     <AppShell>
@@ -368,6 +395,18 @@ export function RestaurantOrdersPage() {
                 <p className="mt-1 text-sm text-ink-muted">
                   Your role: <span className="capitalize">{membership.role}</span> · Only paid orders appear here.
                 </p>
+                {currentSummary &&
+                currentSummary.today_net_income != null &&
+                currentSummary.lifetime_net_income != null ? (
+                  <div className="mt-3 flex flex-wrap gap-2 text-xs">
+                    <span className="rounded-full border border-sage/35 bg-sage/10 px-3 py-1 font-semibold text-ink">
+                      Today&apos;s net income: {formatRupees(currentSummary.today_net_income)}
+                    </span>
+                    <span className="rounded-full border border-line bg-card px-3 py-1 font-semibold text-ink">
+                      Lifetime net income: {formatRupees(currentSummary.lifetime_net_income)}
+                    </span>
+                  </div>
+                ) : null}
               </div>
               <Button
                 variant="ghost"
@@ -485,7 +524,9 @@ export function RestaurantOrdersPage() {
                 {actionMessage}
               </p>
             ) : null}
-            {mutation.isError ? (
+            {mutation.isError &&
+            mutation.variables?.kind !== 'verify-pickup' &&
+            mutation.variables?.kind !== 'complete-pickup' ? (
               <p className="mt-5 text-sm text-red-700" role="alert">
                 {mutation.error.message}
               </p>
@@ -536,21 +577,34 @@ export function RestaurantOrdersPage() {
                                 : 'border-line bg-card hover:border-ink/40'
                             }`}
                           >
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-semibold text-ink">
-                                {order.order_number}
-                              </span>
-                              <span className="rounded-full border border-line bg-paper px-2.5 py-0.5 text-xs font-medium capitalize text-ink">
-                                {formatStatusLabel(order.order_status)}
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="text-sm font-bold leading-snug text-ink sm:text-base">
+                                {order.items.length > 0
+                                  ? order.items
+                                      .slice(0, 2)
+                                      .map((item) => `${item.quantity} × ${item.item_name}`)
+                                      .join(', ') +
+                                    (order.items.length > 2
+                                      ? ` +${order.items.length - 2} more`
+                                      : '')
+                                  : 'Order items'}
+                              </p>
+                              <span className="shrink-0 font-display text-base font-bold text-ink">
+                                {formatRupees(order.restaurant_amount ?? order.total_amount)}
                               </span>
                             </div>
-                            <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-ink-muted">
-                              <span className="rounded-full border border-line bg-paper px-2 py-0.5 font-semibold text-ink">
-                                {formatLocationType(order.order_location_type)}
+                            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-ink-muted">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="rounded-full border border-line bg-paper px-2 py-0.5 font-semibold text-ink">
+                                  {formatLocationType(order.order_location_type)}
+                                </span>
+                                <span className="rounded-full border border-line bg-paper px-2 py-0.5 font-medium capitalize text-ink">
+                                  {formatStatusLabel(order.order_status)}
+                                </span>
+                              </div>
+                              <span className="truncate font-mono text-[10px] text-ink-muted/80">
+                                #{order.order_number.slice(-6)}
                               </span>
-                              <span>{formatRupees(order.total_amount)}</span>
-                              <span>·</span>
-                              <span>{order.items.length} item(s)</span>
                             </div>
                           </button>
                         </li>
@@ -631,9 +685,25 @@ export function RestaurantOrdersPage() {
                           </li>
                         ))}
                       </ul>
-                      <div className="mt-3 flex items-center justify-between text-base font-semibold text-ink">
-                        <span>Total</span>
-                        <span>{formatRupees(activeOrder.total_amount)}</span>
+                      <div className="mt-3 space-y-1 text-sm">
+                        <div className="flex items-center justify-between text-ink-muted">
+                          <span>Customer total</span>
+                          <span>{formatRupees(activeOrder.total_amount)}</span>
+                        </div>
+                        {activeOrder.commission_amount != null ? (
+                          <div className="flex items-center justify-between text-xs text-ink-muted">
+                            <span>BiteLane platform fee (5%)</span>
+                            <span>−{formatRupees(activeOrder.commission_amount)}</span>
+                          </div>
+                        ) : null}
+                        <div className="flex items-center justify-between pt-1 text-base font-semibold text-ink">
+                          <span>
+                            {activeOrder.restaurant_amount != null
+                              ? 'Your net payout'
+                              : 'Order total'}
+                          </span>
+                          <span>{formatRupees(activeOrder.restaurant_amount ?? activeOrder.total_amount)}</span>
+                        </div>
                       </div>
                     </div>
 
@@ -716,27 +786,8 @@ export function RestaurantOrdersPage() {
                             </form>
                           ) : null}
                         </div>
-                      ) : activeOrder.order_status === 'accepted' ? (
-                        <div className="flex flex-wrap gap-3">
-                          <Button
-                            disabled={mutation.isPending}
-                            onClick={() =>
-                              runAction({ kind: 'preparing', orderId: activeOrder.id })
-                            }
-                          >
-                            {mutation.isPending ? 'Updating…' : 'Mark preparing'}
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            disabled={mutation.isPending}
-                            onClick={() =>
-                              runAction({ kind: 'ready', orderId: activeOrder.id })
-                            }
-                          >
-                            {mutation.isPending ? 'Updating…' : 'Mark ready for pickup'}
-                          </Button>
-                        </div>
-                      ) : activeOrder.order_status === 'preparing' ? (
+                      ) : activeOrder.order_status === 'accepted' ||
+                        activeOrder.order_status === 'preparing' ? (
                         <Button
                           disabled={mutation.isPending}
                           onClick={() =>
@@ -745,6 +796,40 @@ export function RestaurantOrdersPage() {
                         >
                           {mutation.isPending ? 'Updating…' : 'Mark ready for pickup'}
                         </Button>
+                      ) : activeOrder.order_status === 'ready_for_pickup' &&
+                        !requiresPickupOtp ? (
+                        <div className="space-y-4 rounded-xl border border-sage/40 bg-sage/10 p-4">
+                          <div>
+                            <h3 className="font-semibold text-ink">
+                              Complete pickup
+                            </h3>
+                            <p className="mt-1 text-sm text-ink-muted">
+                              Orders of ₹49 or below do not require a pickup OTP. Hand over the order and mark pickup completed.
+                            </p>
+                          </div>
+                          {mutation.isError &&
+                          mutation.variables?.kind === 'complete-pickup' &&
+                          mutation.variables?.orderId === activeOrder.id ? (
+                            <p className="text-sm font-medium text-red-700" role="alert">
+                              {mutation.error.message}
+                            </p>
+                          ) : null}
+                          <Button
+                            type="button"
+                            disabled={mutation.isPending}
+                            onClick={() =>
+                              runAction({
+                                kind: 'complete-pickup',
+                                orderId: activeOrder.id,
+                              })
+                            }
+                          >
+                            {mutation.isPending &&
+                            mutation.variables?.kind === 'complete-pickup'
+                              ? 'Completing…'
+                              : 'Complete pickup'}
+                          </Button>
+                        </div>
                       ) : activeOrder.order_status === 'ready_for_pickup' ? (
                         <div className="space-y-4">
                           <form
@@ -770,6 +855,14 @@ export function RestaurantOrdersPage() {
                               <p className="text-sm text-red-700" role="alert">
                                 This pickup code expired on{' '}
                                 {formatTimestamp(activeOrder.pickup_expires_at)}.
+                              </p>
+                            ) : null}
+
+                            {mutation.isError &&
+                            mutation.variables?.kind === 'verify-pickup' &&
+                            mutation.variables?.orderId === activeOrder.id ? (
+                              <p className="text-sm font-semibold text-red-700" role="alert">
+                                {mutation.error.message}
                               </p>
                             ) : null}
 
@@ -994,7 +1087,9 @@ export function RestaurantOrdersPage() {
                               ? `Pickup verified on ${formatTimestamp(activeOrder.pickup_redeemed_at)}.`
                               : activeOrder.pickup_bypassed_at
                                 ? `Completed without OTP (audit logged) on ${formatTimestamp(activeOrder.pickup_bypassed_at)}.`
-                                : 'Order completed without OTP.'}
+                                : !requiresPickupOtp
+                                  ? 'Pickup completed (no OTP required for ₹49 or below).'
+                                  : 'Order completed without OTP.'}
                           </p>
                         </div>
                       ) : null}

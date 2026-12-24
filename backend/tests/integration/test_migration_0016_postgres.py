@@ -77,7 +77,7 @@ def test_migration_chain_fresh_0001_to_0016_postgres_and_audit_immutability(
         pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
 
     cfg, script = _alembic_config_and_script()
-    assert script.get_heads() == ["0016_pickup_completion_bypass"]
+    assert script.get_heads() == ["0024_prevent_paid_batch_item_reassignment"]
     expected = [
         *_EXPECTED_MIGRATION_CHAIN,
         "0013_admin_audit_logs",
@@ -87,7 +87,7 @@ def test_migration_chain_fresh_0001_to_0016_postgres_and_audit_immutability(
     ]
     ordered = [
         rev.revision
-        for rev in reversed(list(script.walk_revisions("base", "heads")))
+        for rev in reversed(list(script.walk_revisions("base", "0016_pickup_completion_bypass")))
     ]
     assert ordered == expected
 
@@ -195,40 +195,77 @@ def test_migration_chain_fresh_0001_to_0016_postgres_and_audit_immutability(
                         },
                     )
 
-            conn.execute(
+            # Verify audit immutability, blank reason rejection, and fail-closed downgrade
+            # when pickup_bypass_audit_logs contains records (rolled back via savepoint
+            # so clean downgrade can still run afterwards without deleting audit history).
+            class _RollbackAuditProbe(Exception):
+                pass
+
+            try:
+                with conn.begin_nested():
+                    conn.execute(
+                        text(
+                            f'INSERT INTO "{pub_schema}".pickup_bypass_audit_logs '
+                            "(id, order_id, restaurant_id, actor_id, actor_role, action_type, reason) "
+                            "VALUES (:id, :ord, :rest, :actor, 'staff', 'OTP_BYPASS', 'Customer phone battery dead')"
+                        ),
+                        {
+                            "id": audit_id,
+                            "ord": order_id,
+                            "rest": restaurant_id,
+                            "actor": actor_id,
+                        },
+                    )
+
+                    # Direct UPDATE and DELETE must fail due to PostgreSQL BEFORE trigger.
+                    with pytest.raises(DBAPIError, match="immutable"):
+                        with conn.begin_nested():
+                            conn.execute(
+                                text(
+                                    f'UPDATE "{pub_schema}".pickup_bypass_audit_logs '
+                                    "SET reason = 'Tampered' WHERE id = :id"
+                                ),
+                                {"id": audit_id},
+                            )
+
+                    with pytest.raises(DBAPIError, match="immutable"):
+                        with conn.begin_nested():
+                            conn.execute(
+                                text(
+                                    f'DELETE FROM "{pub_schema}".pickup_bypass_audit_logs '
+                                    "WHERE id = :id"
+                                ),
+                                {"id": audit_id},
+                            )
+
+                    # TRUNCATE must also be blocked by the statement-level immutable trigger.
+                    with pytest.raises(DBAPIError, match="immutable"):
+                        with conn.begin_nested():
+                            conn.execute(
+                                text(f'TRUNCATE TABLE "{pub_schema}".pickup_bypass_audit_logs')
+                            )
+
+                    ops = _Schema0016Operations(conn, pub_schema)
+                    monkeypatch.setattr(_MIGRATION_0016, "op", ops)
+                    with pytest.raises(RuntimeError, match="pickup_bypass_audit_logs"):
+                        _MIGRATION_0016.downgrade()
+                    raise _RollbackAuditProbe()
+            except _RollbackAuditProbe:
+                pass
+
+            trigger_config = conn.execute(
                 text(
-                    f'INSERT INTO "{pub_schema}".pickup_bypass_audit_logs '
-                    "(id, order_id, restaurant_id, actor_id, actor_role, action_type, reason) "
-                    "VALUES (:id, :ord, :rest, :actor, 'staff', 'OTP_BYPASS', 'Customer phone battery dead')"
+                    """
+                    SELECT p.proconfig
+                    FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = :schema_name
+                      AND p.proname = 'prevent_pickup_bypass_audit_log_mutation'
+                    """
                 ),
-                {
-                    "id": audit_id,
-                    "ord": order_id,
-                    "rest": restaurant_id,
-                    "actor": actor_id,
-                },
-            )
-
-            # Direct UPDATE and DELETE must fail due to PostgreSQL BEFORE trigger.
-            with pytest.raises(DBAPIError, match="immutable"):
-                with conn.begin_nested():
-                    conn.execute(
-                        text(
-                            f'UPDATE "{pub_schema}".pickup_bypass_audit_logs '
-                            "SET reason = 'Tampered' WHERE id = :id"
-                        ),
-                        {"id": audit_id},
-                    )
-
-            with pytest.raises(DBAPIError, match="immutable"):
-                with conn.begin_nested():
-                    conn.execute(
-                        text(
-                            f'DELETE FROM "{pub_schema}".pickup_bypass_audit_logs '
-                            "WHERE id = :id"
-                        ),
-                        {"id": audit_id},
-                    )
+                {"schema_name": pub_schema},
+            ).scalar_one()
+            assert any("search_path=\"\"" in item for item in trigger_config)
 
             # Verify notification_outbox accepts order.completed and downgrade fails closed while present.
             outbox_id = uuid4()

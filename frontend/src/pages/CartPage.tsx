@@ -8,6 +8,7 @@ import { ItemThumbnail } from '@/components/menu/ItemThumbnail'
 import { Button, buttonClassName } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { CartSkeleton } from '@/components/ui/Skeleton'
+import { useMenuRealtime } from '@/hooks/useMenuRealtime'
 import {
   ApiError,
   createOrder,
@@ -17,14 +18,18 @@ import {
   startPaymentAttempt,
   verifyPaymentAttempt,
 } from '@/lib/api'
+import { getVendorAvailabilityLabel } from '@/lib/restaurant-schedule'
 import {
   loadRazorpayCheckout,
   openRazorpayCheckout,
+  type RazorpayCheckoutOptions,
   type RazorpayCheckoutResult,
   type RazorpayPaymentFailure,
 } from '@/lib/razorpay-checkout'
 import { amountToPaise, formatPaise, formatRupees } from '@/lib/money'
+import { getVendorTypeLabel } from '@/lib/vendor-types'
 import {
+  CAMPUS_FIXED_PICKUP_LOCATION,
   MAX_ITEM_QUANTITY,
   buildCartCheckoutFingerprint,
   useCartStore,
@@ -34,13 +39,6 @@ import type {
   OrderLocationType,
   PaymentAttempt,
 } from '@/types'
-
-const CAMPUS_PICKUP_SUGGESTIONS = [
-  'Main Gate',
-  'Hostel Block',
-  'Academic Block',
-  'Library Courtyard',
-]
 
 const MAX_CUSTOMER_LOCATION_LENGTH = 500
 const MAX_SPECIAL_INSTRUCTIONS_LENGTH = 1000
@@ -105,6 +103,10 @@ export function CartPage() {
     staleTime: 0,
     gcTime: 30_000,
   })
+  useMenuRealtime({
+    restaurantSlug,
+    enabled: Boolean(restaurantSlug && items.length > 0 && menuQuery.isSuccess),
+  })
 
   const paymentAttemptQuery = useQuery({
     queryKey: [
@@ -167,6 +169,10 @@ export function CartPage() {
   const hasUnavailableItems =
     menuQuery.isSuccess &&
     cartItems.some((item) => !item.menuItem || item.menuItem.is_available === false)
+  const vendorAvailability = menuQuery.isSuccess
+    ? getVendorAvailabilityLabel(menuQuery.data.restaurant)
+    : null
+  const isVendorClosed = Boolean(vendorAvailability && !vendorAvailability.isOpen)
   const estimatedSubtotal = cartItems.reduce(
     (subtotal, item) =>
       item.menuItem
@@ -226,6 +232,28 @@ export function CartPage() {
     }
   }
 
+  async function syncPaymentAttemptState(
+    orderId: string,
+    paymentId: string,
+  ): Promise<PaymentAttempt | null> {
+    if (!session?.user.id) {
+      return null
+    }
+    try {
+      const refreshed = await queryClient.fetchQuery({
+        queryKey: ['payment-attempt', session.user.id, orderId, paymentId],
+        queryFn: ({ signal }) => fetchPaymentAttempt(orderId, paymentId, { signal }),
+        staleTime: 0,
+      })
+      if (useCartStore.getState().checkout.orderId === orderId) {
+        applyPaymentAttempt(refreshed)
+      }
+      return refreshed
+    } catch {
+      return null
+    }
+  }
+
   async function handleProviderFailure(
     orderId: string,
     paymentId: string,
@@ -236,8 +264,9 @@ export function CartPage() {
     if (!providerOrderId || !providerPaymentId) {
       setCheckoutMessage(
         failure.error?.description ??
-          'Payment was not confirmed. Check its status before trying again.',
+          'Payment was not confirmed. Checking latest payment status…',
       )
+      await syncPaymentAttemptState(orderId, paymentId)
       return
     }
     await verifyFromCheckout(orderId, paymentId, {
@@ -270,7 +299,23 @@ export function CartPage() {
     if (!isCheckoutStillCurrent(guard)) {
       return
     }
-    const options = {
+    const prefill: NonNullable<RazorpayCheckoutOptions['prefill']> = {}
+    const profileName = profileQuery.data?.full_name?.trim()
+    const profileEmail = profileQuery.data?.email?.trim()
+    const profilePhone = profileQuery.data?.phone?.trim()
+    if (profileName) {
+      prefill.name = profileName
+    }
+    if (profileEmail) {
+      prefill.email = profileEmail
+    }
+    if (profilePhone) {
+      prefill.contact = profilePhone
+    }
+
+    // Preserve native Razorpay Standard Checkout flows (Dynamic UPI QR on desktop,
+    // UPI Intent on mobile) without forcing deprecated manual UPI Collect overrides.
+    const options: RazorpayCheckoutOptions = {
       key: attempt.checkout.key,
       amount: attempt.checkout.amount,
       currency: attempt.checkout.currency,
@@ -279,6 +324,13 @@ export function CartPage() {
         ? `Campus food order ${orderNumber}`
         : 'Campus food order',
       order_id: attempt.checkout.order_id,
+      ...(Object.keys(prefill).length > 0 ? { prefill } : {}),
+      notes: {
+        bitelane_order_id: attempt.order_id,
+        ...(orderNumber ? { bitelane_order_number: orderNumber } : {}),
+      },
+      retry: { enabled: false },
+      theme: { color: '#c2410c' },
       handler: (result: RazorpayCheckoutResult) => {
         void verifyFromCheckout(
           attempt.order_id,
@@ -289,8 +341,9 @@ export function CartPage() {
       modal: {
         ondismiss: () => {
           setCheckoutMessage(
-            'Checkout closed. Payment is not confirmed; you can reopen checkout or check its status.',
+            'Checkout closed. Payment is not confirmed; checking current status…',
           )
+          void syncPaymentAttemptState(attempt.order_id, attempt.id)
         },
       },
     }
@@ -351,7 +404,10 @@ export function CartPage() {
   }
 
   const effectiveLocationType = checkout.orderLocationType
-  const effectiveCustomerLocation = checkout.customerLocation
+  const effectiveCustomerLocation =
+    effectiveLocationType === 'campus'
+      ? CAMPUS_FIXED_PICKUP_LOCATION
+      : checkout.customerLocation
   const effectiveSpecialInstructions = checkout.specialInstructions
   const trimmedLocation = effectiveCustomerLocation.trim()
   const trimmedInstructions = effectiveSpecialInstructions.trim()
@@ -364,13 +420,16 @@ export function CartPage() {
 
   function selectLocationType(nextType: OrderLocationType): void {
     setCheckoutError(null)
-    if (checkout.orderLocationType === nextType) {
+    if (
+      checkout.orderLocationType === nextType &&
+      (nextType !== 'campus' || checkout.customerLocation === CAMPUS_FIXED_PICKUP_LOCATION)
+    ) {
       return
     }
     setCheckoutProgress({
       ownerId: session?.user.id ?? checkout.ownerId,
       orderLocationType: nextType,
-      customerLocation: '',
+      customerLocation: nextType === 'campus' ? CAMPUS_FIXED_PICKUP_LOCATION : '',
     })
   }
 
@@ -412,7 +471,10 @@ export function CartPage() {
       return
     }
     const selectedLocationType = currentProgress.orderLocationType
-    const validatedLocation = (currentProgress.customerLocation ?? '').trim()
+    const validatedLocation =
+      selectedLocationType === 'campus'
+        ? CAMPUS_FIXED_PICKUP_LOCATION
+        : (currentProgress.customerLocation ?? '').trim()
     const validatedInstructions = (currentProgress.specialInstructions ?? '').trim()
     if (
       !currentProgress.orderId &&
@@ -697,18 +759,19 @@ export function CartPage() {
     menuQuery.isPending ||
     menuQuery.isError ||
     hasUnavailableItems ||
+    isVendorClosed ||
     items.length === 0 ||
     (!checkout.orderId && (!hasValidLocation || profileQuery.isPending || profileQuery.isError || profileNeedsCompletion))
 
   return (
     <AppShell>
-      <Container className="max-w-3xl py-12 sm:py-16">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div>
+      <Container className="max-w-3xl py-8 sm:py-12">
+        <div className="flex flex-wrap items-end justify-between gap-3 sm:gap-4">
+          <div className="min-w-0">
             <p className="text-xs font-semibold tracking-[0.18em] text-chili uppercase">
               Customer cart
             </p>
-            <h1 className="mt-3 font-display text-4xl font-semibold tracking-tight">
+            <h1 className="mt-2 font-display text-3xl font-semibold tracking-tight sm:mt-3 sm:text-4xl">
               Your cart
             </h1>
           </div>
@@ -786,13 +849,25 @@ export function CartPage() {
                   continuing.
                 </p>
               ) : null}
+              {isVendorClosed && vendorAvailability ? (
+                <p className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700" role="alert">
+                  This vendor is currently closed{vendorAvailability.detailText ? ` (${vendorAvailability.detailText})` : ''}. Checkout is paused until the vendor reopens.
+                </p>
+              ) : null}
 
               <div className="mb-4 flex flex-wrap items-center justify-between gap-2 text-sm text-ink-muted">
-                <span>
-                  Kitchen: <strong className="text-ink">{menuQuery.data?.restaurant.name ?? restaurantSlug}</strong> (one restaurant per checkout)
-                </span>
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <span className="break-words">
+                    Kitchen: <strong className="text-ink">{menuQuery.data?.restaurant.name ?? restaurantSlug}</strong> (one restaurant per checkout)
+                  </span>
+                  {menuQuery.data?.restaurant.vendor_type ? (
+                    <span className="inline-block rounded-full border border-line bg-card px-2.5 py-0.5 text-[11px] font-semibold text-ink">
+                      {getVendorTypeLabel(menuQuery.data.restaurant.vendor_type)}
+                    </span>
+                  ) : null}
+                </div>
                 {restaurantSlug ? (
-                  <Link className="font-semibold underline" to={`/r/${encodeURIComponent(restaurantSlug)}`}>
+                  <Link className="shrink-0 font-semibold underline" to={`/r/${encodeURIComponent(restaurantSlug)}`}>
                     Add more items
                   </Link>
                 ) : null}
@@ -800,7 +875,7 @@ export function CartPage() {
               <ul className="divide-y divide-line rounded-2xl border border-line bg-card">
                 {cartItems.map((cartItem) => (
                   <li
-                    className="flex flex-wrap items-center justify-between gap-4 p-5"
+                    className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between sm:gap-4 sm:p-5"
                     key={cartItem.menuItemId}
                   >
                     <div className="flex min-w-0 flex-1 items-start gap-3">
@@ -810,7 +885,7 @@ export function CartPage() {
                         sizeClass="h-14 w-14"
                       />
                       <div className="min-w-0 flex-1">
-                        <h3 className="font-semibold">
+                        <h3 className="break-words font-semibold">
                           {cartItem.menuItem
                             ? cartItem.menuItem.name
                             : menuQuery.isSuccess
@@ -829,64 +904,66 @@ export function CartPage() {
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      <Button
-                        aria-label={`Decrease quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
-                        variant="ghost"
-                        className="h-11 w-11 px-0 py-0"
-                        disabled={cartItem.quantity <= 1}
-                        onClick={() => {
-                          setQuantity(
-                            cartItem.menuItemId,
-                            cartItem.quantity - 1,
-                          )
-                        }}
-                      >
-                        −
-                      </Button>
-                      <span className="min-w-6 text-center" aria-live="polite">
-                        {cartItem.quantity}
-                      </span>
-                      <Button
-                        aria-label={`Increase quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
-                        variant="ghost"
-                        className="h-11 w-11 px-0 py-0"
-                        disabled={cartItem.quantity >= MAX_ITEM_QUANTITY}
-                        onClick={() => {
-                          setQuantity(
-                            cartItem.menuItemId,
-                            cartItem.quantity + 1,
-                          )
-                        }}
-                      >
-                        +
-                      </Button>
-                    </div>
-
-                    <div className="flex min-w-24 items-center justify-end gap-3">
-                      <span className="font-semibold">
-                        {cartItem.menuItem
-                          ? formatPaise(
-                              amountToPaise(cartItem.menuItem.price) *
-                                BigInt(cartItem.quantity),
+                    <div className="flex flex-wrap items-center justify-between gap-2 sm:justify-end sm:gap-4">
+                      <div className="flex items-center gap-1.5 sm:gap-2">
+                        <Button
+                          aria-label={`Decrease quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
+                          variant="ghost"
+                          className="h-10 w-10 px-0 py-0 sm:h-11 sm:w-11"
+                          disabled={cartItem.quantity <= 1}
+                          onClick={() => {
+                            setQuantity(
+                              cartItem.menuItemId,
+                              cartItem.quantity - 1,
                             )
-                          : '—'}
-                      </span>
-                      <Button
-                        variant="ghost"
-                        className="px-3 py-2"
-                        onClick={() => {
-                          removeItem(cartItem.menuItemId)
-                        }}
-                      >
-                        Remove
-                      </Button>
+                          }}
+                        >
+                          −
+                        </Button>
+                        <span className="min-w-6 text-center tabular-nums" aria-live="polite">
+                          {cartItem.quantity}
+                        </span>
+                        <Button
+                          aria-label={`Increase quantity of ${cartItem.menuItem?.name ?? 'unavailable item'}`}
+                          variant="ghost"
+                          className="h-10 w-10 px-0 py-0 sm:h-11 sm:w-11"
+                          disabled={cartItem.quantity >= MAX_ITEM_QUANTITY}
+                          onClick={() => {
+                            setQuantity(
+                              cartItem.menuItemId,
+                              cartItem.quantity + 1,
+                            )
+                          }}
+                        >
+                          +
+                        </Button>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2 sm:min-w-24 sm:gap-3">
+                        <span className="font-semibold tabular-nums">
+                          {cartItem.menuItem
+                            ? formatPaise(
+                                amountToPaise(cartItem.menuItem.price) *
+                                  BigInt(cartItem.quantity),
+                              )
+                            : '—'}
+                        </span>
+                        <Button
+                          variant="ghost"
+                          className="min-h-10 px-3 py-1.5 text-xs sm:min-h-11 sm:py-2 sm:text-sm"
+                          onClick={() => {
+                            removeItem(cartItem.menuItemId)
+                          }}
+                        >
+                          Remove
+                        </Button>
+                      </div>
                     </div>
                   </li>
                 ))}
               </ul>
 
-              <div className="mt-6 space-y-2 rounded-2xl border border-line bg-card p-6">
+              <div className="mt-6 space-y-2 rounded-2xl border border-line bg-card p-4 sm:p-6">
                 <div className="flex justify-between gap-4 text-sm text-ink-muted">
                   <span>Food subtotal</span>
                   <span>
@@ -911,7 +988,7 @@ export function CartPage() {
             </section>
 
             <section
-              className="mt-6 rounded-2xl border border-line bg-paper p-6"
+              className="mt-6 min-w-0 rounded-2xl border border-line bg-paper p-4 sm:p-6"
               aria-labelledby="checkout-heading"
             >
               <h2 id="checkout-heading" className="font-display text-xl font-semibold">
@@ -993,7 +1070,7 @@ export function CartPage() {
                           Campus
                         </span>
                         <span className="mt-1 text-xs text-ink-muted">
-                          Inside campus hostel, block, or building
+                          Fixed pickup point: Main Gate
                         </span>
                       </button>
 
@@ -1021,47 +1098,19 @@ export function CartPage() {
 
                     {effectiveLocationType === 'campus' ? (
                       <div
-                        className="space-y-3 rounded-2xl border border-sage/40 bg-sage/10 p-5"
+                        className="space-y-1.5 rounded-2xl border border-sage/40 bg-sage/10 p-4 sm:p-5"
                         data-testid="campus-location-panel"
                       >
-                        <span className="inline-block rounded-full bg-sage px-3 py-1 text-xs font-semibold text-paper">
-                          Campus pickup point
-                        </span>
-                        <label
-                          className="block text-sm font-medium text-ink"
-                          htmlFor="campus-location"
-                        >
-                          Where inside campus should the restaurant meet you?
-                        </label>
-                        <input
-                          id="campus-location"
-                          className="w-full rounded-xl border border-line bg-paper px-4 py-3 text-sm"
-                          type="text"
-                          maxLength={MAX_CUSTOMER_LOCATION_LENGTH}
-                          required
-                          placeholder="e.g. Hostel 4 gate, Academic Block B entrance"
-                          value={effectiveCustomerLocation}
-                          onChange={(event) => updateCustomerLocation(event.target.value)}
-                        />
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs text-ink-muted">
-                            Common campus spots:
-                          </span>
-                          {CAMPUS_PICKUP_SUGGESTIONS.map((spot) => (
-                            <button
-                              key={spot}
-                              type="button"
-                              className="rounded-full border border-sage/40 bg-paper px-3 py-1 text-xs font-medium text-ink hover:bg-card"
-                              onClick={() => updateCustomerLocation(spot)}
-                            >
-                              {spot}
-                            </button>
-                          ))}
-                        </div>
+                        <p className="text-sm font-semibold text-ink">
+                          Campus pickup point: Main Gate
+                        </p>
+                        <p className="text-xs leading-relaxed text-ink-muted">
+                          All campus pickup orders are handed over at Main Gate.
+                        </p>
                       </div>
                     ) : effectiveLocationType === 'outside' ? (
                       <div
-                        className="space-y-3 rounded-2xl border border-chili/40 bg-card p-5"
+                        className="space-y-3 rounded-2xl border border-chili/40 bg-card p-4 sm:p-5"
                         data-testid="outside-location-panel"
                       >
                         <span className="inline-block rounded-full bg-chili px-3 py-1 text-xs font-semibold text-white">
@@ -1133,7 +1182,7 @@ export function CartPage() {
                   ) : null}
 
                   <p className="mt-5 text-sm leading-relaxed text-ink-muted">
-                    Secure payment is handled by Razorpay Checkout. BiteLane verifies every payment on the server; a paid order still awaits the restaurant&apos;s response.
+                    Secure payment is handled by Razorpay Checkout (UPI QR on desktop, UPI app intent on mobile, cards, and netbanking). BiteLane verifies every payment on the server; a paid order still awaits the restaurant&apos;s response.
                   </p>
                   {savedAttempt ? (
                     <p className="mt-3 text-sm text-ink-muted" role="status">
@@ -1165,7 +1214,7 @@ export function CartPage() {
                     </p>
                   ) : null}
                   <Button
-                    className="mt-4"
+                    className="mt-4 w-full sm:w-auto"
                     disabled={checkoutDisabled}
                     onClick={() => void handleCheckout()}
                   >

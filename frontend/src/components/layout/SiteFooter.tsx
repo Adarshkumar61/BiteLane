@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { UtensilsCrossed } from 'lucide-react'
+import { Link } from 'react-router-dom'
 import { Container } from '@/components/ui/Container'
 import { fetchHealth } from '@/lib/api'
 import { env } from '@/lib/env'
@@ -35,7 +36,15 @@ export function SiteFooter() {
             one application. Privileged operations run on the BiteLane API.
           </p>
         </div>
-        <p className="text-xs tracking-wide text-paper/55 uppercase">{apiLabel}</p>
+        <div className="flex flex-col items-start gap-2 sm:items-end">
+          <Link
+            to="/partner/apply"
+            className="text-sm font-semibold text-paper underline underline-offset-4 hover:text-paper/80"
+          >
+            Register your Shop / Restaurant
+          </Link>
+          <p className="text-xs tracking-wide text-paper/55 uppercase">{apiLabel}</p>
+        </div>
       </Container>
     </footer>
   )

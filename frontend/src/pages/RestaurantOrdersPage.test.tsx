@@ -8,8 +8,10 @@ import { AuthContext, type AuthContextValue } from '@/auth/AuthContext'
 import { RestaurantOrdersPage } from '@/pages/RestaurantOrdersPage'
 import {
   acceptRestaurantOrder,
+  completeRestaurantOrderPickup,
   completeRestaurantOrderWithoutOtp,
   fetchMyRestaurants,
+  fetchMyRestaurantSummaries,
   fetchPushStatus,
   fetchRestaurant,
   fetchRestaurantOrders,
@@ -30,8 +32,10 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     acceptRestaurantOrder: vi.fn(),
+    completeRestaurantOrderPickup: vi.fn(),
     completeRestaurantOrderWithoutOtp: vi.fn(),
     fetchMyRestaurants: vi.fn(),
+    fetchMyRestaurantSummaries: vi.fn(),
     fetchPushStatus: vi.fn(),
     fetchRestaurant: vi.fn(),
     fetchRestaurantOrders: vi.fn(),
@@ -191,7 +195,7 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
 
       expect(await screen.findByText('Opposite East Gate')).toBeInTheDocument()
       expect(screen.getAllByText('OUTSIDE').length).toBeGreaterThanOrEqual(1)
-      expect(screen.getByText(/2 × Paneer Wrap/)).toBeInTheDocument()
+      expect(screen.getAllByText(/2 × Paneer Wrap/).length).toBeGreaterThanOrEqual(1)
       expect(container.querySelector('a[href^="tel:"]')).toBeNull()
       expect(screen.queryByRole('button', { name: /force complete/i })).toBeNull()
       expect(
@@ -230,11 +234,6 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
     renderRestaurantOrdersPage()
 
     await user.click(await screen.findByRole('button', { name: 'Accept order' }))
-    expect(
-      await screen.findByRole('button', { name: 'Mark preparing' }),
-    ).toBeInTheDocument()
-
-    await user.click(screen.getByRole('button', { name: 'Mark preparing' }))
     await user.click(
       await screen.findByRole('button', { name: 'Mark ready for pickup' }),
     )
@@ -466,9 +465,10 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
     expect(window.localStorage.getItem('bitelane:restaurant-alert-muted')).toBe('true')
   })
 
-  it('supports Complete Without OTP dialog with mandatory non-blank reason across owner, manager, and staff roles', async () => {
-    const user = userEvent.setup()
-    for (const role of ['owner', 'manager', 'staff'] as const) {
+  it.each(['owner', 'manager', 'staff'] as const)(
+    'supports Complete Without OTP dialog with mandatory non-blank reason for %s role',
+    async (role) => {
+      const user = userEvent.setup()
       vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership(role)])
       vi.mocked(fetchRestaurantOrders).mockResolvedValue([
         makeRestaurantOrder({
@@ -518,10 +518,8 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
       expect(
         screen.getByText(/completed without OTP \(audit recorded\)/i),
       ).toBeInTheDocument()
-
-      cleanup()
-    }
-  })
+    },
+  )
 
   it('displays error and preserves dialog when Complete Without OTP backend request fails', async () => {
     const user = userEvent.setup()
@@ -546,5 +544,160 @@ describe('RestaurantOrdersPage dashboard and pickup verification', () => {
 
     await user.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['₹0', '0.00'],
+    ['₹49', '49.00'],
+  ])(
+    'shows direct Complete pickup without OTP or bypass controls for %s orders',
+    async (_label, amount) => {
+      const user = userEvent.setup()
+      vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('staff')])
+      vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+        makeRestaurantOrder({
+          total_amount: amount,
+          pickup_otp_required: false,
+          order_status: 'ready_for_pickup',
+          pickup_expires_at: null,
+        }),
+      ])
+      vi.mocked(completeRestaurantOrderPickup).mockResolvedValueOnce(
+        makeRestaurantOrder({
+          total_amount: amount,
+          pickup_otp_required: false,
+          order_status: 'completed',
+          pickup_redeemed_at: null,
+          pickup_bypassed_at: null,
+        }),
+      )
+
+      renderRestaurantOrdersPage()
+
+      const completeBtn = await screen.findByRole('button', { name: 'Complete pickup' })
+      expect(completeBtn).toBeInTheDocument()
+      expect(
+        screen.getByText(/Orders of ₹49 or below do not require a pickup OTP\./),
+      ).toBeInTheDocument()
+      expect(screen.queryByText('Verify Pickup OTP')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Complete Without OTP' })).not.toBeInTheDocument()
+
+      await user.click(completeBtn)
+
+      await waitFor(() => {
+        expect(completeRestaurantOrderPickup).toHaveBeenCalledWith('rest-1', 'order-1')
+      })
+      expect(await screen.findByText('Completed')).toBeInTheDocument()
+      expect(
+        screen.getByText(/completed without OTP \(₹49 or below\)/i),
+      ).toBeInTheDocument()
+    },
+  )
+
+  it('requires OTP or audited bypass for ₹50 orders', async () => {
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('staff')])
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+      makeRestaurantOrder({
+        total_amount: '50.00',
+        pickup_otp_required: true,
+        order_status: 'ready_for_pickup',
+        pickup_expires_at: '2099-12-06T10:00:00.000Z',
+      }),
+    ])
+
+    renderRestaurantOrdersPage()
+
+    expect(await screen.findByText('Verify Pickup OTP')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Complete Without OTP' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Complete pickup' })).not.toBeInTheDocument()
+  })
+
+  it('clears wrong OTP, renders error inline inside Verify Pickup OTP, and avoids full refetch flicker', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('owner')])
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+      makeRestaurantOrder({
+        total_amount: '120.00',
+        pickup_otp_required: true,
+        order_status: 'ready_for_pickup',
+        pickup_expires_at: '2099-12-06T10:00:00.000Z',
+      }),
+    ])
+    vi.mocked(verifyRestaurantOrderPickup).mockRejectedValueOnce(
+      new Error('Invalid pickup code.'),
+    )
+
+    renderRestaurantOrdersPage()
+
+    const otpInput = await screen.findByLabelText('Four-digit pickup code')
+    await user.type(otpInput, '9999')
+    await user.click(screen.getByRole('button', { name: 'Verify & complete pickup' }))
+
+    expect(await screen.findByText('Invalid pickup code.')).toBeInTheDocument()
+    expect(otpInput).toHaveValue('')
+    expect(fetchRestaurantOrders).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows inline error inside Complete pickup card when low-value completion fails', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('staff')])
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+      makeRestaurantOrder({
+        total_amount: '38.00',
+        pickup_otp_required: false,
+        order_status: 'ready_for_pickup',
+        pickup_expires_at: null,
+      }),
+    ])
+    vi.mocked(completeRestaurantOrderPickup).mockRejectedValueOnce(
+      new Error('Pickup completion temporarily unavailable.'),
+    )
+
+    renderRestaurantOrdersPage()
+
+    await user.click(await screen.findByRole('button', { name: 'Complete pickup' }))
+    expect(
+      await screen.findByText('Pickup completion temporarily unavailable.'),
+    ).toBeInTheDocument()
+    expect(fetchRestaurantOrders).toHaveBeenCalledTimes(1)
+  })
+
+  it('hides store net income, platform fee, and net payout label for staff when financial fields are null', async () => {
+    vi.mocked(fetchMyRestaurants).mockResolvedValue([makeMembership('staff')])
+    vi.mocked(fetchMyRestaurantSummaries).mockResolvedValue([
+      {
+        id: 'rest-1',
+        name: 'Campus Kitchen',
+        slug: 'campus-kitchen',
+        status: 'approved',
+        role: 'staff',
+        pending_acceptance_count: 1,
+        accepted_count: 0,
+        preparing_count: 0,
+        ready_for_pickup_count: 0,
+        completed_count: 0,
+        total_menu_items: 10,
+        available_menu_items: 8,
+        today_net_income: null,
+        lifetime_net_income: null,
+      },
+    ])
+    vi.mocked(fetchRestaurantOrders).mockResolvedValue([
+      makeRestaurantOrder({
+        total_amount: '120.00',
+        subtotal: null,
+        commission_amount: null,
+        restaurant_amount: null,
+      }),
+    ])
+
+    renderRestaurantOrdersPage()
+
+    expect(await screen.findByRole('heading', { name: 'BL-501' })).toBeInTheDocument()
+    expect(screen.queryByText(/Today's net income/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Lifetime net income/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/BiteLane platform fee/i)).not.toBeInTheDocument()
+    expect(screen.queryByText('Your net payout')).not.toBeInTheDocument()
+    expect(screen.getByText('Order total')).toBeInTheDocument()
   })
 })

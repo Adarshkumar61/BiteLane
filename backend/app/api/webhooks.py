@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -27,7 +27,13 @@ from app.models import (
     RazorpayWebhookEvent,
     RazorpayWebhookOutcome,
 )
-from app.services.notifications import enqueue_order_paid_event
+from app.services.notifications import (
+    RealtimeDispatchEnvelope,
+    capture_realtime_envelope,
+    enqueue_order_paid_event,
+    schedule_order_outbox_realtime_best_effort,
+    session_factory_for_session,
+)
 from app.services.refunds import amount_to_paise, finalize_processed_refund
 
 
@@ -45,7 +51,9 @@ _SUPPORTED_EVENTS = {
     "payment.authorized",
     "payment.captured",
     "payment.failed",
+    "order.paid",
 }
+_CAPTURE_PAYMENT_EVENTS = {"payment.captured", "order.paid"}
 _SUPPORTED_REFUND_EVENTS = {
     "refund.created",
     "refund.processed",
@@ -282,6 +290,7 @@ def _process_payment_event(
     event: RazorpayWebhookEvent,
     details: Optional[PaymentEventDetails],
     now: datetime,
+    realtime_envelopes: Optional[list[RealtimeDispatchEnvelope]] = None,
 ) -> tuple[RazorpayWebhookOutcome, Optional[str]]:
     if event.event_type not in _SUPPORTED_EVENTS:
         return RazorpayWebhookOutcome.IGNORED, None
@@ -294,6 +303,7 @@ def _process_payment_event(
     expected_status = {
         "payment.authorized": "authorized",
         "payment.captured": "captured",
+        "order.paid": "captured",
         "payment.failed": "failed",
     }[event.event_type]
     if details.payment_status != expected_status:
@@ -379,7 +389,7 @@ def _process_payment_event(
                 RazorpayWebhookOutcome.RECONCILIATION_REQUIRED,
                 "provider_currency_mismatch",
             )
-        if event.event_type == "payment.captured":
+        if event.event_type in _CAPTURE_PAYMENT_EVENTS:
             return RazorpayWebhookOutcome.PROCESSED, None
         return RazorpayWebhookOutcome.IGNORED, "payment_attempt_already_successful"
 
@@ -403,7 +413,7 @@ def _process_payment_event(
         and details.amount_paise == expected_amount
     )
     if not amount_matches:
-        if event.event_type == "payment.captured":
+        if event.event_type in _CAPTURE_PAYMENT_EVENTS:
             expired = _expire_order_for_capture(db, order, attempts, now)
             _mark_late_capture(order, payment, details)
             if expired:
@@ -417,7 +427,7 @@ def _process_payment_event(
             "provider_amount_mismatch",
         )
 
-    if event.event_type == "payment.captured" and details.currency != "INR":
+    if event.event_type in _CAPTURE_PAYMENT_EVENTS and details.currency != "INR":
         expired = _expire_order_for_capture(db, order, attempts, now)
         _mark_late_capture(order, payment, details)
         if expired:
@@ -431,7 +441,7 @@ def _process_payment_event(
         payment.provider_payment_id is not None
         and payment.provider_payment_id != details.payment_id
     ):
-        if event.event_type == "payment.captured":
+        if event.event_type in _CAPTURE_PAYMENT_EVENTS:
             order.payment_status = (
                 order.payment_status
                 if order.payment_status == PaymentStatus.SUCCESS.value
@@ -526,7 +536,10 @@ def _process_payment_event(
             description="Fixed 5% commission after verified captured payment",
         )
     )
-    enqueue_order_paid_event(db, order, now=order.paid_at)
+    paid_outbox = enqueue_order_paid_event(db, order, now=order.paid_at)
+    envelope = capture_realtime_envelope(paid_outbox)
+    if realtime_envelopes is not None and envelope is not None:
+        realtime_envelopes.append(envelope)
     return RazorpayWebhookOutcome.PROCESSED, None
 
 
@@ -726,6 +739,7 @@ def _service_unavailable(db: Session) -> None:
 @router.post("/webhooks/razorpay")
 async def receive_razorpay_webhook(
     request: Request,
+    background_tasks: BackgroundTasks,
     x_razorpay_signature: Optional[str] = Header(
         default=None,
         alias="X-Razorpay-Signature",
@@ -854,6 +868,7 @@ async def receive_razorpay_webhook(
     except SQLAlchemyError:
         _service_unavailable(db)
 
+    realtime_envelopes: list[RealtimeDispatchEnvelope] = []
     try:
         now = _utc_now()
         if event_type in _SUPPORTED_EVENTS:
@@ -862,6 +877,7 @@ async def receive_razorpay_webhook(
                 event,
                 payment_details,
                 now,
+                realtime_envelopes=realtime_envelopes,
             )
         elif event_type in _SUPPORTED_REFUND_EVENTS:
             outcome, reason = _process_refund_event(
@@ -876,5 +892,14 @@ async def receive_razorpay_webhook(
         db.commit()
     except SQLAlchemyError:
         _service_unavailable(db)
+
+    sf = session_factory_for_session(db)
+    for envelope in realtime_envelopes:
+        schedule_order_outbox_realtime_best_effort(
+            background_tasks,
+            settings,
+            envelope,
+            session_factory=sf,
+        )
 
     return {"status": "accepted"}
