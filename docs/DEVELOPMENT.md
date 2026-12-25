@@ -471,7 +471,7 @@ cd backend
 
 ### Hosted Deployment Config (`render.yaml` & `frontend/vercel.json`)
 
-- **Render (`render.yaml`)**: Deploys `bitelane-api` (`uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*"`, health check `/health`, readiness `/ready`) and `bitelane-worker` (`python -m app.worker` as a separate persistent worker service). Keep all secret env vars (`sync: false`) configured per environment.
+- **Render (`render.yaml`)**: Deploys `bitelane-api` (`uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips="*"`, health check `/ready` (database readiness)) and `bitelane-worker` (`python -m app.worker` as a separate persistent worker service). Keep all secret env vars (`sync: false`) configured per environment.
 - **Vercel (`frontend/vercel.json`)**: Configures SPA `/index.html` fallback rewrites for React Router deep links and OAuth `/auth/callback` while excluding static assets (`/assets/*`, `/catalog/*`, `/images/*`, `/sw.js`, `/manifest.webmanifest`) and keeping `/sw.js` uncached (`no-cache, no-store, must-revalidate`).
 
 No live migration was executed, no live Supabase Realtime settings were altered, and no live push/Razorpay request was sent during local Phase G implementation. Validate webhook delivery over HTTPS and configure Supabase Realtime / VAPID keys only after migrations have been reviewed and applied.
