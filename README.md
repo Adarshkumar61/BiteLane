@@ -2,9 +2,9 @@
 
 Campus food marketplace. One web app, three roles — customer, restaurant, and admin — with FastAPI as the business-logic authority and PostgreSQL as the source of truth.
 
-Implemented through Phase J: Google OAuth customer authentication, vendor-type onboarding (`shop`, `restaurant`, `street_food`) with idempotent catalog auto-seeding, admin moderation, public discovery, one-kitchen cart and checkout, Razorpay payment verification and webhooks, four-digit pickup verification, automatic 5-minute timeout cancellation/refunds, private Realtime + Web Push updates, Phase H performance/caching hardening, and role-aware customer, restaurant, and admin workspaces.
+Implemented through Phase M: Google OAuth customer authentication, vendor onboarding and catalog seeding, public discovery, one-restaurant pickup checkout, verified Razorpay payments and webhooks, pickup verification and timeout/refund workflows, private Realtime + Web Push, role-aware customer/restaurant/admin workspaces, RLS and vendor lifecycle hardening, and vendor earnings with immutable manual payout batches.
 
-> **Staging / external setup note:** Live Razorpay Route settlements/payouts are not yet configured (recorded commission/reversal ledgers only). Pending Supabase/PostgreSQL Alembic migrations through `0014_vendor_types` plus staging Razorpay Test Mode checkout, push, and webhook verification must be completed before production traffic.
+> **Deployment status (2026-12-25):** Repository migrations run through `0024_prevent_paid_batch_item_reassignment`; production Supabase migrations `0017`–`0024` were reported applied and verified. Render API/worker and Vercel hosting deployment, hosted environment configuration, and live acceptance checks remain pending. Vendor payouts are manual UPI/bank transfers recorded with UTR/RRN; Razorpay Route/automatic transfers are not part of the current policy.
 
 ## Quick start
 
@@ -52,4 +52,4 @@ Frontend: React, TypeScript, Vite, Tailwind CSS, React Router, TanStack Query, R
 
 Backend: Python 3.10, FastAPI, SQLAlchemy 2, Pydantic, Alembic, PostgreSQL, Pytest.
 
-Infrastructure targets: Supabase (Auth, PostgreSQL, Storage, Realtime), Vercel (frontend), managed Python hosting (backend), Razorpay / Razorpay Route (payments, later phase).
+Infrastructure: Supabase (Auth, PostgreSQL, Storage, Realtime), Vercel (frontend), managed Python hosting (backend), and Razorpay (customer payments). Vendor payouts are handled manually outside Razorpay Route.
