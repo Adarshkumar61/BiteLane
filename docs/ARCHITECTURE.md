@@ -17,7 +17,7 @@ The current implementation spans Phases 1 through M: Google OAuth customer authe
         +--> Supabase Auth (identity)
         +--> Supabase Storage
         +--> Supabase Realtime
-        +--> Razorpay / Razorpay Route (payments & settlements)
+        +--> Razorpay (customer payments; vendor payouts are manual)
 ```
 
 - **One frontend** with three role-based interfaces (customer, restaurant, admin).
@@ -48,7 +48,7 @@ Hosted on managed Python infrastructure.
 - Supabase Realtime
 - Vercel (frontend)
 - Managed Python hosting (backend)
-- Razorpay, with Razorpay Route for the approved marketplace settlement model (subject to provider eligibility and approval)
+- Razorpay for customer payments; vendor payouts are manual UPI/bank transfers recorded by an admin with a UTR/RRN reference. Razorpay Route and automatic vendor transfers are not part of the approved model.
 
 ## Backend layout
 
@@ -94,7 +94,7 @@ All secrets live in environment variables.
 | Pickup code secret (`PICKUP_CODE_SECRET`) | **never** | backend only |
 | CORS | n/a | `CORS_ORIGINS` |
 
-Phase 1 starts without production credentials. The landing page and `GET /health` do not require a live database.
+The API exposes `GET /health` as a liveness check and `GET /ready` as a database-readiness check. Render uses `/ready` so an API instance is not considered healthy until its database connection is ready.
 
 ## Data and identity
 
@@ -141,7 +141,7 @@ Confirm exactly one row was updated. Stop and investigate if no row or more than
 
 ## Payments
 
-Razorpay is the payment provider. Razorpay Route is the approved marketplace settlement approach, pending provider eligibility and account approval.
+Razorpay is the customer payment provider. Vendor earnings are tracked in the append-only ledger and paid manually by an admin through UPI or bank transfer; the admin records the UTR/RRN reference. Razorpay Route and automatic vendor transfers are explicitly out of scope.
 
 Phase 3D-1 creates orders with `payment_status=pending` and `order_status=pending_acceptance`; neither means payment succeeded or a restaurant accepted the order. Phase 3D-2B creates Razorpay orders from FastAPI and opens Razorpay Checkout in the browser using only the public key ID. The backend secret is never returned to the frontend. The backend verifies the Checkout signature and independently fetches the payment from Razorpay before updating payment state.
 
