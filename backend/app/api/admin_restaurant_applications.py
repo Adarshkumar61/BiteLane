@@ -1,6 +1,8 @@
+from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -9,11 +11,17 @@ from app.api.headers import set_no_store_headers
 from app.api.restaurant_applications import RestaurantApplicationResponse
 from app.auth.dependencies import get_admin_profile
 from app.db.session import get_db
-from app.models import Profile, Restaurant, RestaurantStatus
+from app.models import Profile, Restaurant, RestaurantStatus, VendorType
 from app.services.admin_audit import record_admin_audit_event
 from app.services.vendor_catalog import seed_vendor_catalog
 
 router = APIRouter(prefix="/admin/restaurant-applications", tags=["admin"])
+
+
+class ApproveApplicationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    verified_vendor_type: VendorType
 
 
 @router.get("", response_model=list[RestaurantApplicationResponse])
@@ -47,15 +55,27 @@ def _decide_pending_application(
     new_status: RestaurantStatus,
     actor_id: UUID,
     db: Session,
+    *,
+    verified_vendor_type: Optional[VendorType] = None,
 ) -> RestaurantApplicationResponse:
     try:
+        update_values: dict[str, object] = {
+            "status": new_status.value,
+            "updated_at": func.now(),
+        }
+        if new_status == RestaurantStatus.APPROVED:
+            update_values["vendor_type_verified_at"] = func.now()
+            update_values["vendor_type_verified_by"] = actor_id
+            if verified_vendor_type is not None:
+                update_values["vendor_type"] = verified_vendor_type.value
+
         result = db.execute(
             update(Restaurant)
             .where(
                 Restaurant.id == restaurant_id,
                 Restaurant.status == RestaurantStatus.PENDING.value,
             )
-            .values(status=new_status.value, updated_at=func.now())
+            .values(**update_values)
             .execution_options(synchronize_session=False)
         )
         if result.rowcount != 1:
@@ -95,6 +115,7 @@ def _decide_pending_application(
             "vendor_type": restaurant.vendor_type,
         }
         if new_status == RestaurantStatus.APPROVED:
+            audit_details["vendor_type_verified"] = True
             audit_details["seeded_categories"] = seeded_categories
             audit_details["seeded_items"] = seeded_items
         record_admin_audit_event(
@@ -122,6 +143,7 @@ def _decide_pending_application(
 )
 def approve_restaurant_application(
     restaurant_id: UUID,
+    payload: ApproveApplicationRequest,
     response: Response,
     admin: Profile = Depends(get_admin_profile),
     db: Session = Depends(get_db),
@@ -132,6 +154,7 @@ def approve_restaurant_application(
         RestaurantStatus.APPROVED,
         admin.id,
         db,
+        verified_vendor_type=payload.verified_vendor_type,
     )
 
 

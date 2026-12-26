@@ -264,6 +264,11 @@ class Restaurant(TimestampMixin, Base):
     fssai_number: Mapped[Optional[str]] = mapped_column(String(32))
     pan_number: Mapped[Optional[str]] = mapped_column(String(20))
     gst_number: Mapped[Optional[str]] = mapped_column(String(32))
+    vendor_type_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    vendor_type_verified_by: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="SET NULL"),
+    )
 
     memberships: Mapped[list[RestaurantMember]] = relationship(
         back_populates="restaurant",
@@ -506,6 +511,17 @@ class Order(TimestampMixin, Base):
             "OR (order_location_type IS NOT NULL AND customer_location IS NOT NULL)",
             name="ck_orders_location_fields_paired",
         ),
+        CheckConstraint(
+            "commission_bps > 0 AND commission_bps <= 10000",
+            name="ck_orders_commission_bps_range",
+        ),
+        CheckConstraint("subtotal_paise >= 0", name="ck_orders_subtotal_paise_nonnegative"),
+        CheckConstraint("commission_paise >= 0", name="ck_orders_commission_paise_nonnegative"),
+        CheckConstraint(
+            "restaurant_amount_paise >= 0",
+            name="ck_orders_restaurant_amount_paise_nonnegative",
+        ),
+        CheckConstraint("total_paise >= 0", name="ck_orders_total_paise_nonnegative"),
         Index("ix_orders_customer_created_at", "customer_id", "created_at"),
         Index(
             "ix_orders_restaurant_status_created_at",
@@ -550,9 +566,39 @@ class Order(TimestampMixin, Base):
     idempotency_payload_hash: Mapped[Optional[str]] = mapped_column(String(64))
     order_number: Mapped[str] = mapped_column(String(64), nullable=False)
     subtotal: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    commission_bps: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=500,
+        server_default="500",
+    )
     commission_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     restaurant_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
     total_amount: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
+    subtotal_paise: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    commission_paise: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    restaurant_amount_paise: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    total_paise: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
     order_status: Mapped[str] = mapped_column(
         String(32),
         nullable=False,

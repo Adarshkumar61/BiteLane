@@ -139,7 +139,7 @@ export function RestaurantDashboardPage() {
                       <dl className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <div className="rounded-2xl border border-sage/35 bg-sage/10 p-4">
                           <dt className="text-xs font-medium text-ink-muted">
-                            Today&apos;s net income (after 5% fee)
+                            Today&apos;s net income (after platform fee)
                           </dt>
                           <dd className="mt-1 font-display text-2xl font-semibold text-ink">
                             {formatRupees(restaurant.today_net_income)}
@@ -147,7 +147,7 @@ export function RestaurantDashboardPage() {
                         </div>
                         <div className="rounded-2xl border border-line bg-paper p-4">
                           <dt className="text-xs font-medium text-ink-muted">
-                            Lifetime net income (after 5% fee)
+                            Lifetime net income (after platform fee)
                           </dt>
                           <dd className="mt-1 font-display text-2xl font-semibold text-ink">
                             {formatRupees(restaurant.lifetime_net_income)}

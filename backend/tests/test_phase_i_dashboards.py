@@ -819,7 +819,13 @@ def test_admin_refund_eligibility_retry_invariants_headers_and_persistent_audit(
 
     # Non-admin customer is blocked from applications approve/reject and refund endpoints.
     state["user_id"] = customer_id
-    assert client.post(f"/admin/restaurant-applications/{pending_app_approve_id}/approve").status_code == 403
+    assert (
+        client.post(
+            f"/admin/restaurant-applications/{pending_app_approve_id}/approve",
+            json={"verified_vendor_type": "restaurant"},
+        ).status_code
+        == 403
+    )
     assert client.post(f"/admin/restaurant-applications/{pending_app_reject_id}/reject").status_code == 403
     assert (
         client.post(
@@ -907,14 +913,23 @@ def test_admin_refund_eligibility_retry_invariants_headers_and_persistent_audit(
     assert manual_res.json()["status"] == "processed"
 
     # Approve and reject applications set no-store and log persistent audit rows.
-    app_approve = client.post(f"/admin/restaurant-applications/{pending_app_approve_id}/approve")
+    app_approve = client.post(
+        f"/admin/restaurant-applications/{pending_app_approve_id}/approve",
+        json={"verified_vendor_type": "restaurant"},
+    )
     assert app_approve.status_code == 200
     assert app_approve.headers["cache-control"] == "no-store, private"
     app_reject = client.post(f"/admin/restaurant-applications/{pending_app_reject_id}/reject")
     assert app_reject.status_code == 200
     assert app_reject.headers["cache-control"] == "no-store, private"
     # Repeated decision fails with 409 and writes no duplicate audit row.
-    assert client.post(f"/admin/restaurant-applications/{pending_app_approve_id}/approve").status_code == 409
+    assert (
+        client.post(
+            f"/admin/restaurant-applications/{pending_app_approve_id}/approve",
+            json={"verified_vendor_type": "restaurant"},
+        ).status_code
+        == 409
+    )
 
     # Suspend & reactivate also persist audit rows.
     assert client.post(f"/admin/restaurants/{rest_id}/suspend").status_code == 200

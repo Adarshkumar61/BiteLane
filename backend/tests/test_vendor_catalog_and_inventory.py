@@ -142,7 +142,10 @@ def test_shop_approval_seeds_expected_categories_items_and_is_idempotent(vendor_
     shop_id = UUID(app_data["id"])
 
     state["user_id"] = admin_id
-    approve_res = client.post(f"/admin/restaurant-applications/{shop_id}/approve")
+    approve_res = client.post(
+        f"/admin/restaurant-applications/{shop_id}/approve",
+        json={"verified_vendor_type": "shop"},
+    )
     assert approve_res.status_code == 200
     assert approve_res.json()["status"] == RestaurantStatus.APPROVED.value
 
@@ -265,8 +268,20 @@ def test_restaurant_and_street_food_approval_seed_exact_catalogs(vendor_env) -> 
     street_id = UUID(street_app["id"])
 
     state["user_id"] = admin_id
-    assert client.post(f"/admin/restaurant-applications/{rest_id}/approve").status_code == 200
-    assert client.post(f"/admin/restaurant-applications/{street_id}/approve").status_code == 200
+    assert (
+        client.post(
+            f"/admin/restaurant-applications/{rest_id}/approve",
+            json={"verified_vendor_type": "restaurant"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/admin/restaurant-applications/{street_id}/approve",
+            json={"verified_vendor_type": "street_food"},
+        ).status_code
+        == 200
+    )
 
     with session_factory() as session:
         rest_cats = list(

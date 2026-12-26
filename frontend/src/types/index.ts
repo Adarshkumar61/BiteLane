@@ -38,6 +38,7 @@ export type RestaurantApplication = {
   fssai_number?: string | null
   pan_number?: string | null
   gst_number?: string | null
+  vendor_type_verified_at?: string | null
   status: RestaurantStatus
   created_at: string
   updated_at: string
@@ -86,6 +87,7 @@ export type RestaurantProfile = {
   name: string
   slug: string
   vendor_type?: VendorType
+  vendor_type_verified_at?: string | null
   description: string | null
   address: string | null
   phone: string | null
@@ -160,6 +162,7 @@ export type PublicRestaurant = {
   name: string
   slug: string
   vendor_type?: VendorType
+  vendor_type_verified_at?: string | null
   description: string | null
   address: string | null
   logo_url: string | null
@@ -347,6 +350,7 @@ export type RestaurantOrder = {
   order_number: string
   restaurant_id: string
   subtotal?: string | null
+  commission_bps?: number | null
   commission_amount?: string | null
   restaurant_amount?: string | null
   total_amount: string
@@ -447,6 +451,7 @@ export type AdminRestaurantSummary = {
   name: string
   slug: string
   vendor_type?: VendorType
+  vendor_type_verified_at?: string | null
   description: string | null
   address: string | null
   phone: string | null

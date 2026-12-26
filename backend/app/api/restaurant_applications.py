@@ -88,6 +88,7 @@ class RestaurantApplicationResponse(BaseModel):
     fssai_number: Optional[str] = None
     pan_number: Optional[str] = None
     gst_number: Optional[str] = None
+    vendor_type_verified_at: Optional[datetime] = None
     status: str
     created_at: datetime
     updated_at: datetime

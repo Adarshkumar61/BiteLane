@@ -880,7 +880,7 @@ def verify_payment_attempt(
             payment_id=payment.id,
             entry_type="commission",
             amount=order.commission_amount,
-            description="Fixed 5% commission after verified captured payment",
+            description=f"Platform commission ({order.commission_bps} bps) after verified captured payment",
         )
     )
     try:

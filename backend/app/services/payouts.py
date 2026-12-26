@@ -12,7 +12,13 @@ from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.config import PLATFORM_COMMISSION_RATE
+from app.services.commission import (
+    LEGACY_COMMISSION_BPS,
+    calculate_order_commission_paise,
+    decimal_to_paise,
+    paise_to_decimal,
+    round_half_up_bps,
+)
 from app.models import (
     Order,
     OrderStatus,
@@ -78,12 +84,21 @@ def _quantize(value: Decimal) -> Decimal:
     return value.quantize(_MONEY_QUANTUM, rounding=ROUND_HALF_UP)
 
 
-def calculate_order_earning_amounts(subtotal: Decimal) -> tuple[Decimal, Decimal, Decimal]:
-    """Return (gross_amount, commission_amount, net_amount) using BiteLane's 5% policy."""
-    gross = _quantize(subtotal)
-    commission = _quantize(gross * PLATFORM_COMMISSION_RATE)
-    net = _quantize(gross - commission)
-    return gross, commission, net
+def calculate_order_earning_amounts(
+    subtotal: Decimal,
+    commission_bps: int = LEGACY_COMMISSION_BPS,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Return (gross_amount, commission_amount, net_amount) for the given basis-point rate."""
+    gross_paise = decimal_to_paise(subtotal)
+    commission_paise, net_paise = calculate_order_commission_paise(
+        gross_paise,
+        commission_bps,
+    )
+    return (
+        paise_to_decimal(gross_paise),
+        paise_to_decimal(commission_paise),
+        paise_to_decimal(net_paise),
+    )
 
 
 def calculate_refund_adjustment_amounts(
@@ -97,9 +112,11 @@ def calculate_refund_adjustment_amounts(
         net_rev = _quantize(gross_rev - comm_rev)
         return gross_rev, comm_rev, net_rev
 
+    commission_bps = order.commission_bps or LEGACY_COMMISSION_BPS
     ratio = refund.amount / order.total_amount
     gross_abs = _quantize(order.subtotal * ratio)
-    comm_abs = _quantize(gross_abs * PLATFORM_COMMISSION_RATE)
+    gross_abs_paise = decimal_to_paise(gross_abs)
+    comm_abs = paise_to_decimal(round_half_up_bps(gross_abs_paise, commission_bps))
     gross_rev = -gross_abs
     comm_rev = -comm_abs
     net_rev = _quantize(gross_rev - comm_rev)
@@ -201,7 +218,10 @@ def record_order_earning_if_eligible(
     if existing is not None:
         return existing
 
-    gross, commission, net = calculate_order_earning_amounts(order.subtotal)
+    gross, commission, net = calculate_order_earning_amounts(
+        order.subtotal,
+        commission_bps=order.commission_bps or LEGACY_COMMISSION_BPS,
+    )
     entry = VendorLedgerEntry(
         restaurant_id=order.restaurant_id,
         order_id=order.id,
@@ -285,8 +305,9 @@ def record_refund_adjustment_if_eligible(
         return None
     if abs(net_rev) > remaining_reversible:
         net_rev = -_quantize(remaining_reversible)
+        order_rate = Decimal(order.commission_bps or LEGACY_COMMISSION_BPS) / Decimal("10000")
         gross_rev = -_quantize(
-            min(original_earning.gross_amount, abs(net_rev) / (Decimal("1.00") - PLATFORM_COMMISSION_RATE))
+            min(original_earning.gross_amount, abs(net_rev) / (Decimal("1.00") - order_rate))
         )
         comm_rev = _quantize(gross_rev - net_rev)
 

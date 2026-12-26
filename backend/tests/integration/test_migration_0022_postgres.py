@@ -64,7 +64,7 @@ def test_migration_0022_upgrade_rls_downgrade_and_reupgrade_postgres(
         pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
 
     cfg, script = _alembic_config_and_script()
-    assert script.get_heads() == ["0024_prevent_paid_batch_item_reassignment"]
+    assert script.get_heads() == ["0025_vendor_type_commission_bps"]
     ordered = [rev.revision for rev in reversed(list(script.walk_revisions("base", "heads")))]
     assert ordered == [
         *_EXPECTED_MIGRATION_CHAIN,
@@ -80,6 +80,7 @@ def test_migration_0022_upgrade_rls_downgrade_and_reupgrade_postgres(
         "0022_vendor_earnings_and_payouts",
         "0023_payout_immutability_triggers",
         "0024_prevent_paid_batch_item_reassignment",
+        "0025_vendor_type_commission_bps",
     ]
 
     with _isolated_supabase_schemas(raw_url) as (scoped_engine, _admin, pub_schema, _auth_schema, _rt_schema):
@@ -158,7 +159,7 @@ def test_concurrent_earnings_and_admin_batch_creation_postgres() -> None:
                 cfg,
                 script,
                 pub_schema=pub_schema,
-                target_rev="0022_vendor_earnings_and_payouts",
+                target_rev="0025_vendor_type_commission_bps",
             )
 
         db_url = _validated_database_url(raw_url)

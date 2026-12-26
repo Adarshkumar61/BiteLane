@@ -364,10 +364,18 @@ export function fetchAdminRestaurantApplications(options?: {
 export function decideRestaurantApplication(
   restaurantId: string,
   decision: 'approve' | 'reject',
+  options?: { verifiedVendorType?: 'shop' | 'restaurant' | 'street_food' },
 ): Promise<RestaurantApplication> {
+  const hasVerifiedVendorType =
+    decision === 'approve' && options?.verifiedVendorType !== undefined
   return authenticatedRequest<RestaurantApplication>(
     `/admin/restaurant-applications/${encodeURIComponent(restaurantId)}/${decision}`,
-    { method: 'POST' },
+    hasVerifiedVendorType
+      ? {
+          method: 'POST',
+          body: JSON.stringify({ verified_vendor_type: options.verifiedVendorType }),
+        }
+      : { method: 'POST' },
   )
 }
 
@@ -437,6 +445,19 @@ export function reactivateAdminRestaurant(
   return authenticatedRequest<AdminRestaurantSummary>(
     `/admin/restaurants/${encodeURIComponent(restaurantId)}/reactivate`,
     { method: 'POST' },
+  )
+}
+
+export function verifyAdminRestaurantVendorType(
+  restaurantId: string,
+  verifiedVendorType: 'shop' | 'restaurant' | 'street_food',
+): Promise<AdminRestaurantSummary> {
+  return authenticatedRequest<AdminRestaurantSummary>(
+    `/admin/restaurants/${encodeURIComponent(restaurantId)}/verify-vendor-type`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ verified_vendor_type: verifiedVendorType }),
+    },
   )
 }
 
