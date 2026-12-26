@@ -674,6 +674,7 @@ def test_customer_cannot_list_or_decide_admin_applications(
     approve_response = client.post(
         f"/admin/restaurant-applications/{restaurant_id}/approve",
         headers=headers,
+        json={"verified_vendor_type": "restaurant"},
     )
     reject_response = client.post(
         f"/admin/restaurant-applications/{restaurant_id}/reject",
@@ -743,6 +744,7 @@ def test_admin_can_approve_pending_application(
     response = client.post(
         f"/admin/restaurant-applications/{application['id']}/approve",
         headers=bearer(token_factory(admin_id)),
+        json={"verified_vendor_type": "restaurant"},
     )
 
     assert response.status_code == 200
@@ -798,8 +800,16 @@ def test_repeated_or_stale_admin_decision_returns_conflict(
     )
     headers = bearer(token_factory(admin_id))
 
-    first_response = client.post(decision_url, headers=headers)
-    repeated_response = client.post(decision_url, headers=headers)
+    first_response = client.post(
+        decision_url,
+        headers=headers,
+        json={"verified_vendor_type": "restaurant"},
+    )
+    repeated_response = client.post(
+        decision_url,
+        headers=headers,
+        json={"verified_vendor_type": "restaurant"},
+    )
     conflicting_response = client.post(
         f"/admin/restaurant-applications/{application['id']}/reject",
         headers=headers,
@@ -821,6 +831,7 @@ def test_admin_decision_for_missing_application_returns_not_found(
     response = client.post(
         f"/admin/restaurant-applications/{uuid4()}/approve",
         headers=bearer(token_factory(admin_id)),
+        json={"verified_vendor_type": "restaurant"},
     )
 
     assert response.status_code == 404
@@ -2086,6 +2097,7 @@ def test_order_rounds_fixed_five_percent_commission_half_up_and_preserves_snapsh
     assert response.status_code == 201
     order_data = response.json()
     assert order_data["subtotal"] == "0.50"
+    assert order_data["commission_bps"] == 500
     assert order_data["commission_amount"] == "0.03"
     assert order_data["restaurant_amount"] == "0.47"
     assert order_data["total_amount"] == "0.50"
@@ -2188,6 +2200,7 @@ def test_order_uses_fixed_five_percent_commission_without_environment_override(
     )
 
     assert response.status_code == 201
+    assert response.json()["commission_bps"] == 500
     assert response.json()["commission_amount"] == "0.50"
     assert response.json()["restaurant_amount"] == "9.50"
     assert response.json()["total_amount"] == "10.00"
@@ -5868,6 +5881,7 @@ def test_restaurant_members_can_view_paid_order_safely(
         "order_number",
         "restaurant_id",
         "subtotal",
+        "commission_bps",
         "commission_amount",
         "restaurant_amount",
         "total_amount",
@@ -6150,6 +6164,7 @@ def test_restaurant_members_can_mark_eligible_orders_ready(
         "order_number",
         "restaurant_id",
         "subtotal",
+        "commission_bps",
         "commission_amount",
         "restaurant_amount",
         "total_amount",

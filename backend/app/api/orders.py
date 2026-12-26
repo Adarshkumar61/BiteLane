@@ -21,8 +21,14 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.auth.dependencies import get_customer_profile
-from app.core.config import PLATFORM_COMMISSION_RATE, Settings, get_settings
+from app.core.config import Settings, get_settings
 from app.db.session import get_db
+from app.services.commission import (
+    calculate_order_commission_paise,
+    decimal_to_paise,
+    get_commission_bps_for_restaurant,
+    paise_to_decimal,
+)
 from app.models import (
     MenuCategory,
     MenuItem,
@@ -131,6 +137,7 @@ class OrderResponse(BaseModel):
     order_number: str
     restaurant: OrderRestaurantResponse
     subtotal: Decimal
+    commission_bps: int = 500
     commission_amount: Decimal
     restaurant_amount: Decimal
     total_amount: Decimal
@@ -314,6 +321,7 @@ def _order_response(order: Order, settings: Settings) -> OrderResponse:
             logo_url=order.restaurant.logo_url,
         ),
         subtotal=order.subtotal,
+        commission_bps=order.commission_bps,
         commission_amount=order.commission_amount,
         restaurant_amount=order.restaurant_amount,
         total_amount=order.total_amount,
@@ -498,14 +506,17 @@ def create_order(
         _MONEY_QUANTUM,
         rounding=ROUND_HALF_UP,
     )
-    commission_amount = (subtotal * PLATFORM_COMMISSION_RATE).quantize(
-        _MONEY_QUANTUM,
-        rounding=ROUND_HALF_UP,
+    subtotal_paise = decimal_to_paise(subtotal)
+    commission_bps = get_commission_bps_for_restaurant(
+        restaurant.vendor_type,
+        restaurant.vendor_type_verified_at,
     )
-    restaurant_amount = (subtotal - commission_amount).quantize(
-        _MONEY_QUANTUM,
-        rounding=ROUND_HALF_UP,
+    commission_paise, restaurant_amount_paise = calculate_order_commission_paise(
+        subtotal_paise,
+        commission_bps,
     )
+    commission_amount = paise_to_decimal(commission_paise)
+    restaurant_amount = paise_to_decimal(restaurant_amount_paise)
     order = Order(
         customer_id=customer_id,
         restaurant_id=restaurant.id,
@@ -513,9 +524,14 @@ def create_order(
         idempotency_payload_hash=request_hash,
         order_number=f"BL-{uuid4().hex.upper()}",
         subtotal=subtotal,
+        commission_bps=commission_bps,
         commission_amount=commission_amount,
         restaurant_amount=restaurant_amount,
         total_amount=subtotal,
+        subtotal_paise=subtotal_paise,
+        commission_paise=commission_paise,
+        restaurant_amount_paise=restaurant_amount_paise,
+        total_paise=subtotal_paise,
         order_status=OrderStatus.PENDING_ACCEPTANCE.value,
         payment_status=PaymentStatus.PENDING.value,
         order_location_type=order_request.order_location_type.value,

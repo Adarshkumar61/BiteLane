@@ -10,8 +10,9 @@ import {
   fetchAdminRestaurants,
   reactivateAdminRestaurant,
   suspendAdminRestaurant,
+  verifyAdminRestaurantVendorType,
 } from '@/lib/api'
-import type { AdminRestaurantSummary, RestaurantStatus } from '@/types'
+import type { AdminRestaurantSummary, RestaurantStatus, VendorType } from '@/types'
 
 const PAGE_SIZE = 50
 const STATUS_OPTIONS: Array<{ value: 'all' | RestaurantStatus; label: string }> = [
@@ -30,6 +31,7 @@ export function AdminRestaurantsPage() {
   const [search, setSearch] = useState('')
   const [pageOffset, setPageOffset] = useState(0)
   const [message, setMessage] = useState<string | null>(null)
+  const [selectedVendorTypes, setSelectedVendorTypes] = useState<Record<string, VendorType>>({})
 
   const restaurantsQuery = useQuery({
     queryKey: ['admin', userId, 'restaurants', statusFilter, search, pageOffset],
@@ -60,6 +62,26 @@ export function AdminRestaurantsPage() {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['admin', userId, 'restaurants'] }),
         queryClient.invalidateQueries({ queryKey: ['admin', userId, 'overview'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'audit'] }),
+        queryClient.invalidateQueries({ queryKey: ['public-restaurants'] }),
+      ])
+    },
+  })
+
+  const verifyVendorTypeMutation = useMutation({
+    mutationFn: ({
+      restaurantId,
+      verifiedVendorType,
+    }: {
+      restaurantId: string
+      verifiedVendorType: VendorType
+    }) => verifyAdminRestaurantVendorType(restaurantId, verifiedVendorType),
+    onSuccess: async (updated) => {
+      setMessage(
+        `${updated.name} verified as ${updated.vendor_type ?? 'restaurant'}.`,
+      )
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['admin', userId, 'restaurants'] }),
         queryClient.invalidateQueries({ queryKey: ['admin', userId, 'audit'] }),
         queryClient.invalidateQueries({ queryKey: ['public-restaurants'] }),
       ])
@@ -178,6 +200,11 @@ export function AdminRestaurantsPage() {
                         <span className="rounded-full border border-line bg-paper px-3 py-0.5 text-xs font-semibold capitalize text-ink">
                           {restaurant.status}
                         </span>
+                        <span className="rounded-full border border-line bg-paper px-3 py-0.5 text-xs font-medium text-ink-muted">
+                          {restaurant.vendor_type_verified_at
+                            ? `Verified: ${restaurant.vendor_type ?? 'restaurant'}`
+                            : 'Unverified (5% legacy rate)'}
+                        </span>
                       </div>
                       <p className="mt-1 text-xs text-ink-muted">
                         Slug: {restaurant.slug} · Members: {restaurant.member_count} · Orders:{' '}
@@ -191,7 +218,46 @@ export function AdminRestaurantsPage() {
                       ) : null}
                     </div>
 
-                    <div className="flex flex-wrap gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {restaurant.status === 'approved' || restaurant.status === 'suspended' ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <select
+                            aria-label={`Vendor type for ${restaurant.name}`}
+                            className="rounded-xl border border-line bg-paper px-2.5 py-1.5 text-xs text-ink"
+                            value={
+                              selectedVendorTypes[restaurant.id] ??
+                              restaurant.vendor_type ??
+                              'restaurant'
+                            }
+                            onChange={(event) => {
+                              const nextType = event.target.value as VendorType
+                              setSelectedVendorTypes((current) => ({
+                                ...current,
+                                [restaurant.id]: nextType,
+                              }))
+                            }}
+                          >
+                            <option value="shop">Shop (5%)</option>
+                            <option value="restaurant">Restaurant (8%)</option>
+                            <option value="street_food">Street Food (8%)</option>
+                          </select>
+                          <Button
+                            variant="ghost"
+                            disabled={verifyVendorTypeMutation.isPending}
+                            onClick={() =>
+                              verifyVendorTypeMutation.mutate({
+                                restaurantId: restaurant.id,
+                                verifiedVendorType:
+                                  selectedVendorTypes[restaurant.id] ??
+                                  restaurant.vendor_type ??
+                                  'restaurant',
+                              })
+                            }
+                          >
+                            {restaurant.vendor_type_verified_at ? 'Update type' : 'Verify type'}
+                          </Button>
+                        </div>
+                      ) : null}
                       {restaurant.status === 'approved' ? (
                         <Button
                           variant="ghost"

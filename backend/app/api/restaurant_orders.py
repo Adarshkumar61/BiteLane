@@ -87,6 +87,7 @@ class RestaurantOrderResponse(BaseModel):
     order_number: str
     restaurant_id: UUID
     subtotal: Optional[Decimal] = None
+    commission_bps: Optional[int] = None
     commission_amount: Optional[Decimal] = None
     restaurant_amount: Optional[Decimal] = None
     total_amount: Decimal
@@ -189,6 +190,7 @@ def _order_response(
         order_number=order.order_number,
         restaurant_id=order.restaurant_id,
         subtotal=order.subtotal if include_financials else None,
+        commission_bps=order.commission_bps if include_financials else None,
         commission_amount=order.commission_amount if include_financials else None,
         restaurant_amount=order.restaurant_amount if include_financials else None,
         total_amount=order.total_amount,

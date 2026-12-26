@@ -28,6 +28,9 @@ export function AdminRestaurantApplicationsPage() {
   const [pageOffset, setPageOffset] = useState(0)
   const [message, setMessage] = useState<string | null>(null)
   const [activeDecisionId, setActiveDecisionId] = useState<string | null>(null)
+  const [verifiedVendorTypes, setVerifiedVendorTypes] = useState<
+    Record<string, 'shop' | 'restaurant' | 'street_food'>
+  >({})
 
   const applicationsQuery = useQuery({
     queryKey: [
@@ -50,10 +53,15 @@ export function AdminRestaurantApplicationsPage() {
     mutationFn: ({
       applicationId,
       decision,
+      verifiedVendorType,
     }: {
       applicationId: string
       decision: 'approve' | 'reject'
-    }) => decideRestaurantApplication(applicationId, decision),
+      verifiedVendorType?: 'shop' | 'restaurant' | 'street_food'
+    }) =>
+      decideRestaurantApplication(applicationId, decision, {
+        verifiedVendorType,
+      }),
     onSuccess: async (_updated, variables) => {
       setMessage(
         `${variables.applicationId ? 'Application' : 'Record'} ${
@@ -87,8 +95,12 @@ export function AdminRestaurantApplicationsPage() {
     }
     setMessage(null)
     setActiveDecisionId(application.id)
+    const verifiedVendorType =
+      decision === 'approve'
+        ? (verifiedVendorTypes[application.id] ?? application.vendor_type ?? 'restaurant')
+        : undefined
     decisionMutation.mutate(
-      { applicationId: application.id, decision },
+      { applicationId: application.id, decision, verifiedVendorType },
       {
         onSuccess: () => {
           setMessage(
@@ -199,20 +211,50 @@ export function AdminRestaurantApplicationsPage() {
                     ) : null}
                   </div>
                   {application.status === 'pending' ? (
-                    <div className="flex flex-wrap gap-3">
-                      <Button
-                        disabled={decisionMutation.isPending}
-                        onClick={() => decide(application, 'approve')}
-                      >
-                        {activeDecisionId === application.id ? 'Saving…' : 'Approve'}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        disabled={decisionMutation.isPending}
-                        onClick={() => decide(application, 'reject')}
-                      >
-                        Reject
-                      </Button>
+                    <div className="space-y-3">
+                      <label className="block text-sm">
+                        <span className="font-medium text-ink">
+                          Verify vendor type before approval
+                        </span>
+                        <select
+                          aria-label={`Verify vendor type for ${application.name}`}
+                          className="mt-1 block w-full max-w-xs rounded-xl border border-line bg-paper px-3 py-2 text-sm text-ink"
+                          value={
+                            verifiedVendorTypes[application.id] ??
+                            application.vendor_type ??
+                            'restaurant'
+                          }
+                          onChange={(event) => {
+                            const nextType = event.target.value as
+                              | 'shop'
+                              | 'restaurant'
+                              | 'street_food'
+                            setVerifiedVendorTypes((current) => ({
+                              ...current,
+                              [application.id]: nextType,
+                            }))
+                          }}
+                        >
+                          <option value="shop">Campus Shop (5% commission)</option>
+                          <option value="restaurant">Restaurant / Cafe (8% commission)</option>
+                          <option value="street_food">Street Food Stall (8% commission)</option>
+                        </select>
+                      </label>
+                      <div className="flex flex-wrap gap-3">
+                        <Button
+                          disabled={decisionMutation.isPending}
+                          onClick={() => decide(application, 'approve')}
+                        >
+                          {activeDecisionId === application.id ? 'Saving…' : 'Approve'}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          disabled={decisionMutation.isPending}
+                          onClick={() => decide(application, 'reject')}
+                        >
+                          Reject
+                        </Button>
+                      </div>
                     </div>
                   ) : null}
                 </li>

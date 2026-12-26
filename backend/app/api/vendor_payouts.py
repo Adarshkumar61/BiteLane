@@ -136,7 +136,7 @@ def _derive_entry_status_and_explanation(
             "On hold pending refund or payment reconciliation",
         )
     if entry.entry_type == VendorLedgerEntryType.ORDER_EARNING.value:
-        return ("available", "Completed order earning (after 5% platform fee)")
+        return ("available", "Completed order earning (after platform fee)")
     if entry.entry_type == VendorLedgerEntryType.REFUND_ADJUSTMENT.value:
         return ("refund_adjustment", "Refund deduction applied to payable balance")
     return ("manual_adjustment", "Admin ledger adjustment")

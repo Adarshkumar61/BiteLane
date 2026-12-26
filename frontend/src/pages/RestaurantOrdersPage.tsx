@@ -692,7 +692,11 @@ export function RestaurantOrdersPage() {
                         </div>
                         {activeOrder.commission_amount != null ? (
                           <div className="flex items-center justify-between text-xs text-ink-muted">
-                            <span>BiteLane platform fee (5%)</span>
+                            <span>
+                              {activeOrder.commission_bps != null
+                                ? `BiteLane platform fee (${Number((activeOrder.commission_bps / 100).toFixed(2))}%)`
+                                : 'BiteLane platform fee'}
+                            </span>
                             <span>−{formatRupees(activeOrder.commission_amount)}</span>
                           </div>
                         ) : null}

@@ -144,7 +144,7 @@ describe('Phase M Vendor Earnings & Admin Payouts', () => {
           commission_amount: '25.00',
           net_amount: '475.00',
           status: 'available',
-          explanation: 'Completed order earning (after 5% platform fee)',
+          explanation: 'Completed order earning (after platform fee)',
           reason: null,
           created_at: '2026-12-23T09:00:00Z',
         },

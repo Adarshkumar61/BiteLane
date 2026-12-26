@@ -4,7 +4,7 @@ from typing import Literal, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
@@ -30,6 +30,7 @@ from app.models import (
     Restaurant,
     RestaurantMember,
     RestaurantStatus,
+    VendorType,
 )
 from app.services.admin_audit import record_admin_audit_event
 from app.services.order_deadlines import as_utc
@@ -54,6 +55,7 @@ class AdminRestaurantSummary(BaseModel):
     name: str
     slug: str
     vendor_type: str = "restaurant"
+    vendor_type_verified_at: Optional[datetime] = None
     description: Optional[str]
     address: Optional[str]
     phone: Optional[str]
@@ -366,6 +368,7 @@ def list_admin_restaurants(
             name=restaurant.name,
             slug=restaurant.slug,
             vendor_type=restaurant.vendor_type,
+            vendor_type_verified_at=restaurant.vendor_type_verified_at,
             description=restaurant.description,
             address=restaurant.address,
             phone=restaurant.phone,
@@ -459,6 +462,8 @@ def _transition_restaurant_status(
         id=restaurant.id,
         name=restaurant.name,
         slug=restaurant.slug,
+        vendor_type=restaurant.vendor_type,
+        vendor_type_verified_at=restaurant.vendor_type_verified_at,
         description=restaurant.description,
         address=restaurant.address,
         phone=restaurant.phone,
@@ -503,6 +508,107 @@ def reactivate_restaurant(
         target_status=RestaurantStatus.APPROVED,
         actor_id=admin.id,
         db=db,
+    )
+
+
+class VerifyVendorTypeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    verified_vendor_type: VendorType
+
+
+@router.post(
+    "/restaurants/{restaurant_id}/verify-vendor-type",
+    response_model=AdminRestaurantSummary,
+)
+def verify_restaurant_vendor_type(
+    restaurant_id: UUID,
+    payload: VerifyVendorTypeRequest,
+    response: Response,
+    admin: Profile = Depends(get_admin_profile),
+    db: Session = Depends(get_db),
+) -> AdminRestaurantSummary:
+    set_no_store_headers(response)
+    try:
+        restaurant = db.scalar(
+            select(Restaurant)
+            .where(Restaurant.id == restaurant_id)
+            .with_for_update()
+        )
+        if restaurant is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Restaurant not found.",
+            )
+        if restaurant.status == RestaurantStatus.REJECTED.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Rejected restaurants cannot be verified.",
+            )
+
+        previous_vendor_type = restaurant.vendor_type
+        restaurant.vendor_type = payload.verified_vendor_type.value
+        restaurant.vendor_type_verified_at = func.now()
+        restaurant.vendor_type_verified_by = admin.id
+        restaurant.updated_at = func.now()
+        record_admin_audit_event(
+            db,
+            actor_id=admin.id,
+            action_type="restaurant.verify_vendor_type",
+            target_type="restaurant",
+            target_id=restaurant.id,
+            target_label=restaurant.name,
+            previous_state=previous_vendor_type,
+            new_state=payload.verified_vendor_type.value,
+            details={
+                "restaurant_slug": restaurant.slug,
+                "previous_vendor_type": previous_vendor_type,
+                "verified_vendor_type": payload.verified_vendor_type.value,
+                "vendor_type_verified": True,
+            },
+        )
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except SQLAlchemyError:
+        db.rollback()
+        raise
+
+    db.refresh(restaurant)
+    member_count = int(
+        db.scalar(
+            select(func.count(RestaurantMember.id)).where(
+                RestaurantMember.restaurant_id == restaurant_id
+            )
+        )
+        or 0
+    )
+    order_count = int(
+        db.scalar(select(func.count(Order.id)).where(Order.restaurant_id == restaurant_id)) or 0
+    )
+    menu_row = db.execute(
+        select(
+            func.count(MenuItem.id),
+            func.coalesce(func.sum(case((MenuItem.is_available.is_(True), 1), else_=0)), 0),
+        ).where(MenuItem.restaurant_id == restaurant_id)
+    ).one()
+    return AdminRestaurantSummary(
+        id=restaurant.id,
+        name=restaurant.name,
+        slug=restaurant.slug,
+        vendor_type=restaurant.vendor_type,
+        vendor_type_verified_at=restaurant.vendor_type_verified_at,
+        description=restaurant.description,
+        address=restaurant.address,
+        phone=restaurant.phone,
+        status=restaurant.status,
+        member_count=member_count,
+        order_count=order_count,
+        available_menu_items=int(menu_row[1] or 0),
+        total_menu_items=int(menu_row[0] or 0),
+        created_at=restaurant.created_at,
+        updated_at=restaurant.updated_at,
     )
 
 
