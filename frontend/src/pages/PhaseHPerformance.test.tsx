@@ -16,6 +16,7 @@ import { RestaurantOrdersPage } from '@/pages/RestaurantOrdersPage'
 import {
   acceptRestaurantOrder,
   fetchAdminRestaurantApplications,
+  fetchAdminVendorInvites,
   fetchCurrentProfile,
   fetchMyRestaurants,
   fetchPublicRestaurant,
@@ -74,6 +75,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     ...actual,
     acceptRestaurantOrder: vi.fn(),
     fetchAdminRestaurantApplications: vi.fn(),
+    fetchAdminVendorInvites: vi.fn(),
     fetchCurrentProfile: vi.fn(),
     fetchMyRestaurants: vi.fn(),
     fetchPublicRestaurant: vi.fn(),
@@ -539,5 +541,67 @@ describe('Phase H performance, caching, offline UX, and optimistic mutations', (
       )
     })
     expect(await screen.findByText('There are no approved applications.')).toBeInTheDocument()
+  })
+
+  it('shows FSSAI review actions for approved vendors and supports Awaiting FSSAI review filter', async () => {
+    const user = userEvent.setup()
+    vi.mocked(fetchAdminVendorInvites).mockResolvedValue([])
+    vi.mocked(fetchAdminRestaurantApplications)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          id: 'app-approved',
+          name: 'Approved Cafe',
+          slug: 'approved-cafe',
+          description: null,
+          address: 'Campus Hub',
+          phone: null,
+          status: 'approved',
+          fssai_status: 'pending_verification',
+          fssai_number: '12345678901234',
+          fssai_doc_path: 'fssai/app-approved/doc.pdf',
+          created_at: '2026-12-06T09:00:00.000Z',
+          updated_at: '2026-12-06T09:00:00.000Z',
+        },
+        {
+          id: 'app-help',
+          name: 'Help Stall',
+          slug: 'help-stall',
+          description: null,
+          address: 'Gate 2',
+          phone: null,
+          status: 'approved',
+          fssai_status: 'help_requested',
+          created_at: '2026-12-06T09:05:00.000Z',
+          updated_at: '2026-12-06T09:05:00.000Z',
+        },
+      ])
+
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <AuthContext.Provider value={makeAuthValue(makeSession('admin-1'))}>
+          <MemoryRouter>
+            <AdminRestaurantApplicationsPage />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Awaiting FSSAI review' }))
+    await waitFor(() => {
+      expect(fetchAdminRestaurantApplications).toHaveBeenCalledWith(
+        expect.objectContaining({ awaitingFssaiReview: true, limit: 50, offset: 0 }),
+      )
+    })
+
+    expect(await screen.findByText('Approved Cafe')).toBeInTheDocument()
+    expect(screen.getByText('Help Stall')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Verify FSSAI' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Reject FSSAI' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'View FSSAI document' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Mark FSSAI Help In Progress' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Verify vendor type before approval')).not.toBeInTheDocument()
   })
 })

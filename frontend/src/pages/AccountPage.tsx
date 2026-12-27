@@ -261,7 +261,7 @@ export function AccountPage() {
             <p className="text-xs text-ink-muted">
               Own a shop, restaurant, or street food stall?{' '}
               <Link className="font-medium text-ink underline hover:text-chili" to="/partner/apply">
-                Register your Shop / Restaurant (Partner with us →)
+                <h1>Register your Shop / Restaurant (Partner with us →)</h1>
               </Link>
             </p>
           </div>

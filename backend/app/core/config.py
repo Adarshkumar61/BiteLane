@@ -16,7 +16,6 @@ from py_vapid import Vapid02
 from sqlalchemy.engine.url import make_url
 
 
-PLATFORM_COMMISSION_RATE = Decimal("0.05")
 DEFAULT_PUSH_ALLOWED_HOST_PATTERNS = (
     "fcm.googleapis.com,"
     "android.googleapis.com,"
@@ -199,6 +198,12 @@ class Settings(BaseSettings):
     push_allowed_host_patterns: str = DEFAULT_PUSH_ALLOWED_HOST_PATTERNS
     notification_retention_days: int = Field(default=30, ge=1, le=365)
     push_revoked_retention_days: int = Field(default=90, ge=1, le=365)
+
+    pan_encryption_key: Optional[str] = None
+    pan_hmac_key: Optional[str] = None
+    require_fssai_verified_for_orders: bool = False
+    vendor_documents_bucket: str = "vendor-documents"
+    vendor_invite_default_ttl_hours: int = Field(default=72, ge=1, le=720)
 
     @property
     def cors_origin_list(self) -> List[str]:

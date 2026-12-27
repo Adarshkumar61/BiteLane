@@ -59,7 +59,7 @@ def test_migration_chain_fresh_0001_to_0020_orphan_trigger_and_downgrade(
         pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
 
     cfg, script = _alembic_config_and_script()
-    assert script.get_heads() == ["0025_vendor_type_commission_bps"]
+    assert script.get_heads() == ["0026_vendor_onboarding_fssai"]
     expected = [
         *_EXPECTED_MIGRATION_CHAIN,
         "0013_admin_audit_logs",
@@ -75,6 +75,7 @@ def test_migration_chain_fresh_0001_to_0020_orphan_trigger_and_downgrade(
         "0023_payout_immutability_triggers",
         "0024_prevent_paid_batch_item_reassignment",
         "0025_vendor_type_commission_bps",
+        "0026_vendor_onboarding_fssai",
     ]
     ordered = [
         rev.revision

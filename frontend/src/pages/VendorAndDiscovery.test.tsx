@@ -10,13 +10,15 @@ import { PublicRestaurantPage } from '@/pages/PublicRestaurantPage'
 import { RestaurantApplicationPage } from '@/pages/RestaurantApplicationPage'
 import { RestaurantManagementPage } from '@/pages/RestaurantManagementPage'
 import {
-  createRestaurantApplication,
+  fetchMyOnboardingApplications,
   fetchMyRestaurants,
   fetchPublicRestaurant,
   fetchPublicRestaurants,
   fetchRestaurant,
   fetchRestaurantCategories,
   fetchRestaurantMenuItems,
+  patchOnboardingApplication,
+  startOrResumeOnboarding,
   updateRestaurantMenuItemAvailability,
 } from '@/lib/api'
 import { useCartStore } from '@/stores/cart-store'
@@ -26,8 +28,10 @@ vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>()
   return {
     ...actual,
-    createRestaurantApplication: vi.fn(),
+    fetchMyOnboardingApplications: vi.fn(),
     fetchMyRestaurants: vi.fn(),
+    patchOnboardingApplication: vi.fn(),
+    startOrResumeOnboarding: vi.fn(),
     fetchPublicRestaurant: vi.fn(),
     fetchPublicRestaurants: vi.fn(),
     fetchRestaurant: vi.fn(),
@@ -77,21 +81,9 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
     useCartStore.getState().clearCart()
   })
 
-  it('lets partner select Shop, Restaurant, or Street Food before filling application form', async () => {
+  it('requires an admin invite link when no draft exists and supports bilingual EN/HI wizard resume', async () => {
     const user = userEvent.setup()
-    vi.mocked(fetchMyRestaurants).mockResolvedValue([])
-    vi.mocked(createRestaurantApplication).mockResolvedValueOnce({
-      id: 'app-shop-1',
-      name: 'Hostel 4 Tuck Shop',
-      slug: 'hostel-4-tuck-shop',
-      vendor_type: 'shop',
-      description: 'Night snacks and chai',
-      address: 'Hostel 4 Ground Floor',
-      phone: null,
-      status: 'pending',
-      created_at: '2026-12-12T07:00:00.000Z',
-      updated_at: '2026-12-12T07:00:00.000Z',
-    })
+    vi.mocked(fetchMyOnboardingApplications).mockResolvedValue([])
 
     render(
       <QueryClientProvider client={new QueryClient()}>
@@ -103,65 +95,84 @@ describe('Vendor onboarding, catalog discovery, fallback images, and stock contr
       </QueryClientProvider>,
     )
 
-    expect(screen.queryByRole('button', { name: 'Submit application' })).not.toBeInTheDocument()
-    expect(screen.queryByText(/Campus Shop/i)).not.toBeInTheDocument()
-    await user.click(screen.getByRole('radio', { name: /Shop.*Snacks, packaged items/i }))
-
-    const nameInput = await screen.findByLabelText(/Restaurant or shop name/i)
-    await user.type(nameInput, 'Hostel 4 Tuck Shop')
-    await user.click(screen.getByRole('button', { name: 'Submit application' }))
-
-    await waitFor(() => {
-      expect(createRestaurantApplication).toHaveBeenCalledWith({
-        name: 'Hostel 4 Tuck Shop',
-        vendor_type: 'shop',
-        description: null,
-        address: null,
-        phone: null,
-      })
-    })
     expect(
-      await screen.findByText('Application verification is in process.'),
+      await screen.findByText('An admin invite link is required to start vendor onboarding.'),
     ).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'हिं' }))
     expect(
-      screen.getByText('Your application was submitted and is pending review.'),
+      await screen.findByText('नया पंजीकरण शुरू करने के लिए एडमिन का आमंत्रण लिंक ज़रूरी है।'),
     ).toBeInTheDocument()
-    expect(
-      screen.queryByRole('button', { name: 'Submit application' }),
-    ).not.toBeInTheDocument()
-    expect(screen.queryByLabelText('Vendor type')).not.toBeInTheDocument()
   })
 
-  it('blocks registering a second shop when account already owns a pending or approved vendor', async () => {
-    vi.mocked(fetchMyRestaurants).mockResolvedValueOnce([
-      {
-        id: 'rest-1',
-        name: 'Existing Campus Shop',
-        vendor_type: 'shop',
-        status: 'approved',
-        role: 'owner',
-      },
-    ])
+  it('starts onboarding from URL fragment #invite= and autosaves person step', async () => {
+    const user = userEvent.setup()
+    window.location.hash = '#invite=test-invite-token-123'
+    vi.mocked(fetchMyOnboardingApplications).mockResolvedValue([])
+    vi.mocked(startOrResumeOnboarding).mockResolvedValueOnce({
+      id: 'app-shop-1',
+      name: 'Draft Vendor 1234',
+      slug: 'draft-vendor-1234',
+      vendor_type: 'shop',
+      description: null,
+      address: null,
+      phone: null,
+      owner_full_name: null,
+      onboarding_step: 'person',
+      preferred_language: 'en',
+      fssai_status: 'not_started',
+      status: 'pending',
+      created_at: '2026-12-12T07:00:00.000Z',
+      updated_at: '2026-12-12T07:00:00.000Z',
+    })
+    vi.mocked(patchOnboardingApplication).mockResolvedValueOnce({
+      id: 'app-shop-1',
+      name: 'Draft Vendor 1234',
+      slug: 'draft-vendor-1234',
+      vendor_type: 'shop',
+      description: null,
+      address: null,
+      phone: '9876543210',
+      owner_full_name: 'Ramesh Kumar',
+      onboarding_step: 'shop',
+      preferred_language: 'en',
+      fssai_status: 'not_started',
+      status: 'pending',
+      created_at: '2026-12-12T07:00:00.000Z',
+      updated_at: '2026-12-12T07:00:00.000Z',
+    })
 
-    render(
-      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-        <AuthContext.Provider value={makeAuthValue(makeSession('owner-1'))}>
-          <MemoryRouter initialEntries={['/partner/apply']}>
-            <RestaurantApplicationPage />
-          </MemoryRouter>
-        </AuthContext.Provider>
-      </QueryClientProvider>,
-    )
+    try {
+      render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <AuthContext.Provider value={makeAuthValue(makeSession('owner-1'))}>
+            <MemoryRouter initialEntries={['/partner/apply']}>
+              <RestaurantApplicationPage />
+            </MemoryRouter>
+          </AuthContext.Provider>
+        </QueryClientProvider>,
+      )
 
-    expect(
-      await screen.findByText(/Existing Campus Shop is already registered on this account/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText('Only one shop or restaurant registration is allowed per account.'),
-    ).toBeInTheDocument()
-    expect(
-      screen.queryByRole('button', { name: 'Submit application' }),
-    ).not.toBeInTheDocument()
+      const nameInput = await screen.findByLabelText('Owner full name')
+      await user.type(nameInput, 'Ramesh Kumar')
+      await user.click(screen.getByRole('button', { name: 'Save & Continue' }))
+
+      await waitFor(() => {
+        expect(startOrResumeOnboarding).toHaveBeenCalledWith({
+          invite_token: 'test-invite-token-123',
+          preferred_language: 'en',
+        })
+        expect(patchOnboardingApplication).toHaveBeenCalledWith('app-shop-1', {
+          preferred_language: 'en',
+          onboarding_step: 'shop',
+          owner_full_name: 'Ramesh Kumar',
+          phone: undefined,
+        })
+      })
+      expect(await screen.findByText('Shop or kitchen details')).toBeInTheDocument()
+    } finally {
+      window.location.hash = ''
+    }
   })
 
   it('filters customer discovery into Shops, Restaurants, and Street Food tabs without Campus Shop wording', async () => {

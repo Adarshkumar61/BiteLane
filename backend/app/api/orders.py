@@ -29,6 +29,7 @@ from app.services.commission import (
     get_commission_bps_for_restaurant,
     paise_to_decimal,
 )
+from app.services.fssai import FssaiStatus
 from app.models import (
     MenuCategory,
     MenuItem,
@@ -426,6 +427,15 @@ def create_order(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Restaurant not found or not accepting orders.",
+        )
+
+    if (
+        settings.require_fssai_verified_for_orders
+        and restaurant.fssai_status != FssaiStatus.VERIFIED.value
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This vendor is not yet FSSAI-verified to receive orders.",
         )
 
     schedule_status = evaluate_restaurant_schedule(

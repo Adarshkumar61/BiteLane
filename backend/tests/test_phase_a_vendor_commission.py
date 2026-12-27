@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
+from app.api.admin_vendor_invites import hash_invite_token
 from app.api.router import api_router
 from app.core.config import get_settings
 from app.db.session import get_db
@@ -32,6 +33,7 @@ from app.models import (
     RefundStatus,
     Restaurant,
     RestaurantStatus,
+    VendorInvite,
     VendorType,
 )
 from app.services.commission import (
@@ -460,12 +462,21 @@ def test_admin_verifies_vendor_type_before_approval(
     )
     owner = _create_customer(db_session)
     db_session.add(admin)
+    db_session.flush()
+    db_session.add(
+        VendorInvite(
+            token_hash=hash_invite_token("phase-a-approve-tok"),
+            created_by=admin.id,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        )
+    )
     db_session.commit()
 
     apply_res = client.post(
         "/restaurant-applications",
         headers=bearer(token_factory(owner.id)),
         json={
+            "invite_token": "phase-a-approve-tok",
             "name": "Mislabeled Cafe",
             "vendor_type": "shop",
             "address": "Campus Lane 2",
@@ -473,6 +484,12 @@ def test_admin_verifies_vendor_type_before_approval(
     )
     assert apply_res.status_code == 201, apply_res.text
     app_id = apply_res.json()["id"]
+
+    # Mark FSSAI verified before approval
+    rest_obj = db_session.get(Restaurant, UUID(app_id))
+    assert rest_obj is not None
+    rest_obj.fssai_status = "verified"
+    db_session.commit()
 
     # Approval without verified_vendor_type must fail
     missing_res = client.post(

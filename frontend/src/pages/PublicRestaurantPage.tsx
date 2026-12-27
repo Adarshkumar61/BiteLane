@@ -331,6 +331,11 @@ export function PublicRestaurantPage() {
                     {restaurantQuery.data.restaurant.address}
                   </p>
                 ) : null}
+                {restaurantQuery.data.restaurant.fssai_public_label ? (
+                  <p className="mt-2 inline-flex items-center rounded-full border border-line bg-paper px-3 py-1 text-xs font-medium text-ink-muted">
+                    {restaurantQuery.data.restaurant.fssai_public_label}
+                  </p>
+                ) : null}
               </div>
             </header>
 

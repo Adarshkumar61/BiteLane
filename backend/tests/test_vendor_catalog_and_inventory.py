@@ -1,6 +1,6 @@
 """Tests for vendor types, idempotent catalog seeding, stock toggles, and access control."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.api import admin as admin_api
 from app.api import admin_restaurant_applications as admin_apps_api
+from app.api.admin_vendor_invites import hash_invite_token
 from app.api import orders as orders_api
 from app.api import public_restaurants as public_api
 from app.api import restaurant_applications as apps_api
@@ -31,6 +32,7 @@ from app.models import (
     RestaurantMember,
     RestaurantMemberRole,
     RestaurantStatus,
+    VendorInvite,
     VendorType,
 )
 from app.models.business import _supabase_auth_users
@@ -125,11 +127,21 @@ def test_shop_approval_seeds_expected_categories_items_and_is_idempotent(vendor_
     with session_factory() as session:
         owner_id = _create_profile(session)
         admin_id = _create_profile(session, role=ProfileRole.ADMIN.value)
+        inv_tok = f"vc-shop-{uuid4().hex}"
+        session.add(
+            VendorInvite(
+                token_hash=hash_invite_token(inv_tok),
+                created_by=admin_id,
+                expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+            )
+        )
+        session.commit()
 
     state["user_id"] = owner_id
     apply_res = client.post(
         "/restaurant-applications",
         json={
+            "invite_token": inv_tok,
             "name": "Hostel 4 Tuck Shop",
             "vendor_type": "shop",
             "description": "Night snacks and essentials",
@@ -140,6 +152,12 @@ def test_shop_approval_seeds_expected_categories_items_and_is_idempotent(vendor_
     app_data = apply_res.json()
     assert app_data["vendor_type"] == "shop"
     shop_id = UUID(app_data["id"])
+
+    with session_factory() as session:
+        r = session.get(Restaurant, shop_id)
+        assert r is not None
+        r.fssai_status = "verified"
+        session.commit()
 
     state["user_id"] = admin_id
     approve_res = client.post(
@@ -245,27 +263,48 @@ def test_restaurant_and_street_food_approval_seed_exact_catalogs(vendor_env) -> 
         rest_owner_id = _create_profile(session)
         street_owner_id = _create_profile(session)
         admin_id = _create_profile(session, role=ProfileRole.ADMIN.value)
+        inv_r1 = f"vc-r1-{uuid4().hex}"
+        inv_r2 = f"vc-r2-{uuid4().hex}"
+        inv_s1 = f"vc-s1-{uuid4().hex}"
+        session.add_all(
+            [
+                VendorInvite(
+                    token_hash=hash_invite_token(tok),
+                    created_by=admin_id,
+                    expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+                )
+                for tok in (inv_r1, inv_r2, inv_s1)
+            ]
+        )
+        session.commit()
 
     state["user_id"] = rest_owner_id
     rest_app = client.post(
         "/restaurant-applications",
-        json={"name": "Campus Dining Hall", "vendor_type": "restaurant"},
+        json={"invite_token": inv_r1, "name": "Campus Dining Hall", "vendor_type": "restaurant"},
     ).json()
     # One vendor registration per account is strictly enforced.
     duplicate_vendor = client.post(
         "/restaurant-applications",
-        json={"name": "Second Restaurant", "vendor_type": "restaurant"},
+        json={"invite_token": inv_r2, "name": "Second Restaurant", "vendor_type": "restaurant"},
     )
     assert duplicate_vendor.status_code == 409
 
     state["user_id"] = street_owner_id
     street_app = client.post(
         "/restaurant-applications",
-        json={"name": "Raju Chaat Tapri", "vendor_type": "street_food"},
+        json={"invite_token": inv_s1, "name": "Raju Chaat Tapri", "vendor_type": "street_food"},
     ).json()
 
     rest_id = UUID(rest_app["id"])
     street_id = UUID(street_app["id"])
+
+    with session_factory() as session:
+        for rid in (rest_id, street_id):
+            r = session.get(Restaurant, rid)
+            assert r is not None
+            r.fssai_status = "verified"
+        session.commit()
 
     state["user_id"] = admin_id
     assert (

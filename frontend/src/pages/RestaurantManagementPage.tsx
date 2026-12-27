@@ -20,10 +20,12 @@ import {
   fetchRestaurant,
   fetchRestaurantCategories,
   fetchRestaurantMenuItems,
+  submitApprovedVendorFssai,
   updateRestaurant,
   updateRestaurantCategory,
   updateRestaurantMenuItem,
   updateRestaurantMenuItemAvailability,
+  uploadApprovedVendorFssaiDocument,
   uploadRestaurantMenuImage,
 } from '@/lib/api'
 import {
@@ -32,6 +34,7 @@ import {
   isBundledDefaultMenuImage,
 } from '@/lib/default-menu-images'
 import type {
+  FssaiMode,
   MenuCategory,
   MenuCategoryCreate,
   MenuCategoryUpdate,
@@ -1116,6 +1119,12 @@ export function RestaurantManagementPage() {
   })
   const [success, setSuccess] = useState<string | null>(null)
   const [showProfileSection, setShowProfileSection] = useState(false)
+  const [fssaiMode, setFssaiMode] = useState<FssaiMode>('fssai_number')
+  const [fssaiNumber, setFssaiNumber] = useState('')
+  const [fssaiHolderName, setFssaiHolderName] = useState('')
+  const [fssaiSaving, setFssaiSaving] = useState(false)
+  const [fssaiMessage, setFssaiMessage] = useState<string | null>(null)
+  const [fssaiError, setFssaiError] = useState<string | null>(null)
   const mutation = useMutation({
     mutationFn: async (operation: Operation) => {
       switch (operation.kind) {
@@ -1463,6 +1472,119 @@ export function RestaurantManagementPage() {
                   }
                 />
               </>
+            ) : null}
+            {membership.role === 'owner' ? (
+              <section className="mt-8 rounded-2xl border border-line bg-card p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-xl font-semibold">FSSAI Verification</h2>
+                    <p className="text-xs text-ink-muted">
+                      Status: <span className="font-semibold text-ink">{restaurantQuery.data.fssai_status ?? 'not_started'}</span>
+                      {restaurantQuery.data.fssai_number ? ` · #${restaurantQuery.data.fssai_number}` : ''}
+                    </p>
+                  </div>
+                </div>
+                {fssaiMessage ? (
+                  <p className="text-sm text-sage" role="status">{fssaiMessage}</p>
+                ) : null}
+                {fssaiError ? (
+                  <p className="text-sm text-red-700" role="alert">{fssaiError}</p>
+                ) : null}
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="block text-sm">
+                    <span className="font-medium">FSSAI option</span>
+                    <select
+                      aria-label="Approved vendor FSSAI option"
+                      className="mt-1 w-full rounded-xl border border-line bg-paper px-3 py-2 text-sm"
+                      value={fssaiMode}
+                      onChange={(e) => setFssaiMode(e.target.value as FssaiMode)}
+                    >
+                      <option value="fssai_number">14-digit FSSAI number + certificate</option>
+                      <option value="street_vending_cert">Street vending certificate</option>
+                      <option value="help_apply">Help me apply for FSSAI</option>
+                    </select>
+                  </label>
+                  {fssaiMode === 'fssai_number' ? (
+                    <label className="block text-sm">
+                      <span className="font-medium">14-digit FSSAI number</span>
+                      <input
+                        className="mt-1 w-full rounded-xl border border-line bg-paper px-3 py-2 text-sm"
+                        value={fssaiNumber}
+                        onChange={(e) => setFssaiNumber(e.target.value)}
+                      />
+                    </label>
+                  ) : null}
+                  {fssaiMode !== 'help_apply' ? (
+                    <>
+                      <label className="block text-sm">
+                        <span className="font-medium">Certificate holder name</span>
+                        <input
+                          className="mt-1 w-full rounded-xl border border-line bg-paper px-3 py-2 text-sm"
+                          value={fssaiHolderName}
+                          onChange={(e) => setFssaiHolderName(e.target.value)}
+                        />
+                      </label>
+                      <label className="block text-sm">
+                        <span className="font-medium">Certificate (PDF, JPG, PNG, max 5 MB)</span>
+                        <input
+                          type="file"
+                          accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+                          className="mt-1 block w-full text-xs"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0]
+                            if (!file) return
+                            setFssaiError(null)
+                            setFssaiMessage(null)
+                            setFssaiSaving(true)
+                            void uploadApprovedVendorFssaiDocument(restaurantId, file)
+                              .then(async () => {
+                                setFssaiMessage('FSSAI document uploaded.')
+                                await queryClient.invalidateQueries({
+                                  queryKey: ['restaurant', userId, restaurantId],
+                                })
+                              })
+                              .catch((err) => {
+                                setFssaiError(
+                                  err instanceof Error ? err.message : 'Document upload failed.',
+                                )
+                              })
+                              .finally(() => setFssaiSaving(false))
+                          }}
+                        />
+                      </label>
+                    </>
+                  ) : null}
+                </div>
+                <Button
+                  type="button"
+                  disabled={fssaiSaving}
+                  onClick={() => {
+                    setFssaiError(null)
+                    setFssaiMessage(null)
+                    setFssaiSaving(true)
+                    void submitApprovedVendorFssai(restaurantId, {
+                      fssai_mode: fssaiMode,
+                      fssai_number:
+                        fssaiMode === 'fssai_number' ? fssaiNumber.trim() || undefined : undefined,
+                      fssai_holder_name: fssaiHolderName.trim() || undefined,
+                    })
+                      .then(async () => {
+                        setFssaiMessage('FSSAI details submitted for admin verification.')
+                        await queryClient.invalidateQueries({
+                          queryKey: ['restaurant', userId, restaurantId],
+                        })
+                      })
+                      .catch((err) => {
+                        setFssaiError(
+                          err instanceof Error ? err.message : 'Could not submit FSSAI details.',
+                        )
+                      })
+                      .finally(() => setFssaiSaving(false))
+                  }}
+                >
+                  {fssaiSaving ? 'Saving…' : 'Submit FSSAI for verification'}
+                </Button>
+              </section>
             ) : null}
           </>
         )}

@@ -26,6 +26,15 @@ export type ProfileUpdateInput = {
   default_location: string
 }
 
+export type FssaiMode = 'fssai_number' | 'street_vending_cert' | 'help_apply'
+export type FssaiStatus =
+  | 'not_started'
+  | 'pending_verification'
+  | 'help_requested'
+  | 'help_in_progress'
+  | 'verified'
+  | 'rejected'
+
 export type RestaurantApplication = {
   id: string
   name: string
@@ -35,13 +44,66 @@ export type RestaurantApplication = {
   address: string | null
   phone: string | null
   owner_full_name?: string | null
+  fssai_mode?: FssaiMode | null
+  fssai_status?: FssaiStatus
   fssai_number?: string | null
-  pan_number?: string | null
+  fssai_holder_name?: string | null
+  fssai_doc_path?: string | null
+  fssai_verified_at?: string | null
+  pan_masked?: string | null
   gst_number?: string | null
   vendor_type_verified_at?: string | null
+  onboarding_step?: string | null
+  onboarding_submitted_at?: string | null
+  preferred_language?: 'en' | 'hi'
+  agreement_version?: string | null
+  agreement_accepted_at?: string | null
+  agreement_commission_bps?: number | null
+  current_commission_bps?: number
+  menu_item_count?: number
   status: RestaurantStatus
   created_at: string
   updated_at: string
+}
+
+export type VendorInviteCreated = {
+  id: string
+  invite_token: string
+  invite_path: string
+  vendor_type_hint: VendorType | null
+  expires_at: string
+  created_at: string
+}
+
+export type VendorInviteSummary = {
+  id: string
+  vendor_type_hint: VendorType | null
+  expires_at: string
+  used_at: string | null
+  used_by: string | null
+  restaurant_id: string | null
+  created_at: string
+}
+
+export type OnboardingPatchInput = {
+  onboarding_step?: string
+  preferred_language?: 'en' | 'hi'
+  owner_full_name?: string
+  phone?: string
+  name?: string
+  vendor_type?: VendorType
+  description?: string | null
+  address?: string | null
+  fssai_mode?: FssaiMode
+  fssai_number?: string
+  fssai_holder_name?: string
+  pan_number?: string
+  gst_number?: string
+  initial_item_name?: string
+  initial_item_price?: string
+  accept_agreement?: boolean
+  agreement_version?: string
+  submit?: boolean
 }
 
 export type RestaurantApplicationInput = {
@@ -87,7 +149,6 @@ export type RestaurantProfile = {
   name: string
   slug: string
   vendor_type?: VendorType
-  vendor_type_verified_at?: string | null
   description: string | null
   address: string | null
   phone: string | null
@@ -100,6 +161,12 @@ export type RestaurantProfile = {
   timezone?: string
   is_open_now?: boolean
   next_open_at?: string | null
+  fssai_mode?: FssaiMode | null
+  fssai_status?: FssaiStatus
+  fssai_number?: string | null
+  fssai_holder_name?: string | null
+  fssai_doc_path?: string | null
+  fssai_verified_at?: string | null
   created_at: string
   updated_at: string
 }
@@ -162,7 +229,6 @@ export type PublicRestaurant = {
   name: string
   slug: string
   vendor_type?: VendorType
-  vendor_type_verified_at?: string | null
   description: string | null
   address: string | null
   logo_url: string | null
@@ -173,6 +239,8 @@ export type PublicRestaurant = {
   timezone?: string
   is_open_now?: boolean
   next_open_at?: string | null
+  fssai_number?: string | null
+  fssai_public_label?: string | null
 }
 
 export type MenuRealtimeEventPayload = {
@@ -452,6 +520,11 @@ export type AdminRestaurantSummary = {
   slug: string
   vendor_type?: VendorType
   vendor_type_verified_at?: string | null
+  fssai_mode?: FssaiMode | null
+  fssai_status?: FssaiStatus
+  fssai_number?: string | null
+  fssai_holder_name?: string | null
+  fssai_verified_at?: string | null
   description: string | null
   address: string | null
   phone: string | null
