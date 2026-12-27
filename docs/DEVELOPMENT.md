@@ -590,3 +590,23 @@ Migration `0019` is deliberately forward-only: its downgrade raises an explicit 
 
 - **Migration `0026_vendor_onboarding_fssai`**: Adds `vendor_invites`, onboarding/FSSAI/agreement columns, and `pan_ciphertext` / `pan_masked` / `pan_hmac` on `restaurants`, backfilling existing `pan_number` rows (failing loudly if `PAN_ENCRYPTION_KEY` or `PAN_HMAC_KEY` is missing) while preserving `pan_number` until a separate later cleanup migration.
 - **Production Downgrade Warning:** **Do NOT downgrade `0026_vendor_onboarding_fssai` in production once PANs have been saved.** Phase B onboarding stores PANs only in `pan_ciphertext` / `pan_masked` / `pan_hmac` (`pan_number` is `NULL`); downgrading drops those columns and permanently destroys encrypted PAN data.
+
+## Phase 1 — Free-Hosting Worker Tick (`POST /internal/jobs/tick`)
+
+Render Free web services do not support a separate background worker (`bitelane-worker` is commented out in `render.yaml` for paid plans only). Instead, trigger the existing worker logic via an external 1-minute cron calling `POST /internal/jobs/tick`.
+
+### Configuration
+
+- `INTERNAL_JOB_SECRET`: Long random secret set on the Render API service (and stored in your external cron provider). Validated with `hmac.compare_digest` against the `X-Internal-Job-Secret` request header and never logged. Returns `503` if unset, `401` if invalid.
+- `INTERNAL_JOB_RATE_LIMIT_MAX` (default `10`) / `INTERNAL_JOB_RATE_LIMIT_WINDOW_SECONDS` (default `60`): Per-IP sliding-window rate limit (`429` with `Retry-After`).
+- `INTERNAL_JOB_MAX_SECONDS` (default `25.0`): Hard time budget per HTTP call via `threading.Timer` + `stop_event` passed to `run_worker_tick`.
+- `ORDER_ACCEPTANCE_TIMEOUT_SECONDS` (default `300`, i.e. 5 minutes): Paid orders unaccepted after 5 minutes are auto-cancelled and refunded on the next 1-minute tick.
+
+### External Cron Setup (1-Minute Interval)
+
+Configure a free external scheduler (e.g. cron-job.org or Cloudflare Scheduled Worker) to run every **1 minute** (`* * * * *`):
+
+- **Method & URL**: `POST https://<your-render-api-host>/internal/jobs/tick`
+- **Header**: `X-Internal-Job-Secret: <INTERNAL_JOB_SECRET>`
+- **Timeout**: `30s`
+- **Overlap safety**: Concurrent or overlapping calls are safe because `auto_cancel`, `process_due_refunds`, and `process_due_notifications` use database row locks and lease timestamps. The response returns counts only (`scanned_orders`, `cancelled_orders`, `reconciliation_orders`, `processed_refunds`, `notifications_*`, `pruned_*`, `timed_out`).

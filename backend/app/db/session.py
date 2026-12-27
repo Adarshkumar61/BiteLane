@@ -71,18 +71,24 @@ def get_engine() -> Engine:
     return _engine
 
 
+def get_session_factory() -> sessionmaker[Session]:
+    """Return the shared SQLAlchemy sessionmaker, initializing the engine if needed."""
+    if _SessionLocal is None:
+        get_engine()
+    assert _SessionLocal is not None
+    return _SessionLocal
+
+
 def get_db() -> Generator[Session, None, None]:
     """FastAPI dependency for a request-scoped database session."""
-    if _SessionLocal is None:
-        try:
-            get_engine()
-        except RuntimeError as error:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Database is not configured.",
-            ) from error
-    assert _SessionLocal is not None
-    db = _SessionLocal()
+    try:
+        session_factory = get_session_factory()
+    except RuntimeError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is not configured.",
+        ) from error
+    db = session_factory()
     try:
         yield db
     finally:
