@@ -13,7 +13,10 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
+from datetime import datetime, timedelta, timezone
+from app.api.admin_vendor_invites import hash_invite_token
 from app.api.restaurant_applications import RestaurantApplicationCreate, create_restaurant_application
+from app.core.config import get_settings
 from app.models import Profile
 from tests.integration.test_migration_0007_postgres import _validated_database_url
 from tests.integration.test_migration_0012_postgres import (
@@ -45,7 +48,7 @@ def test_migration_0021_preflight_upgrade_triggers_and_downgrade_postgres(
         pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL integration tests.")
 
     cfg, script = _alembic_config_and_script()
-    assert script.get_heads() == ["0025_vendor_type_commission_bps"]
+    assert script.get_heads() == ["0026_vendor_onboarding_fssai"]
     ordered = [
         rev.revision
         for rev in reversed(list(script.walk_revisions("base", "heads")))
@@ -65,6 +68,7 @@ def test_migration_0021_preflight_upgrade_triggers_and_downgrade_postgres(
         "0023_payout_immutability_triggers",
         "0024_prevent_paid_batch_item_reassignment",
         "0025_vendor_type_commission_bps",
+        "0026_vendor_onboarding_fssai",
     ]
 
     with _isolated_supabase_schemas(raw_url) as (scoped_engine, _admin, pub_schema, auth_schema, _rt_schema):
@@ -234,12 +238,14 @@ def test_concurrent_restaurant_applications_enforce_single_vendor_and_no_orphan_
                 cfg,
                 script,
                 pub_schema=pub_schema,
-                target_rev="0025_vendor_type_commission_bps",
+                target_rev="0026_vendor_onboarding_fssai",
             )
             conn.execute(
                 text(f'INSERT INTO "{auth_schema}".users (id, email) VALUES (:id, :mail)'),
                 {"id": user_id, "mail": "concurrent@campus.edu"},
             )
+            for idx in (1, 2):
+                conn.execute(text(f'INSERT INTO "{pub_schema}".vendor_invites (id, token_hash, created_by, expires_at) VALUES (:id, :th, :cb, :exp)'), {'id': str(uuid4()), 'th': hash_invite_token(f'pg-conc-{idx}'), 'cb': str(user_id), 'exp': datetime.now(timezone.utc) + timedelta(hours=24)})
 
         # Separate PostgreSQL connection pool scoped via search_path for concurrent worker sessions.
         concurrent_engine = create_engine(
@@ -257,12 +263,7 @@ def test_concurrent_restaurant_applications_enforce_single_vendor_and_no_orphan_
                 barrier.wait(timeout=10)
                 try:
                     res = create_restaurant_application(
-                        RestaurantApplicationCreate(
-                            name=f"Concurrent Shop {idx}",
-                            vendor_type="shop",
-                        ),
-                        profile=profile,
-                        db=db,
+                        RestaurantApplicationCreate(invite_token=f"pg-conc-{idx}", name=f"Concurrent Shop {idx}", vendor_type="shop"), profile=profile, settings=get_settings(), db=db,
                     )
                     return ("ok", 201 if res.id else 500)
                 except HTTPException as exc:

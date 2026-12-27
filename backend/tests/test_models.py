@@ -46,6 +46,7 @@ from app.models import (
 EXPECTED_TABLES = {
     "profiles",
     "restaurants",
+    "vendor_invites",
     "restaurant_members",
     "menu_categories",
     "menu_items",

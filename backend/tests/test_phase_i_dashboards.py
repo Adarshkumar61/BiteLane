@@ -912,6 +912,13 @@ def test_admin_refund_eligibility_retry_invariants_headers_and_persistent_audit(
     assert manual_res.headers["cache-control"] == "no-store, private"
     assert manual_res.json()["status"] == "processed"
 
+    # Mark FSSAI verified before approval
+    with session_factory() as session:
+        pending_rest = session.get(Restaurant, pending_app_approve_id)
+        assert pending_rest is not None
+        pending_rest.fssai_status = "verified"
+        session.commit()
+
     # Approve and reject applications set no-store and log persistent audit rows.
     app_approve = client.post(
         f"/admin/restaurant-applications/{pending_app_approve_id}/approve",

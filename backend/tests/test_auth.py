@@ -37,6 +37,7 @@ from app.api.payments import router as payments_router
 from app.api.webhooks import router as webhooks_router
 from app.api.public_restaurants import router as public_restaurants_router
 from app.api.restaurant_applications import router as restaurant_applications_router
+from app.api.admin_vendor_invites import hash_invite_token
 from app.api.restaurant_menu import router as restaurant_menu_router
 from app.api.restaurant_orders import router as restaurant_orders_router
 from app.api.restaurants import router as restaurants_router
@@ -73,6 +74,7 @@ from app.models import (
     RestaurantMember,
     RestaurantMemberRole,
     RestaurantStatus,
+    VendorInvite,
 )
 from app.services.pickup_verification import PickupCodeCryptoError, decrypt_pickup_code, encrypt_pickup_code
 from app.services.rate_limit import (
@@ -463,6 +465,19 @@ def test_profile_trigger_forces_customer_and_ignores_duplicate_signup() -> None:
     assert "SET search_path = ''" in migration_source
 
 
+def _issue_invite(db_session: Session, creator_id: UUID, token: str | None = None) -> str:
+    raw = token or f"auth-inv-{uuid4().hex}"
+    db_session.add(
+        VendorInvite(
+            token_hash=hash_invite_token(raw),
+            created_by=creator_id,
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+        )
+    )
+    db_session.commit()
+    return raw
+
+
 def test_unauthenticated_user_cannot_submit_restaurant_application(
     client: TestClient,
 ) -> None:
@@ -481,11 +496,13 @@ def test_customer_application_creates_pending_restaurant_and_owner_membership(
 ) -> None:
     user_id = uuid4()
     add_profile(db_session, user_id)
+    tok = _issue_invite(db_session, user_id)
 
     response = client.post(
         "/restaurant-applications",
         headers=bearer(token_factory(user_id)),
         json={
+            "invite_token": tok,
             "name": "BiteLane Cafe",
             "description": "Fresh food",
             "address": "Campus road",
@@ -548,6 +565,8 @@ def test_failed_owner_membership_insert_rolls_back_restaurant(
 ) -> None:
     user_id = uuid4()
     add_profile(db_session, user_id)
+    tok1 = _issue_invite(db_session, user_id)
+    tok2 = _issue_invite(db_session, user_id)
     original_flush = db_session.flush
     def fail_membership_flush(*args, **kwargs) -> None:
         if any(isinstance(obj, RestaurantMember) for obj in db_session.new):
@@ -563,7 +582,7 @@ def test_failed_owner_membership_insert_rolls_back_restaurant(
         client.post(
             "/restaurant-applications",
             headers=bearer(token_factory(user_id)),
-            json={"name": "Atomic Cafe"},
+            json={"invite_token": tok1, "name": "Atomic Cafe"},
         )
 
     assert db_session.scalar(select(Restaurant.id)) is None
@@ -572,6 +591,7 @@ def test_failed_owner_membership_insert_rolls_back_restaurant(
     # Session remains usable after rollback and recognized active-owner constraint returns 409.
     if db_session.get(Profile, user_id) is None:
         add_profile(db_session, user_id)
+    tok2 = _issue_invite(db_session, user_id)
 
     def fail_active_owner_constraint(*args, **kwargs) -> None:
         if any(isinstance(obj, RestaurantMember) for obj in db_session.new):
@@ -586,7 +606,7 @@ def test_failed_owner_membership_insert_rolls_back_restaurant(
     conflict_response = client.post(
         "/restaurant-applications",
         headers=bearer(token_factory(user_id)),
-        json={"name": "Atomic Cafe Conflict"},
+        json={"invite_token": tok2, "name": "Atomic Cafe Conflict"},
     )
     assert conflict_response.status_code == 409
     assert db_session.scalar(select(Restaurant.id)) is None
@@ -600,20 +620,21 @@ def test_application_slug_conflict_returns_safe_409(
 ) -> None:
     user_id = uuid4()
     add_profile(db_session, user_id)
+    tok1 = _issue_invite(db_session, user_id)
+    tok2 = _issue_invite(db_session, user_id)
     headers = bearer(token_factory(user_id))
-    payload = {"name": "Same Slug Cafe"}
 
     first_response = client.post(
         "/restaurant-applications",
         headers=headers,
-        json=payload,
+        json={"invite_token": tok1, "name": "Same Slug Cafe"},
     )
     assert first_response.status_code == 201
     assert len(db_session.scalars(select(Restaurant)).all()) == 1
     second_response = client.post(
         "/restaurant-applications",
         headers=headers,
-        json=payload,
+        json={"invite_token": tok2, "name": "Same Slug Cafe"},
     )
 
     assert second_response.status_code == 409
@@ -629,15 +650,17 @@ def test_owner_sees_only_their_own_restaurant_applications(
     another_owner_id = uuid4()
     add_profile(db_session, owner_id)
     add_profile(db_session, another_owner_id)
+    tok1 = _issue_invite(db_session, owner_id)
+    tok2 = _issue_invite(db_session, another_owner_id)
     own_response = client.post(
         "/restaurant-applications",
         headers=bearer(token_factory(owner_id)),
-        json={"name": "Owner One Cafe"},
+        json={"invite_token": tok1, "name": "Owner One Cafe"},
     )
     client.post(
         "/restaurant-applications",
         headers=bearer(token_factory(another_owner_id)),
-        json={"name": "Owner Two Cafe"},
+        json={"invite_token": tok2, "name": "Owner Two Cafe"},
     )
     own_id = own_response.json()["id"]
 
@@ -659,10 +682,11 @@ def test_customer_cannot_list_or_decide_admin_applications(
     admin_id = uuid4()
     add_profile(db_session, customer_id)
     add_profile(db_session, admin_id, role="admin")
+    tok = _issue_invite(db_session, admin_id)
     application_response = client.post(
         "/restaurant-applications",
         headers=bearer(token_factory(customer_id)),
-        json={"name": "Customer Cafe"},
+        json={"invite_token": tok, "name": "Customer Cafe"},
     )
     restaurant_id = application_response.json()["id"]
     headers = bearer(token_factory(customer_id))
@@ -701,10 +725,11 @@ def test_admin_lists_pending_applications_only_by_default(
     admin_id = uuid4()
     add_profile(db_session, customer_id)
     add_profile(db_session, admin_id, role="admin")
+    tok = _issue_invite(db_session, admin_id)
     pending_response = client.post(
         "/restaurant-applications",
         headers=bearer(token_factory(customer_id)),
-        json={"name": "Pending Cafe"},
+        json={"invite_token": tok, "name": "Pending Cafe"},
     )
     approved = Restaurant(
         name="Approved Cafe",
@@ -735,11 +760,14 @@ def test_admin_can_approve_pending_application(
     admin_id = uuid4()
     add_profile(db_session, customer_id)
     add_profile(db_session, admin_id, role="admin")
+    tok = _issue_invite(db_session, admin_id)
     application = client.post(
         "/restaurant-applications",
         headers=bearer(token_factory(customer_id)),
-        json={"name": "Approve Cafe"},
+        json={"invite_token": tok, "name": "Approve Cafe"},
     ).json()
+    db_session.get(Restaurant, UUID(application["id"])).fssai_status = "verified"
+    db_session.commit()
 
     response = client.post(
         f"/admin/restaurant-applications/{application['id']}/approve",
@@ -763,10 +791,11 @@ def test_admin_can_reject_pending_application(
     admin_id = uuid4()
     add_profile(db_session, customer_id)
     add_profile(db_session, admin_id, role="admin")
+    tok = _issue_invite(db_session, admin_id)
     application = client.post(
         "/restaurant-applications",
         headers=bearer(token_factory(customer_id)),
-        json={"name": "Reject Cafe"},
+        json={"invite_token": tok, "name": "Reject Cafe"},
     ).json()
 
     response = client.post(
@@ -790,11 +819,14 @@ def test_repeated_or_stale_admin_decision_returns_conflict(
     admin_id = uuid4()
     add_profile(db_session, customer_id)
     add_profile(db_session, admin_id, role="admin")
+    tok = _issue_invite(db_session, admin_id)
     application = client.post(
         "/restaurant-applications",
         headers=bearer(token_factory(customer_id)),
-        json={"name": "Stale Decision Cafe"},
+        json={"invite_token": tok, "name": "Stale Decision Cafe"},
     ).json()
+    db_session.get(Restaurant, UUID(application["id"])).fssai_status = "verified"
+    db_session.commit()
     decision_url = (
         f"/admin/restaurant-applications/{application['id']}/approve"
     )
@@ -1572,6 +1604,8 @@ def test_public_restaurant_listing_is_anonymous_approved_only_and_allowlisted(
         "timezone",
         "is_open_now",
         "next_open_at",
+        "fssai_number",
+        "fssai_public_label",
     }
     assert results[1]["logo_url"] == "https://images.example/zeta.png"
     assert "phone" not in results[0]
@@ -1720,6 +1754,8 @@ def test_public_detail_returns_visible_menu_without_private_fields(
         "timezone",
         "is_open_now",
         "next_open_at",
+        "fssai_number",
+        "fssai_public_label",
     }
     assert result["restaurant"]["name"] == "Campus Cafe"
     assert result["categories"] == [

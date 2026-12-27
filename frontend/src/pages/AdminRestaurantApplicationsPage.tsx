@@ -6,10 +6,14 @@ import { Button } from '@/components/ui/Button'
 import { Container } from '@/components/ui/Container'
 import { ApplicationsListSkeleton } from '@/components/ui/Skeleton'
 import {
+  createAdminVendorInvite,
   decideRestaurantApplication,
+  fetchAdminApplicationFssaiDocumentUrl,
   fetchAdminRestaurantApplications,
+  fetchAdminVendorInvites,
+  reviewAdminApplicationFssai,
 } from '@/lib/api'
-import type { RestaurantApplication } from '@/types'
+import type { RestaurantApplication, VendorType } from '@/types'
 
 type ApplicationFilterStatus = 'pending' | 'approved' | 'rejected'
 
@@ -31,6 +35,56 @@ export function AdminRestaurantApplicationsPage() {
   const [verifiedVendorTypes, setVerifiedVendorTypes] = useState<
     Record<string, 'shop' | 'restaurant' | 'street_food'>
   >({})
+  const [inviteVendorTypeHint, setInviteVendorTypeHint] = useState<VendorType | ''>('')
+  const [createdInviteUrl, setCreatedInviteUrl] = useState<string | null>(null)
+  const [docError, setDocError] = useState<string | null>(null)
+
+  const invitesQuery = useQuery({
+    queryKey: ['admin-vendor-invites', userId],
+    queryFn: ({ signal }) => fetchAdminVendorInvites({ signal }),
+    retry: false,
+  })
+
+  const createInviteMutation = useMutation({
+    mutationFn: () =>
+      createAdminVendorInvite({
+        vendor_type_hint: inviteVendorTypeHint || null,
+        expires_in_hours: 72,
+      }),
+    onSuccess: async (created) => {
+      const origin = typeof window !== 'undefined' ? window.location.origin : ''
+      setCreatedInviteUrl(`${origin}${created.invite_path}`)
+      await queryClient.invalidateQueries({ queryKey: ['admin-vendor-invites', userId] })
+    },
+  })
+
+  const fssaiMutation = useMutation({
+    mutationFn: ({
+      applicationId,
+      fssaiStatus,
+    }: {
+      applicationId: string
+      fssaiStatus: 'help_in_progress' | 'verified' | 'rejected'
+    }) => reviewAdminApplicationFssai(applicationId, fssaiStatus),
+    onSuccess: async (updated) => {
+      setMessage(`${updated.name} FSSAI status updated to ${updated.fssai_status}.`)
+      await queryClient.invalidateQueries({
+        queryKey: ['admin-restaurant-applications', userId],
+      })
+    },
+  })
+
+  async function openSignedDocument(applicationId: string) {
+    setDocError(null)
+    try {
+      const res = await fetchAdminApplicationFssaiDocumentUrl(applicationId)
+      window.open(res.signed_url, '_blank', 'noopener,noreferrer')
+    } catch (error) {
+      setDocError(
+        error instanceof Error ? error.message : 'Unable to open FSSAI document.',
+      )
+    }
+  }
 
   const applicationsQuery = useQuery({
     queryKey: [
@@ -134,6 +188,48 @@ export function AdminRestaurantApplicationsPage() {
           </Button>
         </div>
 
+        <section className="mt-6 rounded-2xl border border-line bg-card p-5">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h2 className="font-display text-lg font-semibold">Single-use vendor invites</h2>
+              <p className="text-xs text-ink-muted">
+                Expires in 72 hours, binds to the first vendor account, and uses a URL fragment.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Invite vendor type hint"
+                className="rounded-xl border border-line bg-paper px-3 py-2 text-sm text-ink"
+                value={inviteVendorTypeHint}
+                onChange={(event) => setInviteVendorTypeHint(event.target.value as VendorType | '')}
+              >
+                <option value="">Any vendor type</option>
+                <option value="shop">Campus Shop</option>
+                <option value="restaurant">Restaurant / Cafe</option>
+                <option value="street_food">Street Food Stall</option>
+              </select>
+              <Button
+                disabled={createInviteMutation.isPending}
+                onClick={() => createInviteMutation.mutate()}
+              >
+                {createInviteMutation.isPending ? 'Creating…' : 'Create invite link'}
+              </Button>
+            </div>
+          </div>
+          {createdInviteUrl ? (
+            <div className="mt-3 rounded-xl border border-sage/40 bg-sage/10 p-3 text-xs">
+              <p className="font-medium text-ink">Share this single-use link (shown once):</p>
+              <p className="mt-1 break-all font-mono text-ink">{createdInviteUrl}</p>
+            </div>
+          ) : null}
+          {invitesQuery.data && invitesQuery.data.length > 0 ? (
+            <p className="mt-3 text-xs text-ink-muted">
+              Recent invites: {invitesQuery.data.length} (
+              {invitesQuery.data.filter((inv) => inv.used_at != null).length} used)
+            </p>
+          ) : null}
+        </section>
+
         <div className="mt-6 flex flex-wrap gap-2" role="group" aria-label="Filter applications by status">
           {STATUS_FILTERS.map((filter) => (
             <Button
@@ -154,6 +250,16 @@ export function AdminRestaurantApplicationsPage() {
         {message ? (
           <p className="mt-5 text-sm text-sage" role="status">
             {message}
+          </p>
+        ) : null}
+        {docError ? (
+          <p className="mt-4 text-sm text-red-700" role="alert">
+            {docError}
+          </p>
+        ) : null}
+        {fssaiMutation.isError ? (
+          <p className="mt-4 text-sm text-red-700" role="alert">
+            {fssaiMutation.error.message || 'Could not update FSSAI status.'}
           </p>
         ) : null}
         {decisionMutation.isError ? (
@@ -209,9 +315,81 @@ export function AdminRestaurantApplicationsPage() {
                     {application.phone ? (
                       <p className="mt-1 text-sm">Phone: {application.phone}</p>
                     ) : null}
+                    <div className="mt-3 grid gap-1 text-xs text-ink-muted sm:grid-cols-2">
+                      <p>FSSAI mode: {application.fssai_mode ?? 'not set'}</p>
+                      <p>FSSAI status: {application.fssai_status ?? 'not_started'}</p>
+                      {application.fssai_number ? <p>FSSAI #: {application.fssai_number}</p> : null}
+                      {application.fssai_holder_name ? (
+                        <p>Holder: {application.fssai_holder_name}</p>
+                      ) : null}
+                      {application.pan_masked ? <p>PAN: {application.pan_masked}</p> : null}
+                      {application.agreement_accepted_at ? (
+                        <p>
+                          Agreement: {application.agreement_version} (
+                          {((application.agreement_commission_bps ?? 500) / 100).toFixed(0)}%)
+                        </p>
+                      ) : (
+                        <p>Agreement: not accepted</p>
+                      )}
+                    </div>
+                    {application.fssai_doc_path ? (
+                      <div className="mt-2">
+                        <Button
+                          variant="ghost"
+                          className="px-3 py-1.5 text-xs"
+                          onClick={() => void openSignedDocument(application.id)}
+                        >
+                          View FSSAI document
+                        </Button>
+                      </div>
+                    ) : null}
                   </div>
                   {application.status === 'pending' ? (
                     <div className="space-y-3">
+                      <div className="flex flex-wrap gap-2">
+                        {application.fssai_status === 'help_requested' ? (
+                          <Button
+                            variant="ghost"
+                            disabled={fssaiMutation.isPending}
+                            onClick={() =>
+                              fssaiMutation.mutate({
+                                applicationId: application.id,
+                                fssaiStatus: 'help_in_progress',
+                              })
+                            }
+                          >
+                            Mark FSSAI Help In Progress
+                          </Button>
+                        ) : null}
+                        {application.fssai_status === 'pending_verification' ? (
+                          <>
+                            <Button
+                              variant="ghost"
+                              disabled={fssaiMutation.isPending}
+                              onClick={() =>
+                                fssaiMutation.mutate({
+                                  applicationId: application.id,
+                                  fssaiStatus: 'verified',
+                                })
+                              }
+                            >
+                              Verify FSSAI
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              disabled={fssaiMutation.isPending}
+                              onClick={() =>
+                                fssaiMutation.mutate({
+                                  applicationId: application.id,
+                                  fssaiStatus: 'rejected',
+                                })
+                              }
+                            >
+                              Reject FSSAI
+                            </Button>
+                          </>
+                        ) : null}
+                      </div>
                       <label className="block text-sm">
                         <span className="font-medium text-ink">
                           Verify vendor type before approval
@@ -242,7 +420,10 @@ export function AdminRestaurantApplicationsPage() {
                       </label>
                       <div className="flex flex-wrap gap-3">
                         <Button
-                          disabled={decisionMutation.isPending}
+                          disabled={
+                            decisionMutation.isPending ||
+                            application.fssai_status !== 'verified'
+                          }
                           onClick={() => decide(application, 'approve')}
                         >
                           {activeDecisionId === application.id ? 'Saving…' : 'Approve'}
@@ -255,6 +436,11 @@ export function AdminRestaurantApplicationsPage() {
                           Reject
                         </Button>
                       </div>
+                      {application.fssai_status !== 'verified' ? (
+                        <p className="text-xs text-ink-muted">
+                          Verify FSSAI before approving this vendor.
+                        </p>
+                      ) : null}
                     </div>
                   ) : null}
                 </li>

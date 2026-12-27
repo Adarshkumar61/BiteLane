@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.api.headers import set_public_cache_headers
 from app.db.session import get_db
 from app.models import MenuCategory, MenuItem, Restaurant, RestaurantStatus, VendorType
+from app.services.fssai import public_fssai_display
 from app.services.restaurant_schedule import (
     DEFAULT_CAMPUS_TIMEZONE,
     evaluate_restaurant_schedule,
@@ -33,6 +34,8 @@ class PublicRestaurantSummary(BaseModel):
     timezone: str = DEFAULT_CAMPUS_TIMEZONE
     is_open_now: bool = True
     next_open_at: Optional[datetime] = None
+    fssai_number: Optional[str] = None
+    fssai_public_label: Optional[str] = None
 
 
 class PublicMenuItem(BaseModel):
@@ -65,6 +68,11 @@ def _public_restaurant_summary(restaurant: Restaurant, *, now: datetime) -> Publ
         timezone_name=restaurant.timezone,
         now=now,
     )
+    fssai_number, fssai_public_label = public_fssai_display(
+        fssai_mode=restaurant.fssai_mode,
+        fssai_status=restaurant.fssai_status,
+        fssai_number=restaurant.fssai_number,
+    )
     return PublicRestaurantSummary(
         name=restaurant.name,
         slug=restaurant.slug,
@@ -79,6 +87,8 @@ def _public_restaurant_summary(restaurant: Restaurant, *, now: datetime) -> Publ
         timezone=schedule.timezone,
         is_open_now=schedule.is_open_now,
         next_open_at=schedule.next_open_at,
+        fssai_number=fssai_number,
+        fssai_public_label=fssai_public_label,
     )
 
 

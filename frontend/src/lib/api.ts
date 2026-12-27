@@ -6,6 +6,7 @@ import type {
   MenuCategory,
   MenuCategoryCreate,
   MenuCategoryUpdate,
+  OnboardingPatchInput,
   RestaurantApplication,
   RestaurantApplicationInput,
   RestaurantDashboardSummary,
@@ -16,6 +17,9 @@ import type {
   RestaurantProfile,
   RestaurantProfileUpdate,
   RestaurantStatus,
+  VendorInviteCreated,
+  VendorInviteSummary,
+  VendorType,
   PublicRestaurant,
   PublicRestaurantMenu,
   CustomerOrder,
@@ -145,7 +149,7 @@ async function authenticatedRequest<T>(
   const executeFetch = (token: string) => {
     const headers = new Headers(init.headers)
     headers.set('Authorization', `Bearer ${token}`)
-    if (init.body && !headers.has('Content-Type')) {
+    if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json')
     }
     return fetch(`${env.apiBaseUrl.replace(/\/$/, '')}${path}`, {
@@ -358,6 +362,93 @@ export function fetchAdminRestaurantApplications(options?: {
   return authenticatedRequest<RestaurantApplication[]>(
     `/admin/restaurant-applications?${params.toString()}`,
     { signal: options?.signal },
+  )
+}
+
+export function startOrResumeOnboarding(input: {
+  invite_token: string
+  preferred_language?: 'en' | 'hi'
+}): Promise<RestaurantApplication> {
+  return authenticatedRequest<RestaurantApplication>('/onboarding/start', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export function fetchMyOnboardingApplications(options?: {
+  signal?: AbortSignal
+}): Promise<RestaurantApplication[]> {
+  return authenticatedRequest<RestaurantApplication[]>('/onboarding/mine', {
+    signal: options?.signal,
+  })
+}
+
+export function patchOnboardingApplication(
+  restaurantId: string,
+  input: OnboardingPatchInput,
+): Promise<RestaurantApplication> {
+  return authenticatedRequest<RestaurantApplication>(
+    `/onboarding/${encodeURIComponent(restaurantId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    },
+  )
+}
+
+export async function uploadOnboardingFssaiDocument(
+  restaurantId: string,
+  file: File,
+): Promise<RestaurantApplication> {
+  return authenticatedRequest<RestaurantApplication>(
+    `/onboarding/${encodeURIComponent(restaurantId)}/documents/fssai`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    },
+  )
+}
+
+export function createAdminVendorInvite(input: {
+  vendor_type_hint?: VendorType | null
+  expires_in_hours?: number
+}): Promise<VendorInviteCreated> {
+  return authenticatedRequest<VendorInviteCreated>('/admin/vendor-invites', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export function fetchAdminVendorInvites(options?: {
+  signal?: AbortSignal
+}): Promise<VendorInviteSummary[]> {
+  return authenticatedRequest<VendorInviteSummary[]>('/admin/vendor-invites', {
+    signal: options?.signal,
+  })
+}
+
+export function reviewAdminApplicationFssai(
+  restaurantId: string,
+  fssaiStatus: 'help_in_progress' | 'verified' | 'rejected',
+  note?: string,
+): Promise<RestaurantApplication> {
+  return authenticatedRequest<RestaurantApplication>(
+    `/admin/restaurant-applications/${encodeURIComponent(restaurantId)}/fssai`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ fssai_status: fssaiStatus, note }),
+    },
+  )
+}
+
+export function fetchAdminApplicationFssaiDocumentUrl(
+  restaurantId: string,
+): Promise<{ signed_url: string; expires_in_seconds: number }> {
+  return authenticatedRequest<{ signed_url: string; expires_in_seconds: number }>(
+    `/admin/restaurant-applications/${encodeURIComponent(restaurantId)}/fssai-document`,
   )
 }
 

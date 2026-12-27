@@ -7,9 +7,12 @@ from typing import Any, Callable
 from uuid import UUID, uuid4
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
+
+from app.api.admin_vendor_invites import hash_invite_token
 
 from app.api.payments import get_razorpay_client
 from app.core.config import Settings, get_settings
@@ -26,6 +29,7 @@ from app.models import (
     Restaurant,
     RestaurantMemberRole,
     RestaurantStatus,
+    VendorInvite,
 )
 from app.services.notifications import (
     capture_realtime_envelope,
@@ -85,15 +89,35 @@ def test_single_shop_per_account_and_optional_kyc_fields(
     client: TestClient,
     db_session: Session,
     token_factory: Callable[..., str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner_id = uuid4()
     add_profile(db_session, owner_id, role=ProfileRole.CUSTOMER.value)
     headers = bearer(token_factory(owner_id))
 
+    admin_id = uuid4()
+    add_profile(db_session, admin_id, role=ProfileRole.ADMIN.value)
+    invite = VendorInvite(
+        token_hash=hash_invite_token("phase-l-tok-1"),
+        created_by=admin_id,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+    )
+    invite2 = VendorInvite(
+        token_hash=hash_invite_token("phase-l-tok-2"),
+        created_by=admin_id,
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+    )
+    db_session.add_all([invite, invite2])
+    db_session.flush()
+    monkeypatch.setenv("PAN_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii"))
+    monkeypatch.setenv("PAN_HMAC_KEY", "phase-l-pan-hmac-key-32bytes-long!")
+    get_settings.cache_clear()
+
     first = client.post(
         "/restaurant-applications",
         headers=headers,
         json={
+            "invite_token": "phase-l-tok-1",
             "name": "Campus Corner Cafe",
             "vendor_type": "shop",
             "owner_full_name": "Rohan Sharma",
@@ -105,15 +129,20 @@ def test_single_shop_per_account_and_optional_kyc_fields(
     assert first.status_code == 201
     body = first.json()
     assert body["owner_full_name"] == "Rohan Sharma"
-    assert body["pan_number"] == "ABCDE1234F"
+    assert body["pan_masked"] == "ABCDE****F"
     assert body["fssai_number"] == "12345678901234"
     assert body["gst_number"] == "27ABCDE1234F1Z5"
 
     second = client.post(
         "/restaurant-applications",
         headers=headers,
-        json={"name": "Second Completely Different Shop", "vendor_type": "shop"},
+        json={
+            "invite_token": "phase-l-tok-2",
+            "name": "Second Completely Different Shop",
+            "vendor_type": "shop",
+        },
     )
+    get_settings.cache_clear()
     assert second.status_code == 409
     assert "only one vendor" in second.json()["detail"].lower()
 

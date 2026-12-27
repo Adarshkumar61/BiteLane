@@ -20,6 +20,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Table,
+    Text,
     Time,
     event,
     text,
@@ -217,8 +218,22 @@ class Restaurant(TimestampMixin, Base):
             "length(trim(timezone)) > 0",
             name="ck_restaurants_timezone_nonblank",
         ),
+        CheckConstraint(
+            "preferred_language IN ('en', 'hi')",
+            name="ck_restaurants_preferred_language",
+        ),
+        CheckConstraint(
+            "fssai_mode IS NULL OR fssai_mode IN ('fssai_number', 'street_vending_cert', 'help_apply')",
+            name="ck_restaurants_fssai_mode",
+        ),
+        CheckConstraint(
+            "fssai_status IN ('not_started', 'pending_verification', 'help_requested', 'help_in_progress', 'verified', 'rejected')",
+            name="ck_restaurants_fssai_status",
+        ),
         Index("ix_restaurants_status", "status"),
         Index("ix_restaurants_vendor_type", "vendor_type"),
+        Index("ix_restaurants_fssai_status", "fssai_status"),
+        Index("ix_restaurants_pan_hmac", "pan_hmac"),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -269,6 +284,38 @@ class Restaurant(TimestampMixin, Base):
         Uuid(as_uuid=True),
         ForeignKey("profiles.id", ondelete="SET NULL"),
     )
+    invite_id: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("vendor_invites.id", ondelete="SET NULL"),
+    )
+    onboarding_step: Mapped[Optional[str]] = mapped_column(String(32))
+    onboarding_submitted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    preferred_language: Mapped[str] = mapped_column(
+        String(8),
+        nullable=False,
+        default="en",
+        server_default="en",
+    )
+    fssai_mode: Mapped[Optional[str]] = mapped_column(String(24))
+    fssai_status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="not_started",
+        server_default="not_started",
+    )
+    fssai_holder_name: Mapped[Optional[str]] = mapped_column(String(200))
+    fssai_doc_path: Mapped[Optional[str]] = mapped_column(String(512))
+    fssai_verified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    fssai_verified_by: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="SET NULL"),
+    )
+    pan_ciphertext: Mapped[Optional[str]] = mapped_column(Text)
+    pan_masked: Mapped[Optional[str]] = mapped_column(String(16))
+    pan_hmac: Mapped[Optional[str]] = mapped_column(String(64))
+    agreement_version: Mapped[Optional[str]] = mapped_column(String(32))
+    agreement_accepted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    agreement_commission_bps: Mapped[Optional[int]] = mapped_column(Integer)
 
     memberships: Mapped[list[RestaurantMember]] = relationship(
         back_populates="restaurant",
@@ -278,6 +325,41 @@ class Restaurant(TimestampMixin, Base):
     orders: Mapped[list[Order]] = relationship(back_populates="restaurant")
     commission_entries: Mapped[list[CommissionLedger]] = relationship(
         back_populates="restaurant",
+    )
+
+
+class VendorInvite(Base):
+    __tablename__ = "vendor_invites"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_vendor_invites_token_hash"),
+        CheckConstraint("length(token_hash) = 64", name="ck_vendor_invites_token_hash_length"),
+        CheckConstraint(
+            "vendor_type_hint IS NULL OR vendor_type_hint IN ('shop', 'restaurant', 'street_food')",
+            name="ck_vendor_invites_vendor_type_hint",
+        ),
+        Index("ix_vendor_invites_expires_at", "expires_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    vendor_type_hint: Mapped[Optional[str]] = mapped_column(String(24))
+    created_by: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    used_by: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="SET NULL"),
+    )
+    restaurant_id: Mapped[Optional[UUID]] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("restaurants.id", ondelete="SET NULL"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
 

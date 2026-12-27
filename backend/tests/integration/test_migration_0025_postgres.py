@@ -25,7 +25,7 @@ def test_migration_0025_upgrade_with_existing_orders_and_downgrade_postgres() ->
         pytest.skip("Set BITELANE_TEST_DATABASE_URL to run PostgreSQL migration tests.")
 
     cfg, script = _alembic_config_and_script()
-    assert script.get_heads() == ["0025_vendor_type_commission_bps"]
+    assert script.get_heads() == ["0026_vendor_onboarding_fssai"]
 
     with _isolated_supabase_schemas(raw_url) as (
         scoped_engine,

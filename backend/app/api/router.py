@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from app.api.admin import router as admin_router
 from app.api.admin_payouts import router as admin_payouts_router
 from app.api.admin_restaurant_applications import router as admin_restaurant_applications_router
+from app.api.admin_vendor_invites import router as admin_vendor_invites_router
 from app.api.auth import router as auth_router
 from app.api.health import router as health_router
 from app.api.orders import router as orders_router
@@ -27,6 +28,7 @@ api_router.include_router(restaurant_menu_router)
 api_router.include_router(restaurant_orders_router)
 api_router.include_router(restaurant_applications_router)
 api_router.include_router(admin_restaurant_applications_router)
+api_router.include_router(admin_vendor_invites_router)
 api_router.include_router(admin_router)
 api_router.include_router(admin_payouts_router)
 api_router.include_router(vendor_payouts_router)

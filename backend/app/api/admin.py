@@ -56,6 +56,11 @@ class AdminRestaurantSummary(BaseModel):
     slug: str
     vendor_type: str = "restaurant"
     vendor_type_verified_at: Optional[datetime] = None
+    fssai_mode: Optional[str] = None
+    fssai_status: str = "not_started"
+    fssai_number: Optional[str] = None
+    fssai_holder_name: Optional[str] = None
+    fssai_verified_at: Optional[datetime] = None
     description: Optional[str]
     address: Optional[str]
     phone: Optional[str]
@@ -369,6 +374,11 @@ def list_admin_restaurants(
             slug=restaurant.slug,
             vendor_type=restaurant.vendor_type,
             vendor_type_verified_at=restaurant.vendor_type_verified_at,
+            fssai_mode=restaurant.fssai_mode,
+            fssai_status=restaurant.fssai_status,
+            fssai_number=restaurant.fssai_number,
+            fssai_holder_name=restaurant.fssai_holder_name,
+            fssai_verified_at=restaurant.fssai_verified_at,
             description=restaurant.description,
             address=restaurant.address,
             phone=restaurant.phone,
@@ -464,6 +474,11 @@ def _transition_restaurant_status(
         slug=restaurant.slug,
         vendor_type=restaurant.vendor_type,
         vendor_type_verified_at=restaurant.vendor_type_verified_at,
+        fssai_mode=restaurant.fssai_mode,
+        fssai_status=restaurant.fssai_status,
+        fssai_number=restaurant.fssai_number,
+        fssai_holder_name=restaurant.fssai_holder_name,
+        fssai_verified_at=restaurant.fssai_verified_at,
         description=restaurant.description,
         address=restaurant.address,
         phone=restaurant.phone,
@@ -550,6 +565,10 @@ def verify_restaurant_vendor_type(
         restaurant.vendor_type = payload.verified_vendor_type.value
         restaurant.vendor_type_verified_at = func.now()
         restaurant.vendor_type_verified_by = admin.id
+        if previous_vendor_type != payload.verified_vendor_type.value:
+            restaurant.agreement_version = None
+            restaurant.agreement_accepted_at = None
+            restaurant.agreement_commission_bps = None
         restaurant.updated_at = func.now()
         record_admin_audit_event(
             db,
@@ -599,6 +618,11 @@ def verify_restaurant_vendor_type(
         slug=restaurant.slug,
         vendor_type=restaurant.vendor_type,
         vendor_type_verified_at=restaurant.vendor_type_verified_at,
+        fssai_mode=restaurant.fssai_mode,
+        fssai_status=restaurant.fssai_status,
+        fssai_number=restaurant.fssai_number,
+        fssai_holder_name=restaurant.fssai_holder_name,
+        fssai_verified_at=restaurant.fssai_verified_at,
         description=restaurant.description,
         address=restaurant.address,
         phone=restaurant.phone,
