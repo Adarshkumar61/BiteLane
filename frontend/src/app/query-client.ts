@@ -14,7 +14,8 @@ function shouldRetryQuery(failureCount: number, error: unknown): boolean {
   if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
     return false
   }
-  return failureCount < 1
+  // Allow two retries for Render Free cold starts (502/503/network wake-up).
+  return failureCount < 2
 }
 
 export const queryClient = new QueryClient({
@@ -24,6 +25,7 @@ export const queryClient = new QueryClient({
       networkMode: 'online',
       gcTime: 10 * 60 * 1000,
       retry: shouldRetryQuery,
+      retryDelay: (attempt) => Math.min(2000 * 2 ** attempt, 6000),
     },
     mutations: {
       networkMode: 'online',

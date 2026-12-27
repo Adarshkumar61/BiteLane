@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { WifiOff } from 'lucide-react'
+import { LoaderCircle, WifiOff } from 'lucide-react'
 import { useLocation } from 'react-router-dom'
 import { StickyCartBar } from '@/components/cart/StickyCartBar'
 import { StickyActiveOrderBar } from '@/components/orders/StickyActiveOrderBar'
@@ -8,10 +8,12 @@ import { SiteHeader } from '@/components/layout/SiteHeader'
 import { Container } from '@/components/ui/Container'
 import { useOnlineStatus } from '@/hooks/useOnlineStatus'
 import { shouldShowStickyCartBar } from '@/lib/cart-ui'
+import { useBackendWakeStore } from '@/stores/backend-wake-store'
 import { useCartStore } from '@/stores/cart-store'
 
 export function AppShell({ children }: { children: ReactNode }) {
   const isOnline = useOnlineStatus()
+  const isWaking = useBackendWakeStore((state) => state.isWaking)
   const location = useLocation()
   const cartItemCount = useCartStore((state) =>
     state.items.reduce((total, entry) => total + entry.quantity, 0),
@@ -45,6 +47,19 @@ export function AppShell({ children }: { children: ReactNode }) {
             <WifiOff size={16} className="shrink-0" aria-hidden />
             <span>
               You&apos;re offline. Previously opened pages remain visible, while checkout and live order updates need an active connection.
+            </span>
+          </Container>
+        </div>
+      ) : isWaking ? (
+        <div
+          role="status"
+          aria-live="polite"
+          className="border-b border-line bg-paper text-ink"
+        >
+          <Container className="flex items-center gap-2.5 py-2.5 text-xs font-medium sm:text-sm">
+            <LoaderCircle size={16} className="shrink-0 animate-spin" aria-hidden />
+            <span>
+              Waking up BiteLane server — this can take up to 30 seconds on first load…
             </span>
           </Container>
         </div>
