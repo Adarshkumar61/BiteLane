@@ -1,10 +1,11 @@
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -30,6 +31,7 @@ from app.models import (
     RestaurantMemberRole,
     RestaurantStatus,
 )
+from app.services.fssai import FssaiMode, FssaiStatus, apply_fssai_update
 from app.services.notifications import broadcast_public_menu_event
 from app.services.restaurant_schedule import (
     DEFAULT_CAMPUS_TIMEZONE,
@@ -38,8 +40,21 @@ from app.services.restaurant_schedule import (
     parse_schedule_time,
     validate_timezone_name,
 )
+from app.services.vendor_documents import (
+    VendorDocumentStorageClient,
+    build_vendor_document_object_path,
+    build_vendor_document_storage_client,
+    validate_uploaded_vendor_document,
+)
 
 router = APIRouter(prefix="/restaurants", tags=["restaurants"])
+_FSSAI_PATTERN = re.compile(r"^[0-9]{14}$")
+
+
+def _get_document_storage_client(
+    settings: Settings = Depends(get_settings),
+) -> VendorDocumentStorageClient:
+    return build_vendor_document_storage_client(settings)
 
 
 class RestaurantMembershipResponse(BaseModel):
@@ -87,8 +102,32 @@ class RestaurantProfileResponse(BaseModel):
     timezone: str = DEFAULT_CAMPUS_TIMEZONE
     is_open_now: bool = True
     next_open_at: Optional[datetime] = None
+    fssai_mode: Optional[str] = None
+    fssai_status: str = FssaiStatus.NOT_STARTED.value
+    fssai_number: Optional[str] = None
+    fssai_holder_name: Optional[str] = None
+    fssai_doc_path: Optional[str] = None
+    fssai_verified_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+
+
+class ApprovedVendorFssaiSubmit(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    fssai_mode: FssaiMode
+    fssai_number: Optional[str] = Field(default=None, max_length=32)
+    fssai_holder_name: Optional[str] = Field(default=None, max_length=200)
+
+    @field_validator("fssai_number")
+    @classmethod
+    def _validate_fssai(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value:
+            return None
+        normalized = value.replace(" ", "")
+        if not _FSSAI_PATTERN.match(normalized):
+            raise ValueError("Enter a valid 14-digit FSSAI license number.")
+        return normalized
 
 
 class RestaurantProfileUpdate(BaseModel):
@@ -153,6 +192,12 @@ def _profile_response(restaurant: Restaurant) -> RestaurantProfileResponse:
         timezone=schedule.timezone,
         is_open_now=schedule.is_open_now,
         next_open_at=schedule.next_open_at,
+        fssai_mode=restaurant.fssai_mode,
+        fssai_status=restaurant.fssai_status,
+        fssai_number=restaurant.fssai_number,
+        fssai_holder_name=restaurant.fssai_holder_name,
+        fssai_doc_path=restaurant.fssai_doc_path,
+        fssai_verified_at=restaurant.fssai_verified_at,
         created_at=restaurant.created_at,
         updated_at=restaurant.updated_at,
     )
@@ -450,3 +495,96 @@ def update_restaurant_profile(
             next_open_at=response_payload.next_open_at,
         )
     return response_payload
+
+
+@router.post(
+    "/{restaurant_id}/fssai/document",
+    response_model=RestaurantProfileResponse,
+)
+async def upload_approved_vendor_fssai_document(
+    restaurant_id: UUID,
+    request: Request,
+    response: Response,
+    membership: RestaurantMember = Depends(get_approved_restaurant_member),
+    settings: Settings = Depends(get_settings),
+    storage_client: VendorDocumentStorageClient = Depends(_get_document_storage_client),
+    db: Session = Depends(get_db),
+) -> RestaurantProfileResponse:
+    set_no_store_headers(response)
+    if membership.role != RestaurantMemberRole.OWNER.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the restaurant owner can upload FSSAI documents.",
+        )
+    restaurant = db.scalar(
+        select(Restaurant).where(Restaurant.id == restaurant_id).with_for_update()
+    )
+    if restaurant is None or restaurant.status != RestaurantStatus.APPROVED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only approved vendors can upload FSSAI documents here.",
+        )
+
+    raw_bytes = await request.body()
+    validated = validate_uploaded_vendor_document(raw_bytes)
+    object_path = build_vendor_document_object_path(restaurant.id, validated.extension)
+    storage_client.upload_object(
+        bucket=settings.vendor_documents_bucket,
+        object_path=object_path,
+        content=validated.content,
+        content_type=validated.content_type,
+    )
+    old_path = restaurant.fssai_doc_path
+    restaurant.fssai_doc_path = object_path
+    if restaurant.fssai_mode in {
+        FssaiMode.FSSAI_NUMBER.value,
+        FssaiMode.STREET_VENDING_CERT.value,
+    }:
+        apply_fssai_update(restaurant, force_reset=True)
+
+    db.commit()
+    db.refresh(restaurant)
+    if old_path and old_path != object_path:
+        storage_client.delete_object(
+            bucket=settings.vendor_documents_bucket,
+            object_path=old_path,
+        )
+    return _profile_response(restaurant)
+
+
+@router.post(
+    "/{restaurant_id}/fssai",
+    response_model=RestaurantProfileResponse,
+)
+def submit_approved_vendor_fssai(
+    restaurant_id: UUID,
+    payload: ApprovedVendorFssaiSubmit,
+    response: Response,
+    membership: RestaurantMember = Depends(get_approved_restaurant_member),
+    db: Session = Depends(get_db),
+) -> RestaurantProfileResponse:
+    set_no_store_headers(response)
+    if membership.role != RestaurantMemberRole.OWNER.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the restaurant owner can submit FSSAI verification details.",
+        )
+    restaurant = db.scalar(
+        select(Restaurant).where(Restaurant.id == restaurant_id).with_for_update()
+    )
+    if restaurant is None or restaurant.status != RestaurantStatus.APPROVED.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only approved vendors can submit FSSAI verification details here.",
+        )
+
+    apply_fssai_update(
+        restaurant,
+        fssai_mode=payload.fssai_mode.value,
+        fssai_number=payload.fssai_number,
+        fssai_holder_name=payload.fssai_holder_name,
+        force_reset=True,
+    )
+    db.commit()
+    db.refresh(restaurant)
+    return _profile_response(restaurant)

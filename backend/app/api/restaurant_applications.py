@@ -35,7 +35,12 @@ from app.models import (
     VendorType,
 )
 from app.services.commission import get_commission_bps_for_vendor_type
-from app.services.fssai import FssaiMode, FssaiStatus, validate_fssai_transition
+from app.services.fssai import (
+    FssaiMode,
+    FssaiStatus,
+    apply_fssai_update,
+    validate_fssai_transition,
+)
 from app.services.pan_security import PanCryptoError, encrypt_pan
 from app.services.vendor_documents import (
     VendorDocumentStorageClient,
@@ -132,7 +137,6 @@ class OnboardingPatchRequest(BaseModel):
     initial_item_name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     initial_item_price: Optional[Decimal] = Field(default=None, gt=0, le=Decimal("100000.00"))
     accept_agreement: Optional[bool] = None
-    agreement_version: Optional[str] = Field(default=None, max_length=32)
     submit: bool = False
 
     @field_validator("pan_number")
@@ -473,10 +477,10 @@ def patch_onboarding_application(
 ) -> RestaurantApplicationResponse:
     set_no_store_headers(response)
     restaurant = _load_owned_onboarding_restaurant(db, restaurant_id, profile.id, lock=True)
-    if restaurant.status == RestaurantStatus.REJECTED.value:
+    if restaurant.status != RestaurantStatus.PENDING.value:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Rejected applications cannot be edited.",
+            detail="Onboarding edits are only allowed while the application is pending.",
         )
 
     if payload.preferred_language is not None:
@@ -519,58 +523,12 @@ def patch_onboarding_application(
             restaurant.fssai_verified_at = None
             restaurant.fssai_verified_by = None
 
-    fssai_changed = (
-        (payload.fssai_mode is not None and payload.fssai_mode.value != restaurant.fssai_mode)
-        or (payload.fssai_number is not None and payload.fssai_number != restaurant.fssai_number)
-        or (
-            payload.fssai_holder_name is not None
-            and payload.fssai_holder_name != restaurant.fssai_holder_name
-        )
+    apply_fssai_update(
+        restaurant,
+        fssai_mode=payload.fssai_mode.value if payload.fssai_mode is not None else None,
+        fssai_number=payload.fssai_number,
+        fssai_holder_name=payload.fssai_holder_name,
     )
-    if payload.fssai_mode is not None:
-        restaurant.fssai_mode = payload.fssai_mode.value
-    if payload.fssai_number is not None:
-        restaurant.fssai_number = payload.fssai_number
-    if payload.fssai_holder_name is not None:
-        restaurant.fssai_holder_name = payload.fssai_holder_name
-
-    if restaurant.fssai_mode == FssaiMode.HELP_APPLY.value:
-        if fssai_changed or restaurant.fssai_status in {
-            FssaiStatus.NOT_STARTED.value,
-            FssaiStatus.REJECTED.value,
-        }:
-            if restaurant.fssai_status == FssaiStatus.VERIFIED.value:
-                validate_fssai_transition(
-                    restaurant.fssai_status,
-                    FssaiStatus.PENDING_VERIFICATION.value,
-                )
-            else:
-                validate_fssai_transition(
-                    restaurant.fssai_status,
-                    FssaiStatus.HELP_REQUESTED.value,
-                )
-                restaurant.fssai_status = FssaiStatus.HELP_REQUESTED.value
-            restaurant.fssai_verified_at = None
-            restaurant.fssai_verified_by = None
-    elif restaurant.fssai_mode in {
-        FssaiMode.FSSAI_NUMBER.value,
-        FssaiMode.STREET_VENDING_CERT.value,
-    } and (fssai_changed or payload.fssai_mode is not None):
-        if (
-            restaurant.fssai_mode == FssaiMode.FSSAI_NUMBER.value
-            and restaurant.fssai_number
-            and restaurant.fssai_doc_path
-        ) or (
-            restaurant.fssai_mode == FssaiMode.STREET_VENDING_CERT.value
-            and restaurant.fssai_doc_path
-        ):
-            validate_fssai_transition(
-                restaurant.fssai_status,
-                FssaiStatus.PENDING_VERIFICATION.value,
-            )
-            restaurant.fssai_status = FssaiStatus.PENDING_VERIFICATION.value
-            restaurant.fssai_verified_at = None
-            restaurant.fssai_verified_by = None
 
     if payload.initial_item_name is not None and payload.initial_item_price is not None:
         category = db.scalar(
@@ -600,7 +558,7 @@ def patch_onboarding_application(
         db.flush()
 
     if payload.accept_agreement:
-        restaurant.agreement_version = payload.agreement_version or _CURRENT_AGREEMENT_VERSION
+        restaurant.agreement_version = _CURRENT_AGREEMENT_VERSION
         restaurant.agreement_accepted_at = datetime.now(timezone.utc)
         restaurant.agreement_commission_bps = get_commission_bps_for_vendor_type(
             restaurant.vendor_type
@@ -664,6 +622,11 @@ async def upload_onboarding_fssai_document(
 ) -> RestaurantApplicationResponse:
     set_no_store_headers(response)
     restaurant = _load_owned_onboarding_restaurant(db, restaurant_id, profile.id, lock=True)
+    if restaurant.status != RestaurantStatus.PENDING.value:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Document uploads via onboarding are only allowed while the application is pending.",
+        )
     raw_bytes = await request.body()
     validated = validate_uploaded_vendor_document(raw_bytes)
     object_path = build_vendor_document_object_path(restaurant.id, validated.extension)

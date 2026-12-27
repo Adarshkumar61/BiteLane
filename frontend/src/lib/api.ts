@@ -470,6 +470,39 @@ export function decideRestaurantApplication(
   )
 }
 
+export function uploadApprovedVendorFssaiDocument(
+  restaurantId: string,
+  file: File,
+): Promise<RestaurantProfile> {
+  return authenticatedRequest<RestaurantProfile>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/fssai/document`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    },
+  )
+}
+
+export function submitApprovedVendorFssai(
+  restaurantId: string,
+  input: {
+    fssai_mode: 'fssai_number' | 'street_vending_cert' | 'help_apply'
+    fssai_number?: string
+    fssai_holder_name?: string
+  },
+): Promise<RestaurantProfile> {
+  return authenticatedRequest<RestaurantProfile>(
+    `/restaurants/${encodeURIComponent(restaurantId)}/fssai`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  )
+}
+
 export function fetchMyRestaurants(options?: {
   signal?: AbortSignal
 }): Promise<RestaurantMembership[]> {

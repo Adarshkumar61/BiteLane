@@ -644,7 +644,6 @@ export function RestaurantApplicationPage() {
                       onClick={() =>
                         void saveAndGo('status', {
                           accept_agreement: true,
-                          agreement_version: '2026-12-v1',
                           submit: true,
                         })
                       }

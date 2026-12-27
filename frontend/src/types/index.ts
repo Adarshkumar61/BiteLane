@@ -149,12 +149,6 @@ export type RestaurantProfile = {
   name: string
   slug: string
   vendor_type?: VendorType
-  vendor_type_verified_at?: string | null
-  fssai_mode?: FssaiMode | null
-  fssai_status?: FssaiStatus
-  fssai_number?: string | null
-  fssai_holder_name?: string | null
-  fssai_verified_at?: string | null
   description: string | null
   address: string | null
   phone: string | null
@@ -167,6 +161,12 @@ export type RestaurantProfile = {
   timezone?: string
   is_open_now?: boolean
   next_open_at?: string | null
+  fssai_mode?: FssaiMode | null
+  fssai_status?: FssaiStatus
+  fssai_number?: string | null
+  fssai_holder_name?: string | null
+  fssai_doc_path?: string | null
+  fssai_verified_at?: string | null
   created_at: string
   updated_at: string
 }

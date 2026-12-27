@@ -1,5 +1,10 @@
 """Add vendor_invites table, onboarding/FSSAI fields, agreement fields, and encrypted PAN columns with verified backfill.
 
+WARNING — PRODUCTION DOWNGRADE PROHIBITED ONCE PANS ARE SAVED:
+Do NOT run `alembic downgrade` on production after Phase B vendors have saved encrypted PANs.
+New/updated Phase B vendors store PANs only in `pan_ciphertext` / `pan_masked` / `pan_hmac` (`pan_number` is NULL);
+downgrading drops those columns and permanently loses their encrypted PAN data.
+
 Revision ID: 0026_vendor_onboarding_fssai
 Revises: 0025_vendor_type_commission_bps
 Create Date: 2026-12-27
@@ -178,6 +183,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # WARNING: Never run this downgrade in production once Phase B PANs have been saved;
+    # dropping pan_ciphertext / pan_masked / pan_hmac will permanently lose encrypted PAN data.
     with op.batch_alter_table("restaurants") as batch_op:
         batch_op.drop_index("ix_restaurants_pan_hmac")
         batch_op.drop_index("ix_restaurants_fssai_status")
