@@ -177,6 +177,10 @@ class Settings(BaseSettings):
     worker_poll_interval_seconds: float = Field(default=1.0, ge=0.2, le=30.0)
     worker_batch_size: int = Field(default=25, ge=1, le=200)
     worker_lease_seconds: int = Field(default=60, ge=10, le=600)
+    internal_job_secret: Optional[str] = None
+    internal_job_rate_limit_max: int = Field(default=10, ge=1, le=120)
+    internal_job_rate_limit_window_seconds: int = Field(default=60, ge=10, le=3600)
+    internal_job_max_seconds: float = Field(default=25.0, ge=1.0, le=60.0)
     refund_retry_max_attempts: int = Field(default=5, ge=1, le=20)
     refund_retry_base_delay_seconds: int = Field(default=5, ge=1, le=300)
     refund_retry_max_delay_seconds: int = Field(default=300, ge=5, le=3600)

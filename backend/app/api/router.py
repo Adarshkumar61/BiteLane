@@ -6,6 +6,7 @@ from app.api.admin_restaurant_applications import router as admin_restaurant_app
 from app.api.admin_vendor_invites import router as admin_vendor_invites_router
 from app.api.auth import router as auth_router
 from app.api.health import router as health_router
+from app.api.internal_jobs import router as internal_jobs_router
 from app.api.orders import router as orders_router
 from app.api.payments import router as payments_router
 from app.api.public_restaurants import router as public_restaurants_router
@@ -36,3 +37,4 @@ api_router.include_router(refunds_router)
 api_router.include_router(webhooks_router)
 api_router.include_router(push_subscriptions_router)
 api_router.include_router(health_router)
+api_router.include_router(internal_jobs_router)
