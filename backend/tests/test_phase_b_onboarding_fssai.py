@@ -665,3 +665,59 @@ def test_existing_approved_vendor_can_submit_fssai_without_losing_approval(
     assert ver_res.status_code == 200
     assert ver_res.json()["fssai_status"] == FssaiStatus.VERIFIED.value
 
+
+def test_admin_awaiting_fssai_review_filter_includes_pending_and_approved(
+    client,
+    db_session: Session,
+    token_factory,
+):
+    admin = _add_profile(db_session, role=ProfileRole.ADMIN.value)
+    r_pending = Restaurant(
+        name="Pending Review",
+        slug="pending-review",
+        status=RestaurantStatus.PENDING.value,
+        fssai_status=FssaiStatus.PENDING_VERIFICATION.value,
+    )
+    r_approved_help = Restaurant(
+        name="Approved Help",
+        slug="approved-help",
+        status=RestaurantStatus.APPROVED.value,
+        fssai_status=FssaiStatus.HELP_REQUESTED.value,
+    )
+    r_approved_in_progress = Restaurant(
+        name="Approved In Progress",
+        slug="approved-in-progress",
+        status=RestaurantStatus.APPROVED.value,
+        fssai_status=FssaiStatus.HELP_IN_PROGRESS.value,
+    )
+    r_approved_verified = Restaurant(
+        name="Approved Verified",
+        slug="approved-verified",
+        status=RestaurantStatus.APPROVED.value,
+        fssai_status=FssaiStatus.VERIFIED.value,
+    )
+    r_rejected = Restaurant(
+        name="Rejected Pending Fssai",
+        slug="rejected-pending-fssai",
+        status=RestaurantStatus.REJECTED.value,
+        fssai_status=FssaiStatus.PENDING_VERIFICATION.value,
+    )
+    db_session.add_all(
+        [
+            r_pending,
+            r_approved_help,
+            r_approved_in_progress,
+            r_approved_verified,
+            r_rejected,
+        ]
+    )
+    db_session.commit()
+
+    res = client.get(
+        "/admin/restaurant-applications?awaiting_fssai_review=true",
+        headers=bearer(token_factory(admin.id)),
+    )
+    assert res.status_code == 200, res.text
+    names = {item["name"] for item in res.json()}
+    assert names == {"Pending Review", "Approved Help", "Approved In Progress"}
+

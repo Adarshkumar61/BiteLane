@@ -15,11 +15,16 @@ import {
 } from '@/lib/api'
 import type { RestaurantApplication, VendorType } from '@/types'
 
-type ApplicationFilterStatus = 'pending' | 'approved' | 'rejected'
+type ApplicationFilterStatus =
+  | 'pending'
+  | 'awaiting_fssai_review'
+  | 'approved'
+  | 'rejected'
 
 const APPLICATIONS_PAGE_SIZE = 50
 const STATUS_FILTERS: Array<{ value: ApplicationFilterStatus; label: string }> = [
   { value: 'pending', label: 'Pending' },
+  { value: 'awaiting_fssai_review', label: 'Awaiting FSSAI review' },
   { value: 'approved', label: 'Approved' },
   { value: 'rejected', label: 'Rejected' },
 ]
@@ -95,7 +100,8 @@ export function AdminRestaurantApplicationsPage() {
     ],
     queryFn: ({ signal }) =>
       fetchAdminRestaurantApplications({
-        status: statusFilter,
+        status: statusFilter === 'awaiting_fssai_review' ? undefined : statusFilter,
+        awaitingFssaiReview: statusFilter === 'awaiting_fssai_review',
         limit: APPLICATIONS_PAGE_SIZE,
         offset: pageOffset,
         signal,
@@ -287,7 +293,9 @@ export function AdminRestaurantApplicationsPage() {
           </div>
         ) : applications.length === 0 ? (
           <p className="mt-8 rounded-2xl border border-line bg-card p-6 text-ink-muted">
-            There are no {statusFilter} applications.
+            {statusFilter === 'awaiting_fssai_review'
+              ? 'There are no applications awaiting FSSAI review.'
+              : `There are no ${statusFilter} applications.`}
           </p>
         ) : (
           <>
@@ -344,7 +352,7 @@ export function AdminRestaurantApplicationsPage() {
                       </div>
                     ) : null}
                   </div>
-                  {application.status === 'pending' ? (
+                  {application.status === 'pending' || application.status === 'approved' ? (
                     <div className="space-y-3">
                       <div className="flex flex-wrap gap-2">
                         {application.fssai_status === 'help_requested' ? (
@@ -390,56 +398,60 @@ export function AdminRestaurantApplicationsPage() {
                           </>
                         ) : null}
                       </div>
-                      <label className="block text-sm">
-                        <span className="font-medium text-ink">
-                          Verify vendor type before approval
-                        </span>
-                        <select
-                          aria-label={`Verify vendor type for ${application.name}`}
-                          className="mt-1 block w-full max-w-xs rounded-xl border border-line bg-paper px-3 py-2 text-sm text-ink"
-                          value={
-                            verifiedVendorTypes[application.id] ??
-                            application.vendor_type ??
-                            'restaurant'
-                          }
-                          onChange={(event) => {
-                            const nextType = event.target.value as
-                              | 'shop'
-                              | 'restaurant'
-                              | 'street_food'
-                            setVerifiedVendorTypes((current) => ({
-                              ...current,
-                              [application.id]: nextType,
-                            }))
-                          }}
-                        >
-                          <option value="shop">Campus Shop (5% commission)</option>
-                          <option value="restaurant">Restaurant / Cafe (8% commission)</option>
-                          <option value="street_food">Street Food Stall (8% commission)</option>
-                        </select>
-                      </label>
-                      <div className="flex flex-wrap gap-3">
-                        <Button
-                          disabled={
-                            decisionMutation.isPending ||
-                            application.fssai_status !== 'verified'
-                          }
-                          onClick={() => decide(application, 'approve')}
-                        >
-                          {activeDecisionId === application.id ? 'Saving…' : 'Approve'}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          disabled={decisionMutation.isPending}
-                          onClick={() => decide(application, 'reject')}
-                        >
-                          Reject
-                        </Button>
-                      </div>
-                      {application.fssai_status !== 'verified' ? (
-                        <p className="text-xs text-ink-muted">
-                          Verify FSSAI before approving this vendor.
-                        </p>
+                      {application.status === 'pending' ? (
+                        <>
+                          <label className="block text-sm">
+                            <span className="font-medium text-ink">
+                              Verify vendor type before approval
+                            </span>
+                            <select
+                              aria-label={`Verify vendor type for ${application.name}`}
+                              className="mt-1 block w-full max-w-xs rounded-xl border border-line bg-paper px-3 py-2 text-sm text-ink"
+                              value={
+                                verifiedVendorTypes[application.id] ??
+                                application.vendor_type ??
+                                'restaurant'
+                              }
+                              onChange={(event) => {
+                                const nextType = event.target.value as
+                                  | 'shop'
+                                  | 'restaurant'
+                                  | 'street_food'
+                                setVerifiedVendorTypes((current) => ({
+                                  ...current,
+                                  [application.id]: nextType,
+                                }))
+                              }}
+                            >
+                              <option value="shop">Campus Shop (5% commission)</option>
+                              <option value="restaurant">Restaurant / Cafe (8% commission)</option>
+                              <option value="street_food">Street Food Stall (8% commission)</option>
+                            </select>
+                          </label>
+                          <div className="flex flex-wrap gap-3">
+                            <Button
+                              disabled={
+                                decisionMutation.isPending ||
+                                application.fssai_status !== 'verified'
+                              }
+                              onClick={() => decide(application, 'approve')}
+                            >
+                              {activeDecisionId === application.id ? 'Saving…' : 'Approve'}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              disabled={decisionMutation.isPending}
+                              onClick={() => decide(application, 'reject')}
+                            >
+                              Reject
+                            </Button>
+                          </div>
+                          {application.fssai_status !== 'verified' ? (
+                            <p className="text-xs text-ink-muted">
+                              Verify FSSAI before approving this vendor.
+                            </p>
+                          ) : null}
+                        </>
                       ) : null}
                     </div>
                   ) : null}

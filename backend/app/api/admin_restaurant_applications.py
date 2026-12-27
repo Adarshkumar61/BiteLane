@@ -58,15 +58,34 @@ def list_restaurant_applications(
         default=RestaurantStatus.PENDING,
         alias="status",
     ),
+    awaiting_fssai_review: bool = Query(default=False),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     _admin: Profile = Depends(get_admin_profile),
     db: Session = Depends(get_db),
 ) -> list[RestaurantApplicationResponse]:
     set_no_store_headers(response)
+    statement = select(Restaurant)
+    if awaiting_fssai_review:
+        statement = statement.where(
+            Restaurant.status.in_(
+                [
+                    RestaurantStatus.PENDING.value,
+                    RestaurantStatus.APPROVED.value,
+                ]
+            ),
+            Restaurant.fssai_status.in_(
+                [
+                    FssaiStatus.PENDING_VERIFICATION.value,
+                    FssaiStatus.HELP_REQUESTED.value,
+                    FssaiStatus.HELP_IN_PROGRESS.value,
+                ]
+            ),
+        )
+    else:
+        statement = statement.where(Restaurant.status == application_status.value)
     statement = (
-        select(Restaurant)
-        .where(Restaurant.status == application_status.value)
+        statement
         .order_by(Restaurant.created_at.asc(), Restaurant.id)
         .offset(offset)
         .limit(limit)

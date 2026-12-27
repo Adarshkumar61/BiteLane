@@ -347,12 +347,17 @@ export function fetchMyRestaurantApplications(options?: {
 
 export function fetchAdminRestaurantApplications(options?: {
   status?: 'pending' | 'approved' | 'rejected'
+  awaitingFssaiReview?: boolean
   limit?: number
   offset?: number
   signal?: AbortSignal
 }): Promise<RestaurantApplication[]> {
   const params = new URLSearchParams()
-  params.set('status', options?.status ?? 'pending')
+  if (options?.awaitingFssaiReview) {
+    params.set('awaiting_fssai_review', 'true')
+  } else {
+    params.set('status', options?.status ?? 'pending')
+  }
   if (options?.limit !== undefined) {
     params.set('limit', String(options.limit))
   }
