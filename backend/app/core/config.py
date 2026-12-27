@@ -157,6 +157,7 @@ class Settings(BaseSettings):
     razorpay_key_id: Optional[str] = None
     razorpay_key_secret: Optional[str] = None
     razorpay_webhook_secret: Optional[str] = None
+    live_payments: bool = False
 
     pickup_code_secret: Optional[str] = None
     pickup_code_expiry_hours: int = Field(default=24, ge=1, le=168)
@@ -211,7 +212,29 @@ class Settings(BaseSettings):
 
     @property
     def cors_origin_list(self) -> List[str]:
-        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+        origins: list[str] = []
+        for raw in self.cors_origins.split(","):
+            origin = raw.strip()
+            if not origin:
+                continue
+            if "*" in origin:
+                raise ValueError(
+                    "CORS_ORIGINS must not contain wildcard '*'. Use exact http(s):// origins."
+                )
+            parsed = urlparse(origin)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or parsed.path
+                or parsed.params
+                or parsed.query
+                or parsed.fragment
+            ):
+                raise ValueError(
+                    f"Invalid CORS origin '{origin}': must be an exact origin (e.g. https://bitelane.pages.dev) without trailing slash or path."
+                )
+            origins.append(origin)
+        return origins
 
     @property
     def push_allowed_host_pattern_list(self) -> tuple[str, ...]:
@@ -442,6 +465,23 @@ def validate_auth_and_database_settings(settings: Settings) -> list[str]:
                                 raise RuntimeError(msg)
                             warnings.append(msg)
 
+    return warnings
+
+
+def validate_hosting_and_payment_settings(settings: Settings) -> list[str]:
+    """Validate CORS origins and LIVE_PAYMENTS safety invariants."""
+    warnings: list[str] = []
+    origins = settings.cors_origin_list
+    if settings.is_production and not origins:
+        raise RuntimeError(
+            "CORS_ORIGINS must be configured with exact origin(s) in production."
+        )
+
+    rzp_key = (settings.razorpay_key_id or "").strip()
+    if not settings.live_payments and rzp_key.startswith("rzp_live_"):
+        raise RuntimeError(
+            "LIVE_PAYMENTS=false forbids live Razorpay keys (rzp_live_*). Use rzp_test_* keys."
+        )
     return warnings
 
 

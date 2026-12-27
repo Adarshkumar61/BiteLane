@@ -13,6 +13,7 @@ from app.api.router import api_router
 from app.core.config import (
     get_settings,
     validate_auth_and_database_settings,
+    validate_hosting_and_payment_settings,
     validate_notification_settings,
 )
 from app.core.logging import configure_logging
@@ -140,6 +141,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     if not settings.database_url:
         logger.info("DATABASE_URL is unset; skipping database engine creation")
     for warning in validate_auth_and_database_settings(settings):
+        logger.warning(warning)
+    for warning in validate_hosting_and_payment_settings(settings):
         logger.warning(warning)
     for warning in validate_notification_settings(settings):
         logger.warning(warning)

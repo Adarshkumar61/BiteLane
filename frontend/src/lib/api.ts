@@ -1,5 +1,6 @@
 import { env } from '@/lib/env'
 import { supabase } from '@/lib/supabase'
+import { trackColdStartRequest } from '@/stores/backend-wake-store'
 import type {
   Profile,
   ProfileUpdateInput,
@@ -152,11 +153,13 @@ async function authenticatedRequest<T>(
     if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json')
     }
-    return fetch(`${env.apiBaseUrl.replace(/\/$/, '')}${path}`, {
-      cache: 'no-store',
-      ...init,
-      headers,
-    })
+    return trackColdStartRequest(
+      fetch(`${env.apiBaseUrl.replace(/\/$/, '')}${path}`, {
+        cache: 'no-store',
+        ...init,
+        headers,
+      }),
+    )
   }
 
   let response = await executeFetch(data.session.access_token)
@@ -180,9 +183,8 @@ async function publicRequest<T>(path: string, init: RequestInit = {}): Promise<T
     throw new Error('VITE_API_BASE_URL is not configured.')
   }
 
-  const response = await fetch(
-    `${env.apiBaseUrl.replace(/\/$/, '')}${path}`,
-    init,
+  const response = await trackColdStartRequest(
+    fetch(`${env.apiBaseUrl.replace(/\/$/, '')}${path}`, init),
   )
   if (!response.ok) {
     throw new ApiError(response.status, await readErrorMessage(response))
